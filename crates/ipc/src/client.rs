@@ -3,6 +3,10 @@ use std::time::Duration;
 
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::time::{sleep, timeout};
+use twologit_core::query::{
+    CategoryRecord, DbInfo, DeviceRecord, Page, SourceRecord, SpanDetail, SpanQuery, SpanRecord,
+    SubjectQuery, SubjectRecord, Totals, TotalsQuery,
+};
 use windows::Win32::Foundation::HANDLE;
 
 use crate::error::{IpcError, Result};
@@ -84,6 +88,69 @@ impl Client {
             other => Err(unexpected(other)),
         }
     }
+
+    // ---- read-only data inspection (protocol 2) ----
+    // Engine-side failures arrive as `IpcError::Remote { code, .. }` with
+    // `bad_request`, `not_found`, `unavailable`, `response_too_large` or
+    // `internal`.
+
+    /// Schema version, file sizes, row counts and device id.
+    pub async fn db_info(&mut self) -> Result<DbInfo> {
+        match roundtrip(&mut self.pipe, &Request::GetDbInfo).await? {
+            Response::DbInfo(info) => Ok(info),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn devices(&mut self) -> Result<Vec<DeviceRecord>> {
+        match roundtrip(&mut self.pipe, &Request::ListDevices).await? {
+            Response::Devices { items } => Ok(items),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn sources(&mut self) -> Result<Vec<SourceRecord>> {
+        match roundtrip(&mut self.pipe, &Request::ListSources).await? {
+            Response::Sources { items } => Ok(items),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn categories(&mut self) -> Result<Vec<CategoryRecord>> {
+        match roundtrip(&mut self.pipe, &Request::ListCategories).await? {
+            Response::Categories { items } => Ok(items),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn subjects(&mut self, query: &SubjectQuery) -> Result<Page<SubjectRecord>> {
+        match roundtrip(&mut self.pipe, &Request::ListSubjects(query.clone())).await? {
+            Response::Subjects(page) => Ok(page),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn spans(&mut self, query: &SpanQuery) -> Result<Page<SpanRecord>> {
+        match roundtrip(&mut self.pipe, &Request::ListSpans(query.clone())).await? {
+            Response::Spans(page) => Ok(page),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// One span with corrections, history and tags.
+    pub async fn span(&mut self, id: i64) -> Result<SpanDetail> {
+        match roundtrip(&mut self.pipe, &Request::GetSpan { id }).await? {
+            Response::Span(detail) => Ok(*detail),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn totals(&mut self, query: &TotalsQuery) -> Result<Totals> {
+        match roundtrip(&mut self.pipe, &Request::GetTotals(query.clone())).await? {
+            Response::Totals(totals) => Ok(totals),
+            other => Err(unexpected(other)),
+        }
+    }
 }
 
 async fn open_pipe(name: &str) -> Result<NamedPipeClient> {
@@ -133,5 +200,14 @@ async fn roundtrip(pipe: &mut NamedPipeClient, request: &Request) -> Result<Resp
 }
 
 fn unexpected(response: Response) -> IpcError {
-    IpcError::Unexpected(format!("{response:?}"))
+    let mut text = format!("{response:?}");
+    if text.len() > 200 {
+        let mut cut = 200;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str("...");
+    }
+    IpcError::Unexpected(text)
 }

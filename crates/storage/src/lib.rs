@@ -1,13 +1,22 @@
 //! Local SQLite storage for 2LogIt.
 //!
 //! Only the engine process opens the database; the dashboard talks to the
-//! engine over IPC and never touches this crate.
+//! engine over IPC and never touches this crate. Inside the engine a single
+//! writer thread ([`WriterHandle`]) owns the read-write connection; queries
+//! use a separate [`ReadOnlyDatabase`].
 
+pub mod clock;
 mod db;
+pub mod edits;
 mod error;
 pub mod meta;
 pub mod migrations;
+pub mod queries;
+pub mod spans;
+pub mod writer;
 
-pub use db::Database;
+pub use clock::{Clock, UtcClock};
+pub use db::{Database, LOCAL_DEVICE_NAME, ReadOnlyDatabase};
 pub use error::{Error, Result};
 pub use meta::AppMeta;
+pub use writer::{WriterConfig, WriterHandle, WriterStats};

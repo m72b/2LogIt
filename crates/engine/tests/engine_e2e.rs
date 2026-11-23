@@ -3,9 +3,16 @@
 
 use std::time::Duration;
 
-use twologit_core::AppPaths;
+use twologit_core::{
+    ActivityKind, AppPaths, EndReason, ProviderEvent, SourceId, SourceKind, SpanKey, SpanStart,
+    SubjectKind, SubjectRef,
+};
 use twologit_engine::{Engine, EngineError, EngineOptions};
-use twologit_ipc::{Client, IpcError};
+use twologit_ipc::model::{
+    SpanQuery, SpanStatus, SubjectQuery, TotalMetric, TotalsGroupBy, TotalsQuery,
+};
+use twologit_ipc::{Client, ErrorCode, IpcError};
+use twologit_storage::{ReadOnlyDatabase, queries};
 
 #[tokio::test]
 async fn engine_serves_status_and_shuts_down_on_request() {
@@ -24,7 +31,7 @@ async fn engine_serves_status_and_shuts_down_on_request() {
     let status = client.status().await.unwrap();
     assert_eq!(status.engine_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(status.pid, std::process::id());
-    assert_eq!(status.db_schema_version, 1);
+    assert_eq!(status.db_schema_version, 2);
     assert_eq!(status.provider_count, 0);
 
     assert!(paths.database_path().is_file(), "database was created");
@@ -63,4 +70,139 @@ async fn second_engine_on_same_pipe_fails_cleanly() {
         "second engine must not open a database"
     );
     first.shutdown().await;
+}
+
+#[tokio::test]
+async fn engine_records_events_and_serves_them_over_ipc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = AppPaths::under_root(tmp.path());
+    let pipe_name = format!(r"\\.\pipe\2LogIt.test.engine3.{}", std::process::id());
+    let engine = Engine::start(EngineOptions {
+        paths: paths.clone(),
+        pipe_name: pipe_name.clone(),
+    })
+    .expect("engine starts");
+
+    let source = SourceId::new("test.observer").unwrap();
+    let key = |n| SpanKey::new(source.clone(), n);
+    let app = SubjectRef::new(SubjectKind::Application, "code.exe", "Visual Studio Code");
+    let sink = engine.event_sink();
+    sink.emit(ProviderEvent::RegisterSource {
+        id: source.clone(),
+        kind: SourceKind::LocalObserver,
+        display_name: "Test observer".into(),
+    });
+    sink.emit(ProviderEvent::SpanStarted(SpanStart::observed(
+        key(1),
+        app.clone(),
+        ActivityKind::AppRunning,
+        1_000,
+        60,
+    )));
+    sink.emit(ProviderEvent::SpanStarted(SpanStart::observed(
+        key(2),
+        app.clone(),
+        ActivityKind::AppForeground,
+        2_000,
+        60,
+    )));
+    sink.emit(ProviderEvent::SpanEnded {
+        key: key(2),
+        at_ms: 5_000,
+        tz_offset_min: 60,
+        reason: EndReason::Exited,
+    });
+    engine.writer().flush_blocking().unwrap();
+
+    let mut client = Client::connect(&pipe_name).await.unwrap();
+    let info = client.db_info().await.unwrap();
+    assert_eq!(info.schema_version, 2);
+    let rows = |t: &str| info.tables.iter().find(|c| c.table == t).unwrap().rows;
+    assert_eq!(rows("activity_spans"), 2);
+    assert_eq!(rows("subjects"), 1);
+
+    let devices = client.devices().await.unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].id, info.device_id);
+    let sources = client.sources().await.unwrap();
+    assert!(sources.iter().any(|s| s.id == "test.observer"));
+    assert_eq!(client.categories().await.unwrap().len(), 8);
+
+    let subjects = client.subjects(&SubjectQuery::default()).await.unwrap();
+    assert_eq!(subjects.total, 1);
+    assert_eq!(subjects.items[0].display_name, "Visual Studio Code");
+
+    let spans = client.spans(&SpanQuery::default()).await.unwrap();
+    assert_eq!(spans.total, 2);
+    let open = client
+        .spans(&SpanQuery {
+            status: Some(SpanStatus::Open),
+            ..SpanQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(open.total, 1);
+    assert_eq!(open.items[0].kind, ActivityKind::AppRunning);
+
+    let closed = spans.items.iter().find(|s| s.end_utc_ms.is_some()).unwrap();
+    let detail = client.span(closed.id).await.unwrap();
+    assert_eq!(detail.span.end_utc_ms, Some(5_000));
+    assert_eq!(detail.subject.canonical_key, "code.exe");
+    assert!(matches!(
+        client.span(999_999).await,
+        Err(IpcError::Remote {
+            code: ErrorCode::NotFound,
+            ..
+        })
+    ));
+
+    let totals = client
+        .totals(&TotalsQuery {
+            from_ms: 0,
+            to_ms: 10_000,
+            group_by: TotalsGroupBy::Kind,
+            limit: 100,
+        })
+        .await
+        .unwrap();
+    let total = |m| totals.rows.iter().find(|r| r.metric == m).unwrap().total_ms;
+    assert_eq!(
+        total(TotalMetric::AppRunning),
+        9_000,
+        "open span runs to 'now', clipped"
+    );
+    assert_eq!(total(TotalMetric::AppForeground), 3_000);
+    assert_eq!(total(TotalMetric::BackgroundRuntime), 6_000);
+
+    // Invalid parameters are a bad request, not a dropped connection.
+    assert!(matches!(
+        client
+            .spans(&SpanQuery {
+                limit: 501,
+                ..SpanQuery::default()
+            })
+            .await,
+        Err(IpcError::Remote {
+            code: ErrorCode::BadRequest,
+            ..
+        })
+    ));
+    client.ping().await.unwrap();
+    drop(client);
+
+    let stats = engine.shutdown().await;
+    assert_eq!(stats.closed_at_shutdown, 1);
+    assert_eq!(stats.events_rejected, 0);
+
+    // The open span was closed at shutdown; nothing is left open.
+    let db = ReadOnlyDatabase::open(&paths.database_path()).unwrap();
+    let spans = queries::list_spans(db.connection(), &SpanQuery::default()).unwrap();
+    assert!(spans.items.iter().all(|s| s.status == SpanStatus::Closed));
+    let running = spans
+        .items
+        .iter()
+        .find(|s| s.kind == ActivityKind::AppRunning)
+        .unwrap();
+    assert_eq!(running.end_reason, Some(EndReason::Shutdown));
+    assert!(running.end_utc_ms.unwrap() > 1_000);
 }

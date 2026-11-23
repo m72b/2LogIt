@@ -12,10 +12,10 @@
       {
         "label": "main",
         "title": "2LogIt",
-        "width": 720,
-        "height": 520,
-        "minWidth": 480,
-        "minHeight": 360
+        "width": 1100,
+        "height": 760,
+        "minWidth": 760,
+        "minHeight": 480
       }
     ],
     "security": {
@@ -27,3 +27,4 @@
     "icon": ["icons/icon.ico", "icons/icon.png"]
   }
 }
+

@@ -34,12 +34,21 @@ pub struct Migration {
 }
 
 /// All migrations, in ascending, gap-free version order starting at 1.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "app_meta",
-    sql: include_str!("../migrations/0001_app_meta.sql"),
-    disable_foreign_keys: false,
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "app_meta",
+        sql: include_str!("../migrations/0001_app_meta.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 2,
+        name: "activity_model",
+        sql: include_str!("../migrations/0002_activity_model.sql"),
+        // Only creates tables; nothing is rebuilt.
+        disable_foreign_keys: false,
+    },
+];
 
 /// Highest schema version this build understands.
 pub fn latest_version() -> i64 {

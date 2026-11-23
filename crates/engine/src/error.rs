@@ -25,4 +25,7 @@ pub enum EngineError {
 
     #[error("could not start the async runtime: {0}")]
     Runtime(#[from] std::io::Error),
+
+    #[error("could not start a worker thread: {0}")]
+    Thread(#[source] std::io::Error),
 }

@@ -1,3 +1,5 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,12 +10,17 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 
 use crate::error::{IpcError, Result};
-use crate::frame::{read_message, read_message_within, write_message};
-use crate::protocol::{EngineStatus, ErrorCode, PROTOCOL_VERSION, Request, Response};
+use crate::frame::{encode, read_message, read_message_within, write_frame};
+use crate::protocol::{DataQuery, EngineStatus, ErrorCode, PROTOCOL_VERSION, Request, Response};
 use crate::security::PipeSecurity;
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONNECTIONS: usize = 16;
+/// A data query taking longer than this is answered with `unavailable`.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The future returned by [`EngineApi::query`].
+pub type QueryFuture = Pin<Box<dyn Future<Output = Response> + Send>>;
 
 /// Per-connection deadlines enforced by the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +50,14 @@ pub trait EngineApi: Send + Sync + 'static {
     fn status(&self) -> EngineStatus;
     /// Engine version string for the handshake.
     fn version(&self) -> String;
+    /// Answer a read-only data query with the matching response variant or
+    /// a [`Response::Error`]. The work should not run on the IPC runtime
+    /// thread (the engine hands it to a reader thread). The default answers
+    /// `unavailable`.
+    fn query(&self, query: DataQuery) -> QueryFuture {
+        let _ = query;
+        Box::pin(async { Response::error(ErrorCode::Unavailable, "this engine serves no data") })
+    }
 }
 
 /// The claimed first instance of the engine pipe, not yet serving.
@@ -234,16 +249,12 @@ async fn accept_loop(
 }
 
 fn error_response(code: ErrorCode, message: &str) -> Response {
-    Response::Error {
-        code,
-        message: message.to_owned(),
-        supported_version: None,
-    }
+    Response::error(code, message)
 }
 
 /// Answer one post-handshake request. Returns the response and whether the
 /// engine should shut down.
-fn dispatch(api: &dyn EngineApi, request: Request) -> (Response, bool) {
+async fn dispatch(api: &dyn EngineApi, request: Request) -> (Response, bool) {
     match request {
         Request::Ping => (Response::Pong, false),
         Request::GetStatus => (Response::Status(api.status()), false),
@@ -252,6 +263,19 @@ fn dispatch(api: &dyn EngineApi, request: Request) -> (Response, bool) {
             error_response(ErrorCode::BadRequest, "already greeted"),
             false,
         ),
+        data => match DataQuery::from_request(&data) {
+            Some(query) => match timeout(QUERY_TIMEOUT, api.query(query)).await {
+                Ok(response) => (response, false),
+                Err(_) => (
+                    error_response(ErrorCode::Unavailable, "the query timed out"),
+                    false,
+                ),
+            },
+            None => (
+                error_response(ErrorCode::BadRequest, "unsupported request"),
+                false,
+            ),
+        },
     }
 }
 
@@ -274,6 +298,23 @@ enum Written {
     Abandoned,
 }
 
+/// Encode a response; one too large for a frame is replaced by a
+/// `response_too_large` error so the client gets an answer.
+fn encode_response(response: &Response) -> crate::error::Result<Vec<u8>> {
+    match encode(response) {
+        Err(IpcError::FrameTooLarge { len, max }) => {
+            tracing::warn!(len, max, "IPC response too large; sent an error instead");
+            encode(&error_response(
+                ErrorCode::ResponseTooLarge,
+                &format!(
+                    "the response ({len} bytes) exceeds the {max} byte limit; request fewer items"
+                ),
+            ))
+        }
+        other => other,
+    }
+}
+
 /// Write one response within `limit`, giving up early if the server stops.
 async fn write_within<S>(
     stream: &mut S,
@@ -284,11 +325,18 @@ async fn write_within<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    let frame = match encode_response(response) {
+        Ok(frame) => frame,
+        Err(e) => {
+            tracing::error!(error = %e, "could not encode an IPC response");
+            return Written::Failed;
+        }
+    };
     tokio::select! {
         // Prefer a completed write over a simultaneous stop signal, so a reply
         // that was written is never reported as abandoned.
         biased;
-        written = timeout(limit, write_message(stream, response)) => match written {
+        written = timeout(limit, write_frame(stream, &frame)) => match written {
             Ok(Ok(())) => Written::Done,
             Ok(Err(e)) => {
                 tracing::debug!(error = %e, "closing IPC connection after a failed write");
@@ -361,7 +409,12 @@ where
             _ = stop.changed() => return Ending::Closed,
         };
         let (response, shutdown) = match request {
-            Ok(Some(request)) => dispatch(api.as_ref(), request),
+            Ok(Some(request)) => {
+                tokio::select! {
+                    answered = dispatch(api.as_ref(), request) => answered,
+                    _ = stop.changed() => return Ending::Closed,
+                }
+            }
             Ok(None) => return Ending::Closed,
             // Framing is intact after a JSON error: report it and carry on.
             Err(IpcError::Malformed(_)) => (

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-spans"
+description = "Enables the list_spans command without any pre-configured scope."
+commands.allow = ["list_spans"]
+
+[[permission]]
+identifier = "deny-list-spans"
+description = "Denies the list_spans command without any pre-configured scope."
+commands.deny = ["list_spans"]

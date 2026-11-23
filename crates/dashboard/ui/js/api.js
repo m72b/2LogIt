@@ -1,0 +1,51 @@
+// Thin wrappers over the Tauri commands. window.__TAURI__ is provided by
+// Tauri (app.withGlobalTauri), so no bundler or npm package is needed.
+const invoke = window.__TAURI__.core.invoke;
+
+export const api = {
+  status: () => invoke("engine_status"),
+  dbInfo: () => invoke("db_info"),
+  devices: () => invoke("list_devices"),
+  sources: () => invoke("list_sources"),
+  categories: () => invoke("list_categories"),
+  subjects: (query) => invoke("list_subjects", { query }),
+  spans: (query) => invoke("list_spans", { query }),
+  span: (id) => invoke("get_span", { id }),
+  totals: (query) => invoke("get_totals", { query }),
+  initialView: () => invoke("initial_view"),
+};
+
+/** Human-readable explanation for a command error `{code, message}`. */
+export function describeError(err) {
+  const code = err && err.code;
+  const message = err && err.message ? err.message : String(err);
+  switch (code) {
+    case "engine_not_running":
+      return {
+        title: "The engine is not running",
+        text:
+          "The dashboard only shows data the 2LogIt engine serves. Start the engine " +
+          "(2logit-engine.exe, from the same folder as this app) and press Refresh.",
+      };
+    case "untrusted_engine":
+      return {
+        title: "Refusing to talk to this engine",
+        text: "The process on the engine pipe is not running as your user. " + message,
+      };
+    case "protocol_mismatch":
+      return {
+        title: "Dashboard and engine versions differ",
+        text: "Update or restart both so they speak the same protocol. " + message,
+      };
+    case "unavailable":
+      return { title: "Engine busy", text: "The data store is not ready yet; try again shortly. " + message };
+    case "response_too_large":
+      return { title: "Result too large", text: "Narrow the filters and try again. " + message };
+    case "not_found":
+      return { title: "Not found", text: message };
+    case "timeout":
+      return { title: "Engine did not answer", text: message };
+    default:
+      return { title: "Request failed", text: message };
+  }
+}

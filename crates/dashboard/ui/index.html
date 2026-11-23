@@ -7,23 +7,17 @@
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
-    <main>
-      <h1>2LogIt</h1>
-      <p class="muted">Engine status</p>
-
-      <section id="state" aria-live="polite">
-        <p id="message">Checking&hellip;</p>
-        <dl id="details" hidden>
-          <dt>Engine version</dt><dd id="engine_version"></dd>
-          <dt>Uptime</dt><dd id="uptime"></dd>
-          <dt>Process ID</dt><dd id="pid"></dd>
-          <dt>Database schema</dt><dd id="db_schema_version"></dd>
-          <dt>Providers</dt><dd id="provider_count"></dd>
-        </dl>
-      </section>
-
-      <button id="refresh" type="button">Refresh</button>
-    </main>
-    <script src="app.js"></script>
+    <nav id="nav" aria-label="Views">
+      <div class="brand">2LogIt</div>
+      <button type="button" data-view="overview">Overview</button>
+      <button type="button" data-view="totals">Totals</button>
+      <button type="button" data-view="spans">Spans</button>
+      <button type="button" data-view="subjects">Subjects</button>
+      <button type="button" data-view="devices">Devices</button>
+      <button type="button" data-view="sources">Sources</button>
+      <button type="button" data-view="categories">Categories</button>
+    </nav>
+    <main id="view" aria-live="polite"></main>
+    <script type="module" src="js/main.js"></script>
   </body>
 </html>

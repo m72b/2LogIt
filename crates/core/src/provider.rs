@@ -1,19 +1,110 @@
 //! Provider abstraction. A *provider* is a source of activity events (window
-//! tracking, media, games, ...). Feature 1 only defines the shape; Feature 2
-//! replaces [`ProviderEvent`] with the real activity types.
+//! tracking, media, games, imports, ...). Providers describe what they see
+//! with [`ProviderEvent`]s; a single database writer turns them into rows.
 
 use std::sync::Arc;
 use std::sync::mpsc;
 
+use crate::activity::{
+    ActivityKind, Confidence, DeviceHint, EndReason, SourceId, SourceKind, SpanKey, SubjectRef,
+    TrackingMethod, TzOffsetMin, UtcMillis,
+};
 use crate::error::{Error, Result};
+use crate::metadata::ProviderMetadata;
 use crate::paths::AppPaths;
 
-/// Placeholder event type; Feature 2 defines the real activity events.
+/// What a provider reports. Live providers use `RegisterSource` once, then
+/// `SpanStarted` / `SpanHeartbeat` / `SpanEnded` with a [`SpanKey`] they
+/// choose; importers send complete spans with `SpanImported`.
+///
+/// Events are applied in the order they were emitted. An invalid event is
+/// logged and skipped; it never stops the writer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProviderEvent {
-    /// Carries no data; exists so the sink plumbing can be exercised.
-    Placeholder,
+    /// Create or update the provider's row in `sources`. Must precede the
+    /// provider's first span event.
+    RegisterSource {
+        id: SourceId,
+        kind: SourceKind,
+        display_name: String,
+    },
+    /// Something started. The span stays open until `SpanEnded`, the engine
+    /// stops (end reason `shutdown`) or the engine dies (closed at its last
+    /// checkpoint on the next start, status `recovered`).
+    SpanStarted(SpanStart),
+    /// The activity is still going on at `at_ms` (optional: the writer also
+    /// checkpoints every open span about once a minute).
+    SpanHeartbeat { key: SpanKey, at_ms: UtcMillis },
+    /// The activity ended at `at_ms`.
+    SpanEnded {
+        key: SpanKey,
+        at_ms: UtcMillis,
+        tz_offset_min: TzOffsetMin,
+        reason: EndReason,
+    },
+    /// A complete span from an external history. Idempotent per
+    /// `(source, external_id)`: importing the same item again is ignored.
+    SpanImported(ImportedSpan),
+}
+
+/// Payload of [`ProviderEvent::SpanStarted`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanStart {
+    /// The provider's handle for this span; reused by heartbeat/end events.
+    pub key: SpanKey,
+    pub subject: SubjectRef,
+    pub kind: ActivityKind,
+    pub at_ms: UtcMillis,
+    pub tz_offset_min: TzOffsetMin,
+    pub tracking: TrackingMethod,
+    pub confidence: Confidence,
+    /// An open span of the same provider this one belongs to (e.g. a
+    /// `web_active` span inside the browser's `app_foreground` span).
+    pub parent: Option<SpanKey>,
+    pub metadata: Option<ProviderMetadata>,
+}
+
+impl SpanStart {
+    /// An observed span with exact confidence and no parent or metadata.
+    pub fn observed(
+        key: SpanKey,
+        subject: SubjectRef,
+        kind: ActivityKind,
+        at_ms: UtcMillis,
+        tz_offset_min: TzOffsetMin,
+    ) -> Self {
+        Self {
+            key,
+            subject,
+            kind,
+            at_ms,
+            tz_offset_min,
+            tracking: TrackingMethod::Observed,
+            confidence: Confidence::Exact,
+            parent: None,
+            metadata: None,
+        }
+    }
+}
+
+/// Payload of [`ProviderEvent::SpanImported`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedSpan {
+    pub source: SourceId,
+    /// The service's id for this item; makes re-imports idempotent.
+    pub external_id: String,
+    pub subject: SubjectRef,
+    pub kind: ActivityKind,
+    pub start_ms: UtcMillis,
+    pub end_ms: UtcMillis,
+    pub start_tz_offset_min: TzOffsetMin,
+    pub end_tz_offset_min: TzOffsetMin,
+    /// `imported_exact`, `imported_estimated` or `manual`.
+    pub tracking: TrackingMethod,
+    pub confidence: Confidence,
+    pub device: DeviceHint,
+    pub metadata: Option<ProviderMetadata>,
 }
 
 /// Where providers send events. Implementations must be cheap and
@@ -162,7 +253,11 @@ mod tests {
                 });
             }
             self.starts.fetch_add(1, Ordering::SeqCst);
-            ctx.sink.emit(ProviderEvent::Placeholder);
+            ctx.sink.emit(ProviderEvent::RegisterSource {
+                id: SourceId::new(self.id).unwrap(),
+                kind: SourceKind::LocalObserver,
+                display_name: "Dummy".into(),
+            });
             self.log.lock().unwrap().push(format!("start {}", self.id));
             Ok(())
         }

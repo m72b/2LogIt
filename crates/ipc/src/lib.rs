@@ -24,6 +24,9 @@
 //! * Versioning: the client must open with `Hello { protocol_version }`; the
 //!   server refuses mismatching versions (reporting the version it speaks)
 //!   and the client checks the version in the server's `Hello`.
+//! * Data inspection (protocol 2): read-only, paginated requests over the
+//!   activity database. See [`Request`], [`Response`] and the records in
+//!   [`model`]. There are no write requests yet.
 
 mod client;
 mod error;
@@ -35,6 +38,16 @@ mod server;
 pub use client::Client;
 pub use error::{IpcError, Result};
 pub use frame::MAX_FRAME_LEN;
-pub use protocol::{EngineStatus, ErrorCode, PROTOCOL_VERSION, Request, Response};
+pub use protocol::{DataQuery, EngineStatus, ErrorCode, PROTOCOL_VERSION, Request, Response};
 pub use security::{current_user_sid_string, pipe_name_for_current_user, pipe_name_for_sid};
-pub use server::{EngineApi, IpcListener, IpcServer, ServerTimeouts};
+pub use server::{EngineApi, IpcListener, IpcServer, QueryFuture, ServerTimeouts};
+
+/// The data records and enums used by the inspection requests, so clients
+/// (the dashboard) need no direct dependency on `twologit-core`.
+pub mod model {
+    pub use twologit_core::activity::{
+        ActivityKind, Confidence, DeviceKind, EndReason, SourceKind, SpanStatus, SubjectKind,
+        TrackingMethod, TzOffsetMin, UtcMillis,
+    };
+    pub use twologit_core::query::*;
+}

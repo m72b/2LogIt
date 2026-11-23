@@ -13,9 +13,18 @@
 * Tauri 2 dashboard shell that shows engine status.
 * CI workflow (fmt, clippy, test on Windows).
 
+### Feature 2: Core activity data model (with read-only data browser)
+
+* Migration 0002 (STRICT tables): `devices`, `sources`, `categories` (8 built-ins), `subjects`, `subject_links`, `activity_spans`, `span_corrections`, `correction_history`, `tags`, `subject_tags`, `span_tags`, view `activity_effective`. See [adr/0002-activity-data-model.md](adr/0002-activity-data-model.md).
+* Rust model in `twologit_core::activity` (enums with string mapping, `SubjectRef`, `SpanKey`, `SourceId`), privacy-restricted `ProviderMetadata`, real `ProviderEvent`s, query/record types in `twologit_core::query`.
+* Single DB writer thread with batching, per-event savepoints, open-span checkpoint, crash recovery and shutdown close (`twologit_storage::WriterHandle`); user edits (corrections with history, exclusion, tags, categories) in `twologit_storage::edits`.
+* Read-only queries incl. totals and derived background runtime (`twologit_storage::queries`) on a separate read-only connection.
+* IPC protocol 2: `get_db_info`, `list_devices`, `list_sources`, `list_categories`, `list_subjects`, `list_spans`, `get_span`, `get_totals` (read-only, paginated). `engine_ctl` gained `db-info`, `devices`, `sources`, `categories`, `subjects`, `spans`, `span`, `totals`; `seed_demo` (storage example) fills a database with demo data.
+* Dashboard read-only data browser (added at the user's request): Overview (engine + DB info, row counts), Totals (today / 7 days / custom, by kind or subject, background runtime marked derived), Spans (filters, pagination, detail panel with original vs effective values, correction, history, tags, metadata), Subjects (search, kind, include excluded), Devices, Sources, Categories. One allow-listed Tauri command per query; DOM rendering via `textContent` only; no polling timers (refresh on demand). `TWOLOGIT_DASHBOARD_VIEW` picks the start view (dev aid).
+
 ## Pending features
 
-2. Core activity data model
+2. Core activity data model: dashboard inspection UI (developer, against IPC protocol 2)
 3. Windows application tracking
 4. Custom tracking configuration
 5. Website tracking
@@ -31,7 +40,16 @@
 
 * Stack: Rust engine, Tauri dashboard, SQLite, named-pipe IPC. See [adr/0001-stack.md](adr/0001-stack.md).
 * The engine is the only process that opens the database; the dashboard only talks IPC.
-* The engine runs a current-thread tokio runtime: no worker threads, no timers, nothing scheduled while idle.
+* The engine runs a current-thread tokio runtime for IPC (no worker threads, no timers while idle) plus two dedicated threads: the database writer and the database reader. Both block in `recv()` while idle; the writer wakes every 60 s only while at least one span is open, the reader once, 60 s after the last query, to close its connection.
+* Activity data model (Feature 2, [ADR 0002](adr/0002-activity-data-model.md)): subjects identified by `(kind, canonical_key)`; one span = one continuous stretch of one activity kind on one subject/device/source; totals only within one kind; background runtime derived (union of `app_running` minus union of `app_foreground` per subject and device), never stored; no stored durations.
+* Timestamps in the activity tables are UTC epoch milliseconds plus the local UTC offset in minutes at start and end (read from Windows, DST-aware, on demand).
+* Database integrity: enum `CHECK`s mirror the Rust enums, end >= start, open <=> no end; one open span per (subject, kind, device, source) (partial unique index); imports idempotent per `(source_id, external_id)`; observed span columns immutable (triggers), the end written once.
+* Corrections are stored beside the original (`span_corrections`, one row per span) with an append-only `correction_history`; `activity_effective` applies them and flags spans excluded by a correction or by their subject. Only finished spans can be corrected.
+* Privacy enforced in code: application keys are executable names, website keys host names, no key or name may look like a URL, query string or path; provider metadata only from an allow-list of typed, length-limited keys (4 KiB max), validated on every path into the database. Storage cannot tell a window title from a product name: providers must pass product names and should use `SubjectRef::application` / `SubjectRef::website`.
+* Single writer: one thread owns the read-write connection; providers emit through the `EventSink` into a channel; batches commit after 1 s or 256 events in one transaction, one savepoint per event (a bad event is logged and skipped); failed commits are retried, never silently dropped. Crash recovery at start-up closes `open` spans at `last_seen` (status `recovered`, end reason `crash_recovered`). Shutdown order: providers stop -> reader closes -> writer drains, closes open spans (`shutdown`), commits and closes the database -> pipe released. `WriterHandle::close_all_open(at, tz, reason)` is the hook for sleep handling.
+* IPC reads use a separate read-only connection on the reader thread (WAL: readers and the writer never block each other; slow queries never delay ingestion; no SQLite I/O on the IPC thread). Opened on first query, closed after 60 s idle. Multi-statement queries run in one read transaction (one snapshot); abandoned queries are skipped when queued and interrupted when running.
+* IPC protocol 2: data records are defined once in `twologit_core::query` (re-exported as `twologit_ipc::model`); any change there is a protocol change. Pages are limited to 500 items; a response larger than the 1 MiB frame becomes a `response_too_large` error; data queries time out after 10 s (`unavailable`).
+* The local device row is created from `app_meta.device_id` and named "This PC"; the computer name is not stored.
 * Per-user pipe `\\.\pipe\2LogIt.engine.<user SID>`; DACL grants the current user and SYSTEM only; `PIPE_REJECT_REMOTE_CLIENTS`. The name is predictable and machine-wide, so another local user can create it first: the engine's first instance uses `FILE_FLAG_FIRST_PIPE_INSTANCE` (it never joins a foreign pipe, it refuses to start), and the client verifies before sending anything that the server process's token user equals the current user (`GetNamedPipeServerProcessId` -> `OpenProcess` -> `OpenProcessToken` -> `TokenUser` -> `EqualSid`), failing closed with `UntrustedServer`.
 * IPC framing: `u32` LE length + JSON, max 1 MiB, `Hello` handshake with `protocol_version` (currently 1) checked on both sides; a mismatch error carries `supported_version`. The server closes connections idle for 60 s and frames stalled for 5 s.
 * Single instance per user via named mutex `Global\2LogIt.Engine.<user SID>` (no privilege needed; verified as a non-elevated user). If that name is inaccessible the engine falls back to `Local\2LogIt.Engine.<user SID>`.
@@ -54,6 +72,17 @@
 * Residual: a connection whose response write is abandoned after the 5 s write deadline is forcibly disconnected (`DisconnectNamedPipe`), because dropping a tokio pipe does not cancel pending writes. Connections cut off by the 2 s drain at server stop are dropped without that, so their pipe instances may linger until the engine process exits.
 * Minor IPC hardening left from the third review (none exploitable by another user): disconnect (not just drop) pipe instances on idle/stall/oversize/I-O-error endings so a non-reading same-user client cannot leave kernel instances behind; map ACCESS_DENIED on client open to `UntrustedServer` (better diagnostics); retry the pipe bind once when the old engine disappears mid-check during a restart; tighten the label-ACE size check; refuse restricted / AppContainer server tokens; a real Low-IL test (the reviewer's probe confirmed Low-IL squatters are refused, but it is not in the repo).
 * Elevated-engine paths (owner set while elevated, token ACCESS_DENIED fallback) are reasoned, not run.
+* Activity queries filter on the `activity_effective` view, whose effective times are `coalesce` expressions, so time-range filters scan instead of using the time indexes. Fine at inspection volumes; revisit (materialised effective range) in Feature 11 if large histories get slow.
+* Totals sum spans of the same kind and subject from different sources without de-duplicating overlaps (background runtime does use unions). Overlap merging belongs to Feature 10.
+* If the machine sleeps with spans open and nothing closes them (sleep handling is Feature 3/10), the next 60 s checkpoint extends them over the sleep. Providers must call `close_all_open(.., Sleep)` on suspend.
+* Crash-recovered spans take the start's UTC offset as their end offset (the offset at the crash is unknown).
+* The privacy checks on names are heuristics (URL and path patterns). A provider could still pass, e.g., a window title as an application's detected name; Feature 3 must use product names, not window titles.
+* `seed_demo` must only run while the engine is stopped (single-writer rule); it does not check.
+* Device id change (review nit 14): if `app_meta.device_id` changes (restored backup, manual edit), opening demotes the previous local device to a remote one and creates the new local device; spans keep their original device. There is no merge of the two devices yet.
+* Repeated name updates (review nit 15): if a provider alternates between two detected names for the same subject, every change rewrites `detected_name` and `updated_utc_ms`. Harmless but noisy; a debounce or "most frequent name" rule can come with Feature 3.
+* Strict wire enums (review nit 16): IPC enums (kinds, statuses, end reasons, device kinds, metrics) deserialize strictly, so a newer engine sending a new variant breaks an older client's parsing of that response. Adding a variant therefore requires a protocol version bump (as does any change to `twologit_core::query`); an `unknown` fallback variant could relax this later.
+* Subject merge cost (review nit 17): merging two subjects (e.g. a renamed executable) is only possible today by correcting every span's subject; there is no subject-level alias/merge. Deferred to Feature 10/11.
+* Enum values are guarded by `CHECK` lists; adding one later needs a table rebuild migration (see ADR 0002).
 * Placeholder app icon.
 * The dashboard capability grants no permissions; revisit when the UI needs events or windowing APIs.
 
@@ -64,6 +93,13 @@ Feature 1 (2026-11-22):
 * `cargo test --workspace`: 79 passed, 0 failed (core 18, engine 11 + 2 e2e, ipc 23 + 13 integration, storage 12).
 * Manual: release engine start, `engine_ctl status/ping/shutdown`, second instance exits 0 with a log line, squatted pipe refused (exit 1, no config/DB created), `WM_ENDSESSION` on the real binary triggers graceful shutdown, dashboard shows live engine status.
 * Three independent security reviews of IPC/storage/engine; findings fixed except those listed under Known issues. A runtime probe created pipes from a Low-integrity token with 11 descriptor variants: all were refused by the client or could not be created.
+
+Feature 2 (2026-11-23):
+* `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+* `cargo test --workspace`: 128 passed, 0 failed (core 30, engine 13 + 3 e2e, ipc 24 + 3 data + 13 roundtrip, storage 14 + 28 activity), after the fixes from an independent review (environment errors keep the batch, no per-event retry, wider enum lists, query cancellation, streaming background runtime, wider privacy heuristics, typed constructors, panic isolation, time clamping, parent-cycle guard, read snapshots, device-id demotion). The disk-full regression test was confirmed to fail without its fix.
+* Manual (release, `TWOLOGIT_HOME` temp dir): `seed_demo` (25 events, 0 rejected), engine start, `engine_ctl status/db-info/devices/sources/categories/subjects/spans/span/totals` return the seeded data (unknown span -> `not_found`, exit 1), `engine_ctl shutdown` -> exit code 0, WAL checkpointed on close.
+* Upgrade: a real schema-v1 database left by Feature 1 test runs was opened by the new release engine: migrated to v2, device id preserved as the local device "This PC".
+* Dashboard: every view rendered against seeded data and checked from window captures (Overview, Totals, Spans + detail of a corrected span, Subjects, Devices, Sources, Categories, engine-not-running state). Not exercised (no click automation): filter changes, pagination, custom range, search box, include-excluded toggle.
 
 ## Performance measurements
 
@@ -79,9 +115,28 @@ Feature 1, release build, Windows 11, 16 logical cores, engine idle with no prov
 | Fresh database size | 8 KB |
 | Dashboard (release) main process working set | ~31 MB (plus WebView2 child processes, only while open) |
 
+Feature 2, release build, same machine, engine idle with no providers and no open spans (2026-11-23):
+
+| Metric | Result |
+| --- | --- |
+| Engine CPU time over 60 s idle (before any query) | 0 ms (0%) |
+| Engine CPU time over 60 s idle (after queries, reader connection closed) | 0 ms (0%) |
+| Engine working set / private bytes, idle | 13.8 MB / 5.8 MB |
+| Engine working set / private bytes, right after 9 dashboard-style queries | 14.2 MB / 6.0 MB (back to 14.0 / 5.8 after the reader closed) |
+| Engine threads | 5-8 (incl. writer and reader; the rest are Windows/tokio pool threads that come and go) |
+| Engine start to IPC-ready (measured by polling with `engine_ctl ping`) | ~150 ms, existing database |
+| Engine exe size | 2.80 MB (after the review fixes) |
+| Re-measured after the review fixes: CPU over 60 s idle / working set / private bytes | 0 ms / 13.7 MB / 5.8 MB |
+| Final build, after dashboard queries: CPU over 60 s idle / working set / private bytes | 0 ms / 13.9 MB / 5.9 MB |
+| Dashboard main process working set (data browser) | ~27.5 MB, plus WebView2 children (~120 MB), only while open |
+| Fresh database size (schema v2, seeds) | 148 KB (37 pages of 4 KB: one per table and index); the demo data still fits in it |
+
 ## Deferred suggestions
 
 * Autostart of the engine at logon via the `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key (no admin rights needed), with an on/off setting in the dashboard.
 * Process-start detection strategy for Feature 3: compare event-driven options (WMI `Win32_ProcessStartTrace` needs elevation; ETW kernel process provider needs elevation; foreground-window WinEvent hook `EVENT_SYSTEM_FOREGROUND` needs none) against a low-frequency snapshot fallback, and pick the one with no polling at idle.
-* Single-writer ingestion queue between providers and storage, with batching, once Feature 2 defines events: a dedicated DB writer thread owning the `rusqlite::Connection`, so SQLite I/O never runs on the IPC runtime thread.
+* IPC write requests (corrections, rename, exclude, categories, tags) can be routed through `WriterHandle::exec` (runs on the writer connection after pending events).
+* Subject alias/merge table so renamed executables or re-keyed media items can be merged without per-span corrections (review nit 17).
+* Lenient IPC enum decoding (`unknown` fallback) so new kinds do not force a protocol bump (review nit 16).
+* Effective-range index or materialised columns for `activity_effective` if history queries become slow (Feature 11).
 * Installer / MSIX packaging and code signing.

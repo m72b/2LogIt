@@ -1,0 +1,287 @@
+//! Protocol 2 data requests: every request roundtrips through a real pipe to
+//! a fake engine and back; errors and oversize responses are reported.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use serde_json::json;
+use twologit_ipc::model::{
+    ActivityKind, CategoryRecord, Confidence, DbInfo, DeviceKind, DeviceRecord, Page, SourceKind,
+    SourceRecord, SpanDetail, SpanQuery, SpanRecord, SpanStatus, SubjectKind, SubjectQuery,
+    SubjectRecord, TableCount, TotalMetric, TotalRow, Totals, TotalsGroupBy, TotalsQuery,
+    TrackingMethod,
+};
+use twologit_ipc::{
+    Client, DataQuery, EngineApi, EngineStatus, ErrorCode, IpcError, IpcServer, QueryFuture,
+    Response,
+};
+
+struct FakeData;
+
+fn subject() -> SubjectRecord {
+    SubjectRecord {
+        id: 3,
+        uuid: "00000000-0000-4000-8000-000000000003".into(),
+        kind: SubjectKind::Application,
+        canonical_key: "code.exe".into(),
+        detected_name: "Visual Studio Code".into(),
+        user_name: None,
+        display_name: "Visual Studio Code".into(),
+        category_id: Some(1),
+        parent_subject_id: None,
+        excluded: false,
+        user_metadata: None,
+        created_utc_ms: 1,
+        updated_utc_ms: 2,
+    }
+}
+
+fn span(id: i64) -> SpanRecord {
+    SpanRecord {
+        id,
+        uuid: format!("00000000-0000-4000-8000-{id:012}"),
+        kind: ActivityKind::AppForeground,
+        device_id: "dev".into(),
+        source_id: "windows.apps".into(),
+        subject_id: 3,
+        start_utc_ms: 1_000,
+        end_utc_ms: Some(2_000),
+        start_tz_offset_min: 60,
+        end_tz_offset_min: Some(60),
+        last_seen_utc_ms: 2_000,
+        effective_subject_id: 3,
+        effective_subject_name: "Visual Studio Code".into(),
+        effective_subject_kind: SubjectKind::Application,
+        effective_start_utc_ms: 1_500,
+        effective_end_utc_ms: Some(2_000),
+        tracking_method: TrackingMethod::Observed,
+        confidence: Confidence::Exact,
+        status: SpanStatus::Closed,
+        end_reason: Some(twologit_ipc::model::EndReason::Exited),
+        external_id: None,
+        parent_span_id: None,
+        corrected: true,
+        span_excluded: false,
+        subject_excluded: false,
+        excluded: false,
+        created_utc_ms: 1,
+        updated_utc_ms: 2,
+    }
+}
+
+impl EngineApi for FakeData {
+    fn status(&self) -> EngineStatus {
+        EngineStatus {
+            engine_version: "t".into(),
+            uptime_secs: 0,
+            pid: 0,
+            db_schema_version: 2,
+            provider_count: 0,
+        }
+    }
+    fn version(&self) -> String {
+        "t".into()
+    }
+    fn query(&self, query: DataQuery) -> QueryFuture {
+        let response = match query {
+            DataQuery::DbInfo => Response::DbInfo(DbInfo {
+                schema_version: 2,
+                device_id: "dev".into(),
+                db_file_bytes: 4096,
+                wal_file_bytes: 0,
+                tables: vec![TableCount {
+                    table: "activity_spans".into(),
+                    rows: 1,
+                }],
+            }),
+            DataQuery::Devices => Response::Devices {
+                items: vec![DeviceRecord {
+                    id: "dev".into(),
+                    name: "This PC".into(),
+                    kind: DeviceKind::Pc,
+                    is_local: true,
+                    first_seen_utc_ms: 5,
+                }],
+            },
+            DataQuery::Sources => Response::Sources {
+                items: vec![SourceRecord {
+                    id: "manual".into(),
+                    kind: SourceKind::Manual,
+                    display_name: "Manual entry".into(),
+                }],
+            },
+            DataQuery::Categories => Response::Categories {
+                items: vec![CategoryRecord {
+                    id: 1,
+                    key: Some("productivity".into()),
+                    name: "Productivity".into(),
+                    parent_id: None,
+                    builtin: true,
+                }],
+            },
+            DataQuery::Subjects(q) => Response::Subjects(Page {
+                items: vec![subject()],
+                total: 1,
+                limit: q.limit,
+                offset: q.offset,
+            }),
+            DataQuery::Spans(q) if q.limit == 499 => {
+                // Far beyond the frame limit.
+                Response::Spans(Page {
+                    items: (0..8_000).map(span).collect(),
+                    total: 8_000,
+                    limit: q.limit,
+                    offset: q.offset,
+                })
+            }
+            DataQuery::Spans(q) => Response::Spans(Page {
+                items: vec![span(1), span(2)],
+                total: 2,
+                limit: q.limit,
+                offset: q.offset,
+            }),
+            DataQuery::Span { id: 1 } => Response::Span(Box::new(SpanDetail {
+                span: span(1),
+                subject: subject(),
+                provider_metadata: Some(json!({"exe_name": "code.exe"})),
+                user_metadata: None,
+                correction: None,
+                history: vec![],
+                history_total: 0,
+                tags: vec![],
+            })),
+            DataQuery::Span { id } => {
+                Response::error(ErrorCode::NotFound, format!("span {id} does not exist"))
+            }
+            DataQuery::Totals(q) => Response::Totals(Totals {
+                from_ms: q.from_ms,
+                to_ms: q.to_ms,
+                group_by: q.group_by,
+                rows: vec![TotalRow {
+                    metric: TotalMetric::BackgroundRuntime,
+                    subject_id: None,
+                    subject_name: None,
+                    total_ms: 42,
+                    span_count: 1,
+                }],
+                truncated: false,
+            }),
+        };
+        Box::pin(async move { response })
+    }
+}
+
+fn unique_pipe() -> String {
+    static N: AtomicU32 = AtomicU32::new(0);
+    format!(
+        r"\\.\pipe\2LogIt.test.data.{}.{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
+#[tokio::test]
+async fn every_data_request_roundtrips() {
+    let name = unique_pipe();
+    let server = IpcServer::start(&name, Arc::new(FakeData)).unwrap();
+    let mut c = Client::connect(&name).await.unwrap();
+
+    let info = c.db_info().await.unwrap();
+    assert_eq!(info.schema_version, 2);
+    assert_eq!(info.tables[0].rows, 1);
+    assert_eq!(c.devices().await.unwrap()[0].kind, DeviceKind::Pc);
+    assert_eq!(c.sources().await.unwrap()[0].id, "manual");
+    assert_eq!(
+        c.categories().await.unwrap()[0].key.as_deref(),
+        Some("productivity")
+    );
+    let subjects = c
+        .subjects(&SubjectQuery {
+            limit: 7,
+            offset: 3,
+            ..SubjectQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!((subjects.limit, subjects.offset), (7, 3));
+    assert_eq!(subjects.items[0], subject());
+    let spans = c.spans(&SpanQuery::default()).await.unwrap();
+    assert_eq!(spans.items, vec![span(1), span(2)]);
+    let detail = c.span(1).await.unwrap();
+    assert_eq!(detail.span, span(1));
+    assert_eq!(detail.provider_metadata.unwrap()["exe_name"], "code.exe");
+    match c.span(9).await {
+        Err(IpcError::Remote {
+            code: ErrorCode::NotFound,
+            ..
+        }) => {}
+        other => panic!("expected not_found, got {other:?}"),
+    }
+    let totals = c
+        .totals(&TotalsQuery {
+            from_ms: 0,
+            to_ms: 10,
+            group_by: TotalsGroupBy::Kind,
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert_eq!(totals.rows[0].metric, TotalMetric::BackgroundRuntime);
+
+    // The connection stays usable after an error.
+    c.ping().await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn oversize_response_becomes_an_error_and_the_connection_survives() {
+    let name = unique_pipe();
+    let server = IpcServer::start(&name, Arc::new(FakeData)).unwrap();
+    let mut c = Client::connect(&name).await.unwrap();
+    let err = c
+        .spans(&SpanQuery {
+            limit: 499,
+            ..SpanQuery::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            IpcError::Remote {
+                code: ErrorCode::ResponseTooLarge,
+                ..
+            }
+        ),
+        "{err}"
+    );
+    c.ping().await.unwrap();
+    server.stop().await;
+}
+
+/// An engine without data support answers `unavailable` (default method).
+struct NoData;
+
+impl EngineApi for NoData {
+    fn status(&self) -> EngineStatus {
+        FakeData.status()
+    }
+    fn version(&self) -> String {
+        "t".into()
+    }
+}
+
+#[tokio::test]
+async fn engine_without_data_answers_unavailable() {
+    let name = unique_pipe();
+    let server = IpcServer::start(&name, Arc::new(NoData)).unwrap();
+    let mut c = Client::connect(&name).await.unwrap();
+    assert!(matches!(
+        c.db_info().await,
+        Err(IpcError::Remote {
+            code: ErrorCode::Unavailable,
+            ..
+        })
+    ));
+    server.stop().await;
+}

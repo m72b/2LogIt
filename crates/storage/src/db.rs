@@ -1,7 +1,7 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use twologit_core::AppPaths;
 
 use crate::error::{Error, Result};
@@ -9,11 +9,19 @@ use crate::meta::AppMeta;
 use crate::migrations;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Page cache of the read-only connection (KiB), kept small: it only
+/// serves the occasional dashboard query.
+const READER_CACHE_KIB: i64 = 1024;
+/// Name given to the local device row; the user can rename it later. The
+/// computer name is deliberately not stored.
+pub const LOCAL_DEVICE_NAME: &str = "This PC";
 
 /// An open, migrated 2LogIt database.
 pub struct Database {
     conn: Connection,
     schema_version: i64,
+    path: PathBuf,
+    device_id: String,
 }
 
 impl Database {
@@ -35,15 +43,35 @@ impl Database {
         let mut conn = Connection::open(path)?;
         configure(&conn)?;
         let schema_version = migrations::migrate(&mut conn)?;
-        AppMeta::new(&conn).initialise()?;
+        let meta = AppMeta::new(&conn);
+        meta.initialise()?;
+        let device_id = meta.device_id()?;
+        crate::spans::ensure_local_device(&conn, &device_id, LOCAL_DEVICE_NAME)?;
         Ok(Self {
             conn,
             schema_version,
+            path: path.to_path_buf(),
+            device_id,
         })
     }
 
     pub fn schema_version(&self) -> i64 {
         self.schema_version
+    }
+
+    /// The database file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// This installation's device id (also the local row in `devices`).
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    /// Mutable access for transactions (the writer thread).
+    pub fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.conn
     }
 
     pub fn app_meta(&self) -> AppMeta<'_> {
@@ -53,6 +81,43 @@ impl Database {
     /// Escape hatch for repositories added by later features and for tests.
     pub fn connection(&self) -> &Connection {
         &self.conn
+    }
+}
+
+/// A read-only connection for queries, used beside the single writer. With
+/// WAL, readers never block the writer and the writer never blocks readers.
+/// It never migrates: the schema must already be at this build's version.
+pub struct ReadOnlyDatabase {
+    conn: Connection,
+    path: PathBuf,
+}
+
+impl ReadOnlyDatabase {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.pragma_update(None, "query_only", "ON")?;
+        conn.pragma_update(None, "cache_size", -READER_CACHE_KIB)?;
+        let found = migrations::current_version(&conn)?;
+        let expected = migrations::latest_version();
+        if found != expected {
+            return Err(Error::SchemaMismatch { found, expected });
+        }
+        Ok(Self {
+            conn,
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 }
 
@@ -106,7 +171,23 @@ mod tests {
             .unwrap()
             .collect::<std::result::Result<_, _>>()
             .unwrap();
-        assert_eq!(tables, ["app_meta"]);
+        assert_eq!(
+            tables,
+            [
+                "activity_spans",
+                "app_meta",
+                "categories",
+                "correction_history",
+                "devices",
+                "sources",
+                "span_corrections",
+                "span_tags",
+                "subject_links",
+                "subject_tags",
+                "subjects",
+                "tags",
+            ]
+        );
         assert!(db.app_meta().created_at().unwrap().is_some());
     }
 

@@ -50,7 +50,15 @@ where
     T: Serialize,
 {
     let frame = encode(msg)?;
-    writer.write_all(&frame).await?;
+    write_frame(writer, &frame).await
+}
+
+/// Write an already [`encode`]d frame.
+pub async fn write_frame<W>(writer: &mut W, frame: &[u8]) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    writer.write_all(frame).await?;
     writer.flush().await?;
     Ok(())
 }
