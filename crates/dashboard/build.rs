@@ -15,6 +15,11 @@ fn main() {
             "get_span",
             "get_totals",
             "initial_view",
+            "autostart_status",
+            "set_autostart",
+            "fix_autostart_path",
+            "start_engine",
+            "stop_engine",
         ]));
     tauri_build::try_build(attributes).expect("failed to run tauri-build");
 }

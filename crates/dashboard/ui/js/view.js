@@ -1,5 +1,6 @@
 import { describeError } from "./api.js";
 import { el, errorState } from "./dom.js";
+import { startEngineButton } from "./engine-controls.js";
 
 /**
  * Standard view frame: title, a toolbar (with Refresh), and a body that shows
@@ -26,7 +27,18 @@ export function mountView(container, { title, toolbar, load }) {
     } catch (err) {
       if (mine !== token) return;
       const d = describeError(err);
-      body.replaceChildren(errorState(d.title, d.text));
+      const box = errorState(d.title, d.text);
+      if (err && err.code === "engine_not_running") {
+        const note = el("p", { class: "muted", role: "status" });
+        box.append(
+          el("div", { class: "toolbar" }, startEngineButton((result, failure) => {
+            if (result) reload();
+            else note.textContent = `${failure.title}: ${failure.text}`;
+          })),
+          note,
+        );
+      }
+      body.replaceChildren(box);
     } finally {
       if (mine === token) refresh.disabled = false;
     }

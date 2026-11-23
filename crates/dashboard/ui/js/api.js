@@ -13,6 +13,11 @@ export const api = {
   span: (id) => invoke("get_span", { id }),
   totals: (query) => invoke("get_totals", { query }),
   initialView: () => invoke("initial_view"),
+  autostartStatus: () => invoke("autostart_status"),
+  setAutostart: (enabled) => invoke("set_autostart", { enabled }),
+  fixAutostartPath: () => invoke("fix_autostart_path"),
+  startEngine: () => invoke("start_engine"),
+  stopEngine: () => invoke("stop_engine"),
 };
 
 /** Human-readable explanation for a command error `{code, message}`. */
@@ -25,8 +30,19 @@ export function describeError(err) {
         title: "The engine is not running",
         text:
           "The dashboard only shows data the 2LogIt engine serves. Start the engine " +
-          "(2logit-engine.exe, from the same folder as this app) and press Refresh.",
+          "with the button below (it runs 2logit-engine.exe from the same folder as this app).",
       };
+    case "engine_not_found":
+      return {
+        title: "Engine program not found",
+        text: "2logit-engine.exe must be in the same folder as the dashboard. " + message,
+      };
+    case "engine_start_failed":
+      return { title: "The engine could not be started", text: message };
+    case "engine_start_timeout":
+      return { title: "The engine did not answer", text: message };
+    case "autostart_error":
+      return { title: "Could not change the start-up setting", text: message };
     case "untrusted_engine":
       return {
         title: "Refusing to talk to this engine",

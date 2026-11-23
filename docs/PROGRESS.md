@@ -22,6 +22,13 @@
 * IPC protocol 2: `get_db_info`, `list_devices`, `list_sources`, `list_categories`, `list_subjects`, `list_spans`, `get_span`, `get_totals` (read-only, paginated). `engine_ctl` gained `db-info`, `devices`, `sources`, `categories`, `subjects`, `spans`, `span`, `totals`; `seed_demo` (storage example) fills a database with demo data.
 * Dashboard read-only data browser (added at the user's request): Overview (engine + DB info, row counts), Totals (today / 7 days / custom, by kind or subject, background runtime marked derived), Spans (filters, pagination, detail panel with original vs effective values, correction, history, tags, metadata), Subjects (search, kind, include excluded), Devices, Sources, Categories. One allow-listed Tauri command per query; DOM rendering via `textContent` only; no polling timers (refresh on demand). `TWOLOGIT_DASHBOARD_VIEW` picks the start view (dev aid).
 
+### Engine autostart and dashboard controls (pre-Feature 3, user request)
+
+* The engine starts at Windows sign-in through a per-user Run entry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `2LogIt` = `"<dashboard dir>\2logit-engine.exe" --autostart`; no admin rights). The dashboard is opened only to look at data; closing it never stops the engine.
+* On by default: the first dashboard launch enables it and sets `HKCU\Software\2LogIt\AutostartInitialized` (DWORD 1); a later "off" in the dashboard sticks. A future installer will take over the enabling.
+* Dashboard Settings view: "Start 2LogIt when I sign in" switch with status (on / off / switched off in Windows / path out of date with a Fix button / engine exe missing), engine status with Start engine / Stop engine (in-page confirmation). The engine-not-running error state of every view also offers Start engine.
+* Engine accepts `--autostart` (logged at info) and logs and ignores unknown arguments.
+
 ## Pending features
 
 2. Core activity data model: dashboard inspection UI (developer, against IPC protocol 2)
@@ -60,6 +67,9 @@
 * Config problems never block start-up: an invalid file is renamed `config.toml.invalid-<unix-millis>[-n]` (never overwriting an earlier backup) and defaults are used; if it cannot be renamed it is left untouched; failing to write defaults is only a warning.
 * Timestamps in `app_meta` are Unix seconds, config backup names Unix milliseconds (no date/time dependency yet).
 * Logs never contain personal content (titles, URLs, paths of user files). Logged paths have the user profile replaced by `%USERPROFILE%`; release builds log a panic's location but not its message.
+* Autostart (`crates/dashboard/src/autostart.rs`): registry logic is parameterized by a `Keys` set, tests use a throwaway `HKCU\Software\2LogIt-test-<pid>-<nanos>-<n>` tree and never the real Run key. Stored command is compared case-insensitively with the expected one; a difference means `stale` (Fix rewrites it). `StartupApproved\Run\2LogIt` (12 bytes) is honoured: first byte `03`/`07` = disabled by the user (reported as `disabled_by_windows`, never overridden by the first-launch default or Fix); `02`/`06` or absent = enabled. This byte meaning is observed Windows behaviour, not documented (checked against other entries on the dev machine). Only an explicit "on" in our Settings view writes `02` + 11 zero bytes over a disabled entry. If the engine exe is missing at first launch nothing is written and the marker stays unset, so a later launch retries.
+* Engine start from the dashboard: `CreateProcessW` with `CREATE_NO_WINDOW | DETACHED_PROCESS`, no inherited handles, working directory = engine directory (environment is inherited, so `TWOLOGIT_HOME` carries over); the engine is only launched if no engine already answers; then `engine_status` is polled every 150 ms for up to 3 s. Stop uses IPC `Shutdown`, then waits up to 5 s for the pipe to disappear.
+* Dashboard: new commands `autostart_status`, `set_autostart`, `fix_autostart_path`, `start_engine`, `stop_engine`, each in the build.rs manifest with its own `allow-*` permission in the capability.
 * Dashboard: CSP adds `object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`; only `engine_status` is in the app ACL manifest and the main window's capability grants exactly `allow-engine-status`.
 
 ## Known issues
@@ -83,8 +93,12 @@
 * Strict wire enums (review nit 16): IPC enums (kinds, statuses, end reasons, device kinds, metrics) deserialize strictly, so a newer engine sending a new variant breaks an older client's parsing of that response. Adding a variant therefore requires a protocol version bump (as does any change to `twologit_core::query`); an `unknown` fallback variant could relax this later.
 * Subject merge cost (review nit 17): merging two subjects (e.g. a renamed executable) is only possible today by correcting every span's subject; there is no subject-level alias/merge. Deferred to Feature 10/11.
 * Enum values are guarded by `CHECK` lists; adding one later needs a table rebuild migration (see ADR 0002).
+* Autostart: the Run entry points at the location of the dashboard/engine that was launched first (a dev build under `target\` if that is what is run) until an installer exists; use Settings > Fix after moving the files. Running a dev dashboard on a machine registers that build at sign-in.
+* No tray icon: after sign-in the engine is invisible; the only UI is opening the dashboard (deferred suggestion).
+* Not exercised by clicking (no click automation): the switch, Fix, Start/Stop buttons and the stop confirmation in the page. Their backend logic is covered by tests; the Settings view was only captured as a screenshot (engine stopped and running).
+* Registry tests rely on HKCU being writable; a test that panics before its drop guard could leave a `Software\2LogIt-test-*` key behind (harmless).
 * Placeholder app icon.
-* The dashboard capability grants no permissions; revisit when the UI needs events or windowing APIs.
+* The dashboard capability grants no plugin or core permissions (only the app's own commands); revisit when the UI needs events or windowing APIs.
 
 ## Tests performed
 
@@ -100,6 +114,10 @@ Feature 2 (2026-11-23):
 * Manual (release, `TWOLOGIT_HOME` temp dir): `seed_demo` (25 events, 0 rejected), engine start, `engine_ctl status/db-info/devices/sources/categories/subjects/spans/span/totals` return the seeded data (unknown span -> `not_found`, exit 1), `engine_ctl shutdown` -> exit code 0, WAL checkpointed on close.
 * Upgrade: a real schema-v1 database left by Feature 1 test runs was opened by the new release engine: migrated to v2, device id preserved as the local device "This PC".
 * Dashboard: every view rendered against seeded data and checked from window captures (Overview, Totals, Spans + detail of a corrected span, Subjects, Devices, Sources, Categories, engine-not-running state). Not exercised (no click automation): filter changes, pagination, custom range, search box, include-excluded toggle.
+
+Engine autostart and dashboard controls (2026-11-23):
+* `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`: clean. `cargo test --workspace`: all passed (engine 13 + 5 new flag-parsing tests, dashboard 19 new: autostart 13, engine process 6 of which 1 ignored). The ignored `engine_start_stop_cycle` (real engine start, already-running start, stop, stop when not running) was run manually with `TWOLOGIT_HOME` set and passed. `cargo build --release -p twologit-engine -p twologit-dashboard` OK.
+* Manual (release): with no `2LogIt` value present, launching the dashboard created the Run value `"...\target\release\2logit-engine.exe" --autostart` and the marker; Settings view captured with the engine stopped and running; the exact Run command line started the engine and the log shows "started at Windows sign-in (--autostart)"; `--bogus` is logged as ignored and the engine still runs; `engine_ctl shutdown` stopped it. The registry was restored afterwards (Run value and `HKCU\Software\2LogIt` removed).
 
 ## Performance measurements
 
@@ -133,7 +151,7 @@ Feature 2, release build, same machine, engine idle with no providers and no ope
 
 ## Deferred suggestions
 
-* Autostart of the engine at logon via the `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key (no admin rights needed), with an on/off setting in the dashboard.
+* Tray icon for the engine (status, open dashboard, pause), now that it runs invisibly from sign-in.
 * Process-start detection strategy for Feature 3: compare event-driven options (WMI `Win32_ProcessStartTrace` needs elevation; ETW kernel process provider needs elevation; foreground-window WinEvent hook `EVENT_SYSTEM_FOREGROUND` needs none) against a low-frequency snapshot fallback, and pick the one with no polling at idle.
 * IPC write requests (corrections, rename, exclude, categories, tags) can be routed through `WriterHandle::exec` (runs on the writer connection after pending events).
 * Subject alias/merge table so renamed executables or re-keyed media items can be merged without per-span corrections (review nit 17).

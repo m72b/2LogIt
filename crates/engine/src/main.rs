@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use twologit_core::logging::{self, LogGuard};
 use twologit_core::{AppPaths, Config, ConfigNotice};
+use twologit_engine::cli;
 use twologit_engine::session_end::{self, SessionEndWatcher};
 use twologit_engine::single_instance::{self, Acquired, InstanceGuard, LockScope};
 use twologit_engine::{Engine, EngineError};
@@ -71,7 +72,9 @@ fn main() -> ExitCode {
         }
     };
 
+    let args = cli::parse_args(std::env::args_os().skip(1));
     let result = run(
+        &args,
         &paths,
         &instance,
         watcher.as_ref(),
@@ -141,6 +144,7 @@ fn early_logging(paths: &AppPaths, slot: &mut Option<LogGuard>) {
 }
 
 fn run(
+    args: &cli::Args,
     paths: &AppPaths,
     instance: &InstanceGuard,
     session_end: Option<&SessionEndWatcher>,
@@ -179,6 +183,12 @@ fn run(
             pid = std::process::id(),
             "engine starting"
         );
+        if args.autostart {
+            tracing::info!("started at Windows sign-in (--autostart)");
+        }
+        for arg in &args.unknown {
+            tracing::warn!(argument = %arg, "ignoring unknown command-line argument");
+        }
         for notice in &notices {
             if notice.is_problem() {
                 tracing::warn!("config: {notice}");

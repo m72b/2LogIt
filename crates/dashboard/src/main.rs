@@ -1,6 +1,13 @@
 // No console window in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
+mod engine_proc;
+
+use std::path::PathBuf;
+
+use autostart::{Autostart, AutostartError, Info as AutostartInfo, Keys};
+use engine_proc::{ProcError, StartResult};
 use serde::Serialize;
 use twologit_ipc::model::{
     CategoryRecord, DbInfo, DeviceRecord, Page, SourceRecord, SpanDetail, SpanQuery, SpanRecord,
@@ -97,6 +104,72 @@ async fn get_totals(query: TotalsQuery) -> CmdResult<Totals> {
     Ok(client.totals(&query).await?)
 }
 
+impl From<AutostartError> for CommandError {
+    fn from(e: AutostartError) -> Self {
+        Self {
+            code: "autostart_error",
+            message: e.to_string(),
+        }
+    }
+}
+
+impl From<ProcError> for CommandError {
+    fn from(e: ProcError) -> Self {
+        Self {
+            code: e.code,
+            message: e.message,
+        }
+    }
+}
+
+/// The engine exe: `2logit-engine.exe` in this executable's own directory.
+fn engine_exe() -> CmdResult<PathBuf> {
+    let me = std::env::current_exe().map_err(|e| CommandError {
+        code: "autostart_error",
+        message: format!("cannot locate the dashboard executable: {e}"),
+    })?;
+    Ok(autostart::engine_path_next_to(&me))
+}
+
+fn autostart_for_this_install() -> CmdResult<Autostart> {
+    Ok(Autostart::new(Keys::production(), engine_exe()?))
+}
+
+#[tauri::command]
+fn autostart_status() -> CmdResult<AutostartInfo> {
+    Ok(autostart_for_this_install()?.info()?)
+}
+
+/// The user's switch. Turning it on also re-enables an entry that Task Manager
+/// had disabled (an explicit user action); turning it off removes the Run value.
+#[tauri::command]
+fn set_autostart(enabled: bool) -> CmdResult<AutostartInfo> {
+    let a = autostart_for_this_install()?;
+    a.set_enabled(enabled)?;
+    Ok(a.info()?)
+}
+
+/// Rewrite the Run value with the engine path next to this dashboard.
+#[tauri::command]
+fn fix_autostart_path() -> CmdResult<AutostartInfo> {
+    let a = autostart_for_this_install()?;
+    a.fix_path()?;
+    Ok(a.info()?)
+}
+
+/// Launch the engine detached and wait briefly for it to answer.
+#[tauri::command]
+async fn start_engine() -> CmdResult<StartResult> {
+    Ok(engine_proc::start_engine(&engine_exe()?, engine_proc::START_WAIT).await?)
+}
+
+/// Ask the engine to shut down (tracking pauses until it is started again).
+/// Returns whether it is gone by the time the call returns.
+#[tauri::command]
+async fn stop_engine() -> CmdResult<bool> {
+    Ok(engine_proc::stop_engine(engine_proc::STOP_WAIT).await?)
+}
+
 /// Developer aid: `TWOLOGIT_DASHBOARD_VIEW` picks the view shown at startup
 /// (used to capture screenshots). Only known view names are passed on.
 #[tauri::command]
@@ -109,6 +182,7 @@ fn initial_view() -> Option<String> {
         "devices",
         "sources",
         "categories",
+        "settings",
     ];
     let v = std::env::var("TWOLOGIT_DASHBOARD_VIEW").ok()?;
     let v = v.trim().to_ascii_lowercase();
@@ -118,8 +192,18 @@ fn initial_view() -> Option<String> {
 }
 
 fn main() {
+    // First launch: autostart is on by default (an installer will take over
+    // this job later). A failure here must not keep the dashboard from opening.
+    if let Ok(a) = autostart_for_this_install() {
+        let _ = a.ensure_default();
+    }
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
+            autostart_status,
+            set_autostart,
+            fix_autostart_path,
+            start_engine,
+            stop_engine,
             engine_status,
             db_info,
             list_devices,

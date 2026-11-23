@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Main window: no plugin or core permissions; only the app's own read-only query commands are callable.",
+  "description": "Main window: no plugin or core permissions; only the app's own query commands and the autostart / engine start-stop commands are callable.",
   "windows": ["main"],
-  "permissions": ["allow-engine-status", "allow-db-info", "allow-list-devices", "allow-list-sources", "allow-list-categories", "allow-list-subjects", "allow-list-spans", "allow-get-span", "allow-get-totals", "allow-initial-view"]
+  "permissions": ["allow-engine-status", "allow-db-info", "allow-list-devices", "allow-list-sources", "allow-list-categories", "allow-list-subjects", "allow-list-spans", "allow-get-span", "allow-get-totals", "allow-initial-view", "allow-autostart-status", "allow-set-autostart", "allow-fix-autostart-path", "allow-start-engine", "allow-stop-engine"]
 }

@@ -4,8 +4,9 @@ import { totals } from "./views/totals.js";
 import { spans, spanSelection } from "./views/spans.js";
 import { subjects } from "./views/subjects.js";
 import { devices, sources, categories } from "./views/simple.js";
+import { settings } from "./views/settings.js";
 
-const views = { overview, totals, spans, subjects, devices, sources, categories };
+const views = { overview, totals, spans, subjects, devices, sources, categories, settings };
 const container = document.getElementById("view");
 const buttons = [...document.querySelectorAll("#nav button")];
 

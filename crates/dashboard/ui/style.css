@@ -126,3 +126,14 @@ dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .history { margin: 0.5rem 0; padding: 0.5rem; border: 1px solid var(--line); border-radius: 6px; }
 .before-after { display: grid; grid-template-columns: 1fr 1fr; gap: 0.6rem; }
 pre.json { margin: 0.2rem 0 0; padding: 0.5rem; background: var(--bg); border-radius: 6px; overflow: auto; font-size: 0.8rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Settings view */
+.field.switch { font-size: 1rem; padding: 0.2rem 0; }
+.field.switch input { width: 1.1rem; height: 1.1rem; }
+.warn-text { color: var(--warn); }
+.notice { padding: 0.6rem 0.9rem; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); }
+.notice.ok { border-color: #2a5c47; color: var(--ok); }
+.notice.err { border-color: #6b2b27; color: var(--err); }
+.confirm-box { max-width: 36rem; padding: 0.9rem 1.2rem; border: 1px solid #6a5223; background: #2a2418; border-radius: 8px; }
+.confirm-box .empty-title { color: var(--warn); }
+button.danger { background: #8a2f2a; border-color: #b4403a; color: #fff; }
+.error-box .toolbar { margin-top: 0.6rem; }
