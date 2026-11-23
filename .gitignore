@@ -1,0 +1,11 @@
+/target/
+**/*.rs.bk
+*.pdb
+# Tauri generated
+crates/dashboard/gen/
+# local data
+*.db
+*.db-wal
+*.db-shm
+.vscode/
+.idea/

@@ -1,0 +1,27 @@
+[package]
+name = "twologit-dashboard"
+description = "2LogIt dashboard: Tauri shell that talks to the engine over IPC"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "2logit-dashboard"
+path = "src/main.rs"
+
+[features]
+# Serve the embedded `ui/` assets instead of a dev server. Enabled by default
+# so plain `cargo build` / `cargo run` work without the Tauri CLI.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+twologit-ipc.workspace = true
+tauri.workspace = true
+serde.workspace = true

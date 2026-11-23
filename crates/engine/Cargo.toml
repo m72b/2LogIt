@@ -1,0 +1,40 @@
+[package]
+name = "twologit-engine"
+description = "2LogIt background engine (headless, single instance per user)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "twologit_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "2logit-engine"
+path = "src/main.rs"
+
+[dependencies]
+twologit-core.workspace = true
+twologit-storage.workspace = true
+twologit-ipc.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+# current_thread runtime only: no worker threads, nothing runs while idle.
+tokio = { workspace = true, features = ["rt", "macros", "signal", "sync", "time"] }
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+tempfile.workspace = true

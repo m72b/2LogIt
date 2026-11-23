@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>2LogIt</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main>
+      <h1>2LogIt</h1>
+      <p class="muted">Engine status</p>
+
+      <section id="state" aria-live="polite">
+        <p id="message">Checking&hellip;</p>
+        <dl id="details" hidden>
+          <dt>Engine version</dt><dd id="engine_version"></dd>
+          <dt>Uptime</dt><dd id="uptime"></dd>
+          <dt>Process ID</dt><dd id="pid"></dd>
+          <dt>Database schema</dt><dd id="db_schema_version"></dd>
+          <dt>Providers</dt><dd id="provider_count"></dd>
+        </dl>
+      </section>
+
+      <button id="refresh" type="button">Refresh</button>
+    </main>
+    <script src="app.js"></script>
+  </body>
+</html>
