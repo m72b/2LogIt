@@ -10,8 +10,8 @@ use autostart::{Autostart, AutostartError, Info as AutostartInfo, Keys};
 use engine_proc::{ProcError, StartResult};
 use serde::Serialize;
 use twologit_ipc::model::{
-    CategoryRecord, DbInfo, DeviceRecord, Page, SourceRecord, SpanDetail, SpanQuery, SpanRecord,
-    SubjectQuery, SubjectRecord, Totals, TotalsQuery,
+    CategoryRecord, DbInfo, DeviceRecord, Page, Settings, SourceRecord, SpanDetail, SpanQuery,
+    SpanRecord, SubjectQuery, SubjectRecord, Totals, TotalsQuery,
 };
 use twologit_ipc::{Client, EngineStatus, ErrorCode, IpcError};
 
@@ -102,6 +102,27 @@ async fn get_span(id: i64) -> CmdResult<SpanDetail> {
 async fn get_totals(query: TotalsQuery) -> CmdResult<Totals> {
     let mut client = Client::connect_current_user().await?;
     Ok(client.totals(&query).await?)
+}
+
+/// Exclude (or re-include) a subject: the engine stops recording it and hides
+/// its history from totals while excluded.
+#[tauri::command]
+async fn set_subject_excluded(subject_id: i64, excluded: bool) -> CmdResult<SubjectRecord> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.set_subject_excluded(subject_id, excluded).await?)
+}
+
+#[tauri::command]
+async fn get_settings() -> CmdResult<Settings> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.settings().await?)
+}
+
+/// Out-of-range values are rejected by the engine (`bad_request`).
+#[tauri::command]
+async fn set_settings(idle_threshold_secs: u32) -> CmdResult<Settings> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.set_settings(idle_threshold_secs).await?)
 }
 
 impl From<AutostartError> for CommandError {
@@ -213,6 +234,9 @@ fn main() {
             list_spans,
             get_span,
             get_totals,
+            set_subject_excluded,
+            get_settings,
+            set_settings,
             initial_view
         ])
         .run(tauri::generate_context!())

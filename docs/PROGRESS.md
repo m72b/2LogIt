@@ -29,10 +29,23 @@
 * Dashboard Settings view: "Start 2LogIt when I sign in" switch with status (on / off / switched off in Windows / path out of date with a Fix button / engine exe missing), engine status with Start engine / Stop engine (in-page confirmation). The engine-not-running error state of every view also offers Start engine.
 * Engine accepts `--autostart` (logged at info) and logs and ignores unknown arguments.
 
+### Feature 3: Windows application tracking
+
+* Dashboard: per-app "Exclude" switch in Subjects (in-page confirmation; excluded apps stop being recorded and their history is hidden from totals) and an "Idle threshold" setting (1–60 min) in Settings.
+
+* Provider `windows.apps` (`crates/engine/src/apps/`): `app_running` (first process creation -> last process exit, all processes of one executable in one span) and `app_foreground` (in front, unlocked, connected, awake, not idle). See [adr/0003-windows-app-tracking.md](adr/0003-windows-app-tracking.md).
+* Detection: WinEvent hooks (foreground, minimize start/end, desktop switch) on a dedicated thread; 250 ms re-check (max 3 s) for windows activated before they are visible and for UWP frames; UWP apps resolved through ApplicationFrameHost's child window and identified by AUMID; Toolhelp snapshot every 60 s (only while a known app has no tracked process) for hidden/tray starts with the exact creation time; thread-pool exit waits with the exact exit time.
+* Known applications = `application` subjects (persisted); built-in ignore list of shell/system hosts; explorer counts only for file windows; the dashboard is tracked like any app.
+* Idle: `GetLastInputInfo`, `[tracking] idle_threshold_secs` (default 300, 60..=3600), 30 s checks only while a foreground span is open, backdated to the last input, 5 s checks while idle; returning and switching apps before the next check credits the old app from the latest input. Exclusive full-screen games and presentation mode never go idle; `QUNS_BUSY` (any full-screen app) only until 2x the threshold.
+* Sleep/resume, lock/unlock, console/remote disconnect through the engine's hidden window (`WM_POWERBROADCAST` plus `RegisterSuspendResumeNotification`, `WM_WTSSESSION_CHANGE`); suspend/resume handled once per sleep; suspend budget 800 ms tracker + 800 ms writer. A shell/secure-desktop end is held 2 s and becomes `lock` if the lock follows. End reasons `sleep`, `lock`, `user_switch`, `idle`, `exited`, `superseded`, `user_edit`.
+* Live exclusion (`subjects.excluded`): open spans end with `user_edit`, nothing new is recorded; re-including starts from that moment.
+* IPC protocol 3: `set_subject_excluded`, `get_settings`, `set_settings` (see `crates/ipc/src/protocol.rs` header and ADR 0003). `engine_ctl` gained `exclude <id>`, `include <id>`, `settings`, `set-idle <secs>`. `Config::update_file` writes settings atomically, keeping unknown keys. `WriterHandle::client()` gives a cloneable job/close handle; `queries::application_subjects` loads the tracker's start-up state.
+* Engine: `EngineOptions`/`start_with_listener` take `EngineSettings { app_tracking, tracking }` (tests use `EngineSettings::without_tracking()`); `Engine::system_event_handler()` is installed on the session-end watcher by `main`.
+
 ## Pending features
 
 2. Core activity data model: dashboard inspection UI (developer, against IPC protocol 2)
-3. Windows application tracking
+3. Windows application tracking: dashboard UI (exclusion toggle, idle threshold setting) against IPC protocol 3
 4. Custom tracking configuration
 5. Website tracking
 6. Game tracking
@@ -71,6 +84,8 @@
 * Engine start from the dashboard: `CreateProcessW` with `CREATE_NO_WINDOW | DETACHED_PROCESS`, no inherited handles, working directory = engine directory (environment is inherited, so `TWOLOGIT_HOME` carries over); the engine is only launched if no engine already answers; then `engine_status` is polled every 150 ms for up to 3 s. Stop uses IPC `Shutdown`, then waits up to 5 s for the pipe to disappear.
 * Dashboard: new commands `autostart_status`, `set_autostart`, `fix_autostart_path`, `start_engine`, `stop_engine`, each in the build.rs manifest with its own `allow-*` permission in the capability.
 * Dashboard: CSP adds `object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`; only `engine_status` is in the app ACL manifest and the main window's capability grants exactly `allow-engine-status`.
+* Feature 3 ([ADR 0003](adr/0003-windows-app-tracking.md)): application identity = lowercase exe file name (UWP: AUMID); names from the version resource; no paths/titles/command lines are read or stored. Known apps = persisted `application` subjects (hybrid rule). `app_running` starts are never before the app's previous local `app_running` end or the last resume (no double counting across restarts/sleep). Exclusion closes with `user_edit`. Write requests run on the writer and notify the tracker inside the writer job. Settings writes keep unknown config keys and never overwrite an invalid file.
+* Engine threads with app tracking: IPC runtime, writer, reader, `2logit-apps` (hooks, blocked in `MsgWaitForMultipleObjectsEx`), session-end window, plus thread-pool exit waits.
 
 ## Known issues
 
@@ -84,7 +99,10 @@
 * Elevated-engine paths (owner set while elevated, token ACCESS_DENIED fallback) are reasoned, not run.
 * Activity queries filter on the `activity_effective` view, whose effective times are `coalesce` expressions, so time-range filters scan instead of using the time indexes. Fine at inspection volumes; revisit (materialised effective range) in Feature 11 if large histories get slow.
 * Totals sum spans of the same kind and subject from different sources without de-duplicating overlaps (background runtime does use unions). Overlap merging belongs to Feature 10.
-* If the machine sleeps with spans open and nothing closes them (sleep handling is Feature 3/10), the next 60 s checkpoint extends them over the sleep. Providers must call `close_all_open(.., Sleep)` on suspend.
+* If the machine sleeps with spans open and nothing closes them, the next 60 s checkpoint extends them over the sleep. Feature 3 closes all spans on `PBT_APMSUSPEND`; if Windows does not deliver it (critical suspend, some Modern Standby transitions), spans can still be extended over the sleep. On Modern Standby the screen-off lock ends foreground time, but `app_running` continues through standby.
+* Feature 3 limitations: UWP apps are detected only when in front (their AUMID key cannot be matched by the exe-name snapshot). Hidden starts of known apps are found up to 60 s late (the start time is still exact). Processes that cannot be opened (protected, other users) are not tracked. Apps sharing an executable file name share a subject. Backdated starts use the current UTC offset. A window that stays invisible for more than 3 s after activation is not counted until the next foreground event. Foreground time in a non-full-screen video player stops after the idle threshold (media is Feature 7). Very short foreground spans from rapid switching are kept (merging is Feature 10). The sleep/resume and lock/unlock paths are covered by unit tests and a message-level test of the hidden window, not by a real suspend or lock of the dev machine. Exit codes are not recorded (no metadata key).
+* Settings writes lose comments in `config.toml` (the `toml` crate does not preserve them).
+* Feature 3 review follow-ups (2026-11-26): `RegisterSuspendResumeNotification` is unverified on real Modern Standby hardware. The idle-return backfill credits from the latest input Windows reports at the switch, which is often the switching input itself (a lower bound). Foreground ends caused by the shell / secure desktop / an invisible window reach the database up to 2 s later (held for the lock grace period). A failed `UnregisterWaitEx` leaks that wait's context and handle (logged). If the wall clock is more than 30 s behind an app's previous running end, its running span is postponed until the clock catches up (no overlap, time before that is not recorded).
 * Crash-recovered spans take the start's UTC offset as their end offset (the offset at the crash is unknown).
 * The privacy checks on names are heuristics (URL and path patterns). A provider could still pass, e.g., a window title as an application's detected name; Feature 3 must use product names, not window titles.
 * `seed_demo` must only run while the engine is stopped (single-writer rule); it does not check.
@@ -119,6 +137,15 @@ Engine autostart and dashboard controls (2026-11-23):
 * `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`: clean. `cargo test --workspace`: all passed (engine 13 + 5 new flag-parsing tests, dashboard 19 new: autostart 13, engine process 6 of which 1 ignored). The ignored `engine_start_stop_cycle` (real engine start, already-running start, stop, stop when not running) was run manually with `TWOLOGIT_HOME` set and passed. `cargo build --release -p twologit-engine -p twologit-dashboard` OK.
 * Manual (release): with no `2LogIt` value present, launching the dashboard created the Run value `"...\target\release\2logit-engine.exe" --autostart` and the marker; Settings view captured with the engine stopped and running; the exact Run command line started the engine and the log shows "started at Windows sign-in (--autostart)"; `--bogus` is logged as ignored and the engine still runs; `engine_ctl shutdown` stopped it. The registry was restored afterwards (Run value and `HKCU\Software\2LogIt` removed).
 
+Feature 3 (2026-11-26):
+* `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`: clean. `cargo test --workspace`: all passed (new: 19 tracker tests with a fake OS, 3 Win32 layer tests, IPC write-request wire format, e2e exclusion + settings over IPC, `application_subjects`, config `update_file` and idle validation, hidden-window power/session dispatch). The ignored real integration test (`apps::tests::real_app_is_tracked_from_start_to_exit`: starts charmap.exe, focuses it from a helper process, closes it) was run manually and passed; it found that apps can be activated before they are visible, which led to the 250 ms re-check.
+* Manual (release, `TWOLOGIT_HOME` = temp dir, confirmed by the log's config path and an unchanged real `%LOCALAPPDATA%\2LogIt`): charmap and winver opened, switched 6 times, winver closed, charmap killed: correct `app_running` (creation -> exit) and `app_foreground` spans; hidden charmap start found by the snapshot with its exact creation time; `exclude 2` closed its span with `user_edit`, `include 2` restarted at that moment; `set-idle 120` persisted (`config.toml`) and survived a restart, `set-idle 10` -> `bad_request`; restart loaded known=3; shutdown closed 2 open spans (`shutdown`), 243 events, 0 rejected.
+
+Feature 3 review fixes (2026-11-26): 14 findings of an independent review fixed (open running span left open when a re-scan found only unwatchable processes; `QUNS_BUSY` limited to 2x the idle threshold; `RegisterSuspendResumeNotification` with an idempotent suspend/resume; leak instead of free on `UnregisterWaitEx` failure; long image paths; CoreWindow preferred for UWP; thread-id reuse race on stop; settings writer without holding the settings lock during file I/O, one thread; start never before the previous end with a clock behind; pending window of the same app keeps the span; lock reason for a shell end just before the lock; rate-limited look-ups for unwatchable apps; idle return + switch credits the old app; suspend within ~2 s).
+* `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`: clean. `cargo test --workspace`: all passed (engine lib 45 + 2 ignored, e2e 5; new tracker tests for the unwatchable re-scan, which was confirmed to fail without the fix, busy full screen, clock behind, lock after a shell end, idle return + switch; e2e test that a duplicate suspend closes nothing new and the next sleep after a resume is handled). Real charmap test (`--ignored`) passed: running 1795725273322 -> 1795725275115 (`exited`), foreground 1795725273810 -> 1795725275096 (`superseded`).
+* Release re-measurement with `TWOLOGIT_HOME` = temp dir (confirmed in the log, real `%LOCALAPPDATA%\2LogIt` unchanged): see the table below.
+* Final coordinator check (release, temp `TWOLOGIT_HOME`, 90 s with real use): Notepad, Character Map, Discord and Claude recorded with running, foreground and derived background totals; Character Map closed after 4 s gave running 4.0 s / foreground 3.5 s. The database contained no `\Users\` path and no username. Engine exit code 0.
+
 ## Performance measurements
 
 Feature 1, release build, Windows 11, 16 logical cores, engine idle with no providers (2026-11-22):
@@ -149,11 +176,35 @@ Feature 2, release build, same machine, engine idle with no providers and no ope
 | Dashboard main process working set (data browser) | ~27.5 MB, plus WebView2 children (~120 MB), only while open |
 | Fresh database size (schema v2, seeds) | 148 KB (37 pages of 4 KB: one per table and index); the demo data still fits in it |
 
+Feature 3, release build, same machine, app tracking on (2026-11-26):
+
+| Metric | Result |
+| --- | --- |
+| CPU over 60 s, a foreground span open (Discord in front, user's session) | 0 ms |
+| CPU over 60 s, taskbar focused (no foreground span; the user brought Discord back during the window) | 0 ms |
+| CPU while driving apps for 56 s (2 launches, 6 switches, close, kill) | 15.6 ms (one scheduler tick) |
+| CPU for 100 foreground switches in 21.6 s | 62.5 ms (~0.6 ms per switch) |
+| Working set / private bytes | 17.1 / 6.3 MB idle; 17.7 / 7.0 MB after the switching run |
+| Threads | 8-9 |
+| Engine exe size | 2.94 MB |
+
+Feature 3 after the review fixes, release build, same machine (2026-11-26):
+
+| Metric | Result |
+| --- | --- |
+| CPU over 60 s, no foreground span open, 2 running spans, no span changes | 0 ms |
+| CPU over 60 s right after start while the user was switching apps (not idle) | 31 ms |
+| CPU for 100 foreground switches in 21.9 s | 125 ms (~1.3 ms per switch; 15.6 ms tick granularity) |
+| Working set / private bytes | 16.3-16.6 / 6.6-7.1 MB idle; 16.8 / 7.3 MB after the switching run |
+| Threads | 8 |
+| Engine exe size | 2.97 MB |
+
 ## Deferred suggestions
 
 * Tray icon for the engine (status, open dashboard, pause), now that it runs invisibly from sign-in.
-* Process-start detection strategy for Feature 3: compare event-driven options (WMI `Win32_ProcessStartTrace` needs elevation; ETW kernel process provider needs elevation; foreground-window WinEvent hook `EVENT_SYSTEM_FOREGROUND` needs none) against a low-frequency snapshot fallback, and pick the one with no polling at idle.
-* IPC write requests (corrections, rename, exclude, categories, tags) can be routed through `WriterHandle::exec` (runs on the writer connection after pending events).
+* Further IPC write requests (corrections, rename, categories, tags) can follow `set_subject_excluded`: `WriterClient::exec` plus `EngineApi::command`.
+* Detect missed suspends (wall-clock jump vs. monotonic clock) and close spans at the jump.
+* Debounce very short foreground spans (Alt+Tab) or leave it to Feature 10 merging.
 * Subject alias/merge table so renamed executables or re-keyed media items can be merged without per-span corrections (review nit 17).
 * Lenient IPC enum decoding (`unknown` fallback) so new kinds do not force a protocol bump (review nit 16).
 * Effective-range index or materialised columns for `activity_effective` if history queries become slow (Feature 11).

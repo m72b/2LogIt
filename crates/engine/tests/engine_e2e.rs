@@ -7,7 +7,7 @@ use twologit_core::{
     ActivityKind, AppPaths, EndReason, ProviderEvent, SourceId, SourceKind, SpanKey, SpanStart,
     SubjectKind, SubjectRef,
 };
-use twologit_engine::{Engine, EngineError, EngineOptions};
+use twologit_engine::{Engine, EngineError, EngineOptions, EngineSettings};
 use twologit_ipc::model::{
     SpanQuery, SpanStatus, SubjectQuery, TotalMetric, TotalsGroupBy, TotalsQuery,
 };
@@ -23,6 +23,7 @@ async fn engine_serves_status_and_shuts_down_on_request() {
     let engine = Engine::start(EngineOptions {
         paths: paths.clone(),
         pipe_name: pipe_name.clone(),
+        settings: EngineSettings::without_tracking(),
     })
     .expect("engine starts");
 
@@ -54,6 +55,7 @@ async fn second_engine_on_same_pipe_fails_cleanly() {
         Engine::start(EngineOptions {
             paths: AppPaths::under_root(tmp.path().join(sub)),
             pipe_name: pipe_name.clone(),
+            settings: EngineSettings::without_tracking(),
         })
     };
     let first = start("a").expect("first engine starts");
@@ -73,6 +75,95 @@ async fn second_engine_on_same_pipe_fails_cleanly() {
 }
 
 #[tokio::test]
+async fn exclusion_and_settings_over_ipc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = AppPaths::under_root(tmp.path());
+    let pipe_name = format!(r"\\.\pipe\2LogIt.test.engine4.{}", std::process::id());
+    let engine = Engine::start(EngineOptions {
+        paths: paths.clone(),
+        pipe_name: pipe_name.clone(),
+        settings: EngineSettings::without_tracking(),
+    })
+    .expect("engine starts");
+    let source = SourceId::new("test.observer").unwrap();
+    let sink = engine.event_sink();
+    sink.emit(ProviderEvent::RegisterSource {
+        id: source.clone(),
+        kind: SourceKind::LocalObserver,
+        display_name: "Test observer".into(),
+    });
+    sink.emit(ProviderEvent::SpanStarted(SpanStart::observed(
+        SpanKey::new(source, 1),
+        SubjectRef::application("Code.exe", "Visual Studio Code").unwrap(),
+        ActivityKind::AppRunning,
+        1_000,
+        0,
+    )));
+    engine.writer().flush_blocking().unwrap();
+
+    let mut client = Client::connect(&pipe_name).await.unwrap();
+    let id = client
+        .subjects(&SubjectQuery::default())
+        .await
+        .unwrap()
+        .items[0]
+        .id;
+    let subject = client.set_subject_excluded(id, true).await.unwrap();
+    assert!(subject.excluded);
+    assert_eq!(subject.canonical_key, "code.exe");
+    assert_eq!(
+        client
+            .subjects(&SubjectQuery::default())
+            .await
+            .unwrap()
+            .total,
+        0,
+        "hidden unless include_excluded"
+    );
+    assert!(
+        !client
+            .set_subject_excluded(id, false)
+            .await
+            .unwrap()
+            .excluded
+    );
+    assert!(matches!(
+        client.set_subject_excluded(999_999, true).await,
+        Err(IpcError::Remote {
+            code: ErrorCode::NotFound,
+            ..
+        })
+    ));
+
+    let settings = client.settings().await.unwrap();
+    assert_eq!(settings.idle_threshold_secs, 300);
+    assert_eq!(
+        (
+            settings.idle_threshold_min_secs,
+            settings.idle_threshold_max_secs
+        ),
+        (60, 3600)
+    );
+    let changed = client.set_settings(600).await.unwrap();
+    assert_eq!(changed.idle_threshold_secs, 600);
+    assert_eq!(client.settings().await.unwrap().idle_threshold_secs, 600);
+    let text = std::fs::read_to_string(paths.config_path()).unwrap();
+    assert!(text.contains("idle_threshold_secs = 600"), "{text}");
+    for bad in [59, 3601, 0] {
+        assert!(matches!(
+            client.set_settings(bad).await,
+            Err(IpcError::Remote {
+                code: ErrorCode::BadRequest,
+                ..
+            })
+        ));
+    }
+    assert_eq!(client.settings().await.unwrap().idle_threshold_secs, 600);
+    drop(client);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn engine_records_events_and_serves_them_over_ipc() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = AppPaths::under_root(tmp.path());
@@ -80,6 +171,7 @@ async fn engine_records_events_and_serves_them_over_ipc() {
     let engine = Engine::start(EngineOptions {
         paths: paths.clone(),
         pipe_name: pipe_name.clone(),
+        settings: EngineSettings::without_tracking(),
     })
     .expect("engine starts");
 
@@ -205,4 +297,73 @@ async fn engine_records_events_and_serves_them_over_ipc() {
         .unwrap();
     assert_eq!(running.end_reason, Some(EndReason::Shutdown));
     assert!(running.end_utc_ms.unwrap() > 1_000);
+}
+
+#[tokio::test]
+async fn suspend_closes_spans_once_per_sleep() {
+    use twologit_engine::session_end::SystemEvent;
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = AppPaths::under_root(tmp.path());
+    let pipe_name = format!(r"\\.\pipe\2LogIt.test.engine5.{}", std::process::id());
+    let engine = Engine::start(EngineOptions {
+        paths: paths.clone(),
+        pipe_name,
+        settings: EngineSettings::without_tracking(),
+    })
+    .expect("engine starts");
+    let source = SourceId::new("test.observer").unwrap();
+    let sink = engine.event_sink();
+    let open = |n: u64| {
+        ProviderEvent::SpanStarted(SpanStart::observed(
+            SpanKey::new(source.clone(), n),
+            SubjectRef::application("a.exe", "A").unwrap(),
+            ActivityKind::AppRunning,
+            1_000 * n as i64,
+            0,
+        ))
+    };
+    sink.emit(ProviderEvent::RegisterSource {
+        id: source.clone(),
+        kind: SourceKind::LocalObserver,
+        display_name: "Test observer".into(),
+    });
+    sink.emit(open(1));
+    let handler = engine.system_event_handler();
+    handler.on_system_event(SystemEvent::Suspend);
+    // A span opened after the suspend (as if by a late provider) is not
+    // touched by a duplicate suspend notification ...
+    sink.emit(open(2));
+    handler.on_system_event(SystemEvent::Suspend);
+    engine.writer().flush_blocking().unwrap();
+    let statuses = || {
+        let db = ReadOnlyDatabase::open(&paths.database_path()).unwrap();
+        let mut spans = queries::list_spans(db.connection(), &SpanQuery::default())
+            .unwrap()
+            .items;
+        spans.sort_by_key(|s| s.start_utc_ms);
+        spans
+            .iter()
+            .map(|s| (s.status, s.end_reason))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        statuses(),
+        [
+            (SpanStatus::Closed, Some(EndReason::Sleep)),
+            (SpanStatus::Open, None)
+        ]
+    );
+    // ... but the next sleep after a resume is handled again.
+    handler.on_system_event(SystemEvent::Resume);
+    handler.on_system_event(SystemEvent::Resume);
+    handler.on_system_event(SystemEvent::Suspend);
+    assert_eq!(
+        statuses(),
+        [
+            (SpanStatus::Closed, Some(EndReason::Sleep)),
+            (SpanStatus::Closed, Some(EndReason::Sleep))
+        ]
+    );
+    drop(handler);
+    engine.shutdown().await;
 }

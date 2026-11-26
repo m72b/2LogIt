@@ -11,7 +11,9 @@ use tokio::time::{sleep, timeout};
 
 use crate::error::{IpcError, Result};
 use crate::frame::{encode, read_message, read_message_within, write_frame};
-use crate::protocol::{DataQuery, EngineStatus, ErrorCode, PROTOCOL_VERSION, Request, Response};
+use crate::protocol::{
+    Command, DataQuery, EngineStatus, ErrorCode, PROTOCOL_VERSION, Request, Response,
+};
 use crate::security::PipeSecurity;
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -57,6 +59,17 @@ pub trait EngineApi: Send + Sync + 'static {
     fn query(&self, query: DataQuery) -> QueryFuture {
         let _ = query;
         Box::pin(async { Response::error(ErrorCode::Unavailable, "this engine serves no data") })
+    }
+    /// Run a write / settings command (protocol 3) and answer with the
+    /// matching response or a [`Response::Error`]. Like [`EngineApi::query`]
+    /// the work should not run on the IPC thread, and it must complete
+    /// (and stay consistent) even if the returned future is dropped, e.g.
+    /// on the IPC timeout. The default answers `unavailable`.
+    fn command(&self, command: Command) -> QueryFuture {
+        let _ = command;
+        Box::pin(async {
+            Response::error(ErrorCode::Unavailable, "this engine accepts no commands")
+        })
     }
 }
 
@@ -263,19 +276,25 @@ async fn dispatch(api: &dyn EngineApi, request: Request) -> (Response, bool) {
             error_response(ErrorCode::BadRequest, "already greeted"),
             false,
         ),
-        data => match DataQuery::from_request(&data) {
-            Some(query) => match timeout(QUERY_TIMEOUT, api.query(query)).await {
+        other => {
+            let future = if let Some(query) = DataQuery::from_request(&other) {
+                api.query(query)
+            } else if let Some(command) = Command::from_request(&other) {
+                api.command(command)
+            } else {
+                return (
+                    error_response(ErrorCode::BadRequest, "unsupported request"),
+                    false,
+                );
+            };
+            match timeout(QUERY_TIMEOUT, future).await {
                 Ok(response) => (response, false),
                 Err(_) => (
-                    error_response(ErrorCode::Unavailable, "the query timed out"),
+                    error_response(ErrorCode::Unavailable, "the request timed out"),
                     false,
                 ),
-            },
-            None => (
-                error_response(ErrorCode::BadRequest, "unsupported request"),
-                false,
-            ),
-        },
+            }
+        }
     }
 }
 

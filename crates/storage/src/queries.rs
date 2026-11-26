@@ -317,6 +317,38 @@ pub fn get_subject(conn: &Connection, id: i64) -> Result<Option<SubjectRecord>> 
     raw.map(subject_record).transpose()
 }
 
+/// What the application tracker needs to know about one application
+/// subject when it starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppSubjectState {
+    pub canonical_key: String,
+    pub excluded: bool,
+    /// Latest end of an `app_running` span of this subject on the local
+    /// device (new spans must not start before it, or totals would count
+    /// the overlap twice).
+    pub last_running_end_utc_ms: Option<UtcMillis>,
+}
+
+/// Every `application` subject with its exclusion flag and the end of its
+/// latest local `app_running` span.
+pub fn application_subjects(conn: &Connection) -> Result<Vec<AppSubjectState>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.canonical_key, s.excluded,
+                (SELECT max(a.end_utc_ms) FROM activity_spans AS a
+                 WHERE a.subject_id = s.id AND a.kind = 'app_running'
+                   AND a.device_id = (SELECT id FROM devices WHERE is_local = 1))
+         FROM subjects AS s WHERE s.kind = 'application'",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(AppSubjectState {
+            canonical_key: r.get(0)?,
+            excluded: r.get(1)?,
+            last_running_end_utc_ms: r.get(2)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 // ---------------------------------------------------------------- spans
 
 const SPAN_COLUMNS: &str = "e.id, e.uuid, e.kind, e.device_id, e.source_id, \

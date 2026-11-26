@@ -1660,3 +1660,84 @@ fn zero_length_spans_count_nowhere() {
         .unwrap();
     assert_eq!((bg.total_ms, bg.span_count), (1_000, 1));
 }
+
+#[test]
+fn application_subjects_for_the_tracker() {
+    let (_tmp, path) = temp_db();
+    let clock = FakeClock::new(10_000, 0);
+    let writer = start_writer(&path, clock, manual_config());
+    let sink = writer.sink();
+    sink.emit(register("t"));
+    sink.emit(started(
+        "t",
+        1,
+        app("a.exe"),
+        ActivityKind::AppRunning,
+        1_000,
+    ));
+    sink.emit(ended("t", 1, 2_000));
+    sink.emit(started(
+        "t",
+        2,
+        app("a.exe"),
+        ActivityKind::AppRunning,
+        3_000,
+    ));
+    sink.emit(ended("t", 2, 5_000));
+    // Foreground spans do not count as running.
+    sink.emit(started(
+        "t",
+        3,
+        app("a.exe"),
+        ActivityKind::AppForeground,
+        6_000,
+    ));
+    sink.emit(ended("t", 3, 7_000));
+    sink.emit(started(
+        "t",
+        4,
+        app("b.exe"),
+        ActivityKind::AppForeground,
+        1_000,
+    ));
+    sink.emit(started(
+        "t",
+        5,
+        SubjectRef::website("example.com").unwrap(),
+        ActivityKind::WebActive,
+        1_000,
+    ));
+    writer.flush_blocking().unwrap();
+    let b_id = writer
+        .exec_blocking(|conn| {
+            Ok(conn.query_row(
+                "SELECT id FROM subjects WHERE canonical_key = 'b.exe'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap();
+    writer
+        .exec_blocking(move |conn| edits::set_subject_excluded(conn, b_id, true, 9_000))
+        .unwrap();
+    let mut subjects = writer
+        .exec_blocking(|conn| queries::application_subjects(conn))
+        .unwrap();
+    subjects.sort_by(|a, b| a.canonical_key.cmp(&b.canonical_key));
+    assert_eq!(
+        subjects,
+        [
+            queries::AppSubjectState {
+                canonical_key: "a.exe".into(),
+                excluded: false,
+                last_running_end_utc_ms: Some(5_000),
+            },
+            queries::AppSubjectState {
+                canonical_key: "b.exe".into(),
+                excluded: true,
+                last_running_end_utc_ms: None,
+            },
+        ]
+    );
+    writer.shutdown();
+}

@@ -12,6 +12,26 @@
 //!   and block (bounded) until the engine calls
 //!   [`SessionEndWatcher::shutdown_complete`], because the process may be
 //!   terminated as soon as the window procedure returns.
+//!
+//! The same window also receives power and session notifications (Feature
+//! 3), forwarded to the [`SystemEventHandler`] the engine installs with
+//! [`SessionEndWatcher::set_handler`]:
+//!
+//! * `WM_POWERBROADCAST`: `PBT_APMSUSPEND` -> [`SystemEvent::Suspend`];
+//!   `PBT_APMRESUMEAUTOMATIC` (always sent) and `PBT_APMRESUMESUSPEND`
+//!   (sent if the user is present) -> [`SystemEvent::Resume`] (handlers must
+//!   treat a second resume as a no-op).
+//!   The window is also registered with `RegisterSuspendResumeNotification`
+//!   (window-handle variant) so Modern Standby entry/exit is reported where
+//!   `WM_POWERBROADCAST` alone may not be (not verified on Modern Standby
+//!   hardware). Duplicates are possible; the engine handles them once.
+//! * `WM_WTSSESSION_CHANGE` (registered with
+//!   `WTSRegisterSessionNotification(NOTIFY_FOR_THIS_SESSION)`): lock,
+//!   unlock, console/remote disconnect and connect. Logoff is handled by
+//!   the end-session path above.
+//!
+//! The handler runs on this window thread; it may block briefly (suspend
+//! handling waits up to ~2 s for spans to be closed).
 
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, mpsc};
@@ -20,15 +40,24 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 use windows::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    RegisterSuspendResumeNotification, UnregisterSuspendResumeNotification,
+};
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
 use windows::Win32::System::Threading::SetProcessShutdownParameters;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetMessageW, GetWindowLongPtrW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+    CREATESTRUCTW, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, MSG, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PostMessageW, PostQuitMessage, RegisterClassExW,
     SetWindowLongPtrW, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_NCCREATE,
-    WM_NCDESTROY, WM_QUERYENDSESSION, WNDCLASSEXW, WS_OVERLAPPED,
+    WM_NCDESTROY, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_WTSSESSION_CHANGE, WNDCLASSEXW,
+    WS_OVERLAPPED, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT,
+    WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{PCWSTR, w};
 
@@ -54,11 +83,78 @@ pub fn configure_process_shutdown() -> Result<()> {
         .map_err(|e| EngineError::SessionWatch(format!("SetProcessShutdownParameters: {e}")))
 }
 
+/// A power or session change delivered to the hidden window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemEvent {
+    /// The machine is about to sleep or hibernate.
+    Suspend,
+    /// The machine woke up (may arrive twice per wake-up).
+    Resume,
+    Lock,
+    Unlock,
+    /// The session lost its console or remote connection (fast user
+    /// switching, RDP).
+    Disconnect,
+    /// The session got a console or remote connection again.
+    Connect,
+}
+
+impl SystemEvent {
+    /// Map a `WM_POWERBROADCAST` / `WM_WTSSESSION_CHANGE` message.
+    pub fn from_message(msg: u32, wparam: usize) -> Option<Self> {
+        let w = wparam as u32;
+        match msg {
+            WM_POWERBROADCAST => match w {
+                PBT_APMSUSPEND => Some(SystemEvent::Suspend),
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => Some(SystemEvent::Resume),
+                _ => None,
+            },
+            WM_WTSSESSION_CHANGE => match w {
+                WTS_SESSION_LOCK => Some(SystemEvent::Lock),
+                WTS_SESSION_UNLOCK => Some(SystemEvent::Unlock),
+                WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => Some(SystemEvent::Disconnect),
+                WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => Some(SystemEvent::Connect),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+/// Receives [`SystemEvent`]s on the window thread.
+pub trait SystemEventHandler: Send + Sync {
+    fn on_system_event(&self, event: SystemEvent);
+}
+
+type HandlerSlot = Mutex<Option<Arc<dyn SystemEventHandler>>>;
+
 struct Shared {
     ending: watch::Sender<bool>,
     complete: Mutex<bool>,
     complete_cv: Condvar,
     block_timeout: Duration,
+    handler: HandlerSlot,
+}
+
+impl Shared {
+    fn dispatch(&self, event: SystemEvent) {
+        let handler = self
+            .handler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        match handler {
+            Some(handler) => {
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handler.on_system_event(event)
+                }));
+                if caught.is_err() {
+                    tracing::error!(?event, "the power/session event handler panicked");
+                }
+            }
+            None => tracing::debug!(?event, "power/session event with no handler installed"),
+        }
+    }
 }
 
 impl Shared {
@@ -102,6 +198,7 @@ impl SessionEndWatcher {
             complete: Mutex::new(false),
             complete_cv: Condvar::new(),
             block_timeout,
+            handler: Mutex::new(None),
         });
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread_shared = shared.clone();
@@ -143,6 +240,16 @@ impl SessionEndWatcher {
     /// shutting down, so it may return (and Windows may end the process).
     pub fn shutdown_complete(&self) {
         self.shared.mark_complete();
+    }
+
+    /// Install (or with `None` remove) the receiver of power and session
+    /// events. Events arriving without a handler are ignored.
+    pub fn set_handler(&self, handler: Option<Arc<dyn SystemEventHandler>>) {
+        *self
+            .shared
+            .handler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = handler;
     }
 
     /// The hidden window, for tests that send it messages.
@@ -237,12 +344,37 @@ fn window_thread(shared: Arc<Shared>, ready: mpsc::Sender<std::result::Result<is
                 return;
             }
         };
+        // Lock/unlock/connect notifications. Best effort: without them the
+        // lock screen is still noticed through the foreground window.
+        let session_notifications =
+            WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
+        if !session_notifications {
+            tracing::warn!("WTSRegisterSessionNotification failed; lock/unlock events unavailable");
+        }
+        // Suspend/resume also on Modern Standby systems, where a plain
+        // top-level window may not get PBT_APMSUSPEND/RESUME* otherwise.
+        // Delivered as WM_POWERBROADCAST too, so a notification can arrive
+        // twice; the handler is idempotent.
+        let power_notify =
+            match RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE) {
+                Ok(handle) => Some(handle),
+                Err(e) => {
+                    tracing::warn!(error = %e, "RegisterSuspendResumeNotification failed");
+                    None
+                }
+            };
         let _ = ready.send(Ok(hwnd.0 as isize));
 
         let mut msg = MSG::default();
         // 0 = WM_QUIT, -1 = error; both end the loop.
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             DispatchMessageW(&msg);
+        }
+        if session_notifications {
+            let _ = WTSUnRegisterSessionNotification(hwnd);
+        }
+        if let Some(handle) = power_notify {
+            let _ = UnregisterSuspendResumeNotification(handle);
         }
         // Normally already destroyed via WM_CLOSE; make sure before `shared`
         // goes away.
@@ -277,6 +409,16 @@ unsafe extern "system" fn window_proc(
                     }
                 }
                 LRESULT(0)
+            }
+            WM_POWERBROADCAST | WM_WTSSESSION_CHANGE => {
+                if let Some(event) = SystemEvent::from_message(msg, wparam.0) {
+                    let shared = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Shared;
+                    if let Some(shared) = shared.as_ref() {
+                        shared.dispatch(event);
+                    }
+                }
+                // TRUE for WM_POWERBROADCAST (never deny a suspend).
+                LRESULT(1)
             }
             WM_DESTROY => {
                 PostQuitMessage(0);
@@ -377,6 +519,55 @@ mod tests {
         assert!(blocked >= Duration::from_millis(250), "{blocked:?}");
         assert!(blocked < Duration::from_secs(5), "{blocked:?}");
         assert!(watcher.is_session_ending());
+    }
+
+    #[test]
+    fn power_and_session_messages_reach_the_handler() {
+        struct Record(Mutex<Vec<SystemEvent>>);
+        impl SystemEventHandler for Record {
+            fn on_system_event(&self, event: SystemEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+        let watcher = SessionEndWatcher::start().unwrap();
+        let hwnd = watcher.hwnd_raw();
+        // Without a handler: ignored, still answered TRUE.
+        assert_eq!(
+            send(hwnd, WM_POWERBROADCAST, PBT_APMSUSPEND as usize),
+            LRESULT(1)
+        );
+        let record = Arc::new(Record(Mutex::new(Vec::new())));
+        watcher.set_handler(Some(record.clone()));
+        for (msg, w) in [
+            (WM_POWERBROADCAST, PBT_APMSUSPEND),
+            (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC),
+            (WM_POWERBROADCAST, PBT_APMRESUMESUSPEND),
+            (WM_POWERBROADCAST, 0x000A), // PBT_APMPOWERSTATUSCHANGE: ignored
+            (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK),
+            (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK),
+            (WM_WTSSESSION_CHANGE, WTS_CONSOLE_DISCONNECT),
+            (WM_WTSSESSION_CHANGE, WTS_REMOTE_CONNECT),
+            (WM_WTSSESSION_CHANGE, 5), // WTS_SESSION_LOGON: ignored
+        ] {
+            send(hwnd, msg, w as usize);
+        }
+        assert_eq!(
+            *record.0.lock().unwrap(),
+            [
+                SystemEvent::Suspend,
+                SystemEvent::Resume,
+                SystemEvent::Resume,
+                SystemEvent::Lock,
+                SystemEvent::Unlock,
+                SystemEvent::Disconnect,
+                SystemEvent::Connect,
+            ]
+        );
+        watcher.set_handler(None);
+        send(hwnd, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize);
+        assert_eq!(record.0.lock().unwrap().len(), 7);
+        // End-session handling is unaffected.
+        assert_eq!(send(hwnd, WM_QUERYENDSESSION, 0), LRESULT(1));
     }
 
     #[test]

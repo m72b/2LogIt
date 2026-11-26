@@ -12,16 +12,30 @@
 //!   `list_sources`, `list_categories`, `list_subjects`, `list_spans`,
 //!   `get_span`, `get_totals`) and the error codes `not_found`,
 //!   `unavailable`, `response_too_large`, `internal`.
+//! * 3: the first write requests and settings (Feature 3):
+//!   - `{"type":"set_subject_excluded","subject_id":12,"excluded":true}`
+//!     -> `{"type":"subject", ...SubjectRecord}` (the updated subject).
+//!     Excluding an application also stops tracking it immediately (its
+//!     open spans end with reason `user_edit`); its history is already left
+//!     out of totals. `not_found` if the subject does not exist.
+//!   - `{"type":"get_settings"}` -> `{"type":"settings", ...Settings}`.
+//!   - `{"type":"set_settings","idle_threshold_secs":300}` -> the new
+//!     `settings`. Validated (`bad_request` outside
+//!     `idle_threshold_min_secs..=idle_threshold_max_secs`), written
+//!     atomically to `config.toml` and applied without a restart.
+//!     `internal` if the config file could not be written (e.g. the user
+//!     left it invalid); nothing changes then.
+//!   - the `records` (`SubjectRecord`, `Settings`) are in `twologit_core::query`.
 
 use serde::{Deserialize, Serialize};
 use twologit_core::query::{
-    CategoryRecord, DbInfo, DeviceRecord, Page, SourceRecord, SpanDetail, SpanQuery, SpanRecord,
-    SubjectQuery, SubjectRecord, Totals, TotalsQuery,
+    CategoryRecord, DbInfo, DeviceRecord, Page, Settings, SourceRecord, SpanDetail, SpanQuery,
+    SpanRecord, SubjectQuery, SubjectRecord, Totals, TotalsQuery,
 };
 
 /// Bump on any incompatible change to the messages below or to the records
 /// in `twologit_core::query`.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -55,6 +69,51 @@ pub enum Request {
     },
     /// -> [`Response::Totals`]. Fields of [`TotalsQuery`] are inline.
     GetTotals(TotalsQuery),
+
+    // ---- writes and settings (protocol 3) ----
+    /// Exclude a subject from tracking and totals (or include it again).
+    /// -> [`Response::Subject`], or [`ErrorCode::NotFound`].
+    SetSubjectExcluded {
+        subject_id: i64,
+        excluded: bool,
+    },
+    /// -> [`Response::Settings`]
+    GetSettings,
+    /// Change the idle threshold (seconds). -> [`Response::Settings`], or
+    /// [`ErrorCode::BadRequest`] if out of range.
+    SetSettings {
+        idle_threshold_secs: u32,
+    },
+}
+
+/// The write / settings requests, as handed to [`crate::EngineApi::command`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    SetSubjectExcluded { subject_id: i64, excluded: bool },
+    GetSettings,
+    SetSettings { idle_threshold_secs: u32 },
+}
+
+impl Command {
+    /// The command a request asks for, or `None` for the other requests.
+    pub fn from_request(request: &Request) -> Option<Command> {
+        match *request {
+            Request::SetSubjectExcluded {
+                subject_id,
+                excluded,
+            } => Some(Command::SetSubjectExcluded {
+                subject_id,
+                excluded,
+            }),
+            Request::GetSettings => Some(Command::GetSettings),
+            Request::SetSettings {
+                idle_threshold_secs,
+            } => Some(Command::SetSettings {
+                idle_threshold_secs,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// The data requests, as handed to [`crate::EngineApi::query`].
@@ -82,7 +141,13 @@ impl DataQuery {
             Request::ListSpans(q) => DataQuery::Spans(q.clone()),
             Request::GetSpan { id } => DataQuery::Span { id: *id },
             Request::GetTotals(q) => DataQuery::Totals(q.clone()),
-            Request::Hello { .. } | Request::Ping | Request::GetStatus | Request::Shutdown => {
+            Request::Hello { .. }
+            | Request::Ping
+            | Request::GetStatus
+            | Request::Shutdown
+            | Request::SetSubjectExcluded { .. }
+            | Request::GetSettings
+            | Request::SetSettings { .. } => {
                 return None;
             }
         })
@@ -113,6 +178,10 @@ pub enum Response {
     Spans(Page<SpanRecord>),
     Span(Box<SpanDetail>),
     Totals(Totals),
+    /// Answer to `set_subject_excluded`: the subject after the change.
+    Subject(SubjectRecord),
+    /// Answer to `get_settings` / `set_settings`.
+    Settings(Settings),
     Error {
         code: ErrorCode,
         message: String,
@@ -253,6 +322,53 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Response::Devices { items: vec![] }).unwrap(),
             r#"{"type":"devices","items":[]}"#
+        );
+    }
+
+    #[test]
+    fn write_requests_wire_format() {
+        let r: Request = serde_json::from_str(
+            r#"{"type":"set_subject_excluded","subject_id":12,"excluded":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Command::from_request(&r),
+            Some(Command::SetSubjectExcluded {
+                subject_id: 12,
+                excluded: true
+            })
+        );
+        assert_eq!(DataQuery::from_request(&r), None);
+        // Both fields are required and typed.
+        for bad in [
+            r#"{"type":"set_subject_excluded","subject_id":12}"#,
+            r#"{"type":"set_subject_excluded","subject_id":"12","excluded":true}"#,
+            r#"{"type":"set_settings"}"#,
+            r#"{"type":"set_settings","idle_threshold_secs":-1}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(bad).is_err(), "{bad}");
+        }
+        let r: Request =
+            serde_json::from_str(r#"{"type":"set_settings","idle_threshold_secs":600}"#).unwrap();
+        assert_eq!(
+            Command::from_request(&r),
+            Some(Command::SetSettings {
+                idle_threshold_secs: 600
+            })
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::GetSettings).unwrap(),
+            r#"{"type":"get_settings"}"#
+        );
+        assert_eq!(Command::from_request(&Request::Ping), None);
+        let settings = Response::Settings(Settings {
+            idle_threshold_secs: 300,
+            idle_threshold_min_secs: 60,
+            idle_threshold_max_secs: 3600,
+        });
+        assert_eq!(
+            serde_json::to_string(&settings).unwrap(),
+            r#"{"type":"settings","idle_threshold_secs":300,"idle_threshold_min_secs":60,"idle_threshold_max_secs":3600}"#
         );
     }
 }

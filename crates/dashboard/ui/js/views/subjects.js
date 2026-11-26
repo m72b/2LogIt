@@ -1,4 +1,4 @@
-import { api } from "../api.js";
+import { api, describeError } from "../api.js";
 import { badge, el, emptyState, labeled, pager, select, table } from "../dom.js";
 import { humanize } from "../format.js";
 import { mountView } from "../view.js";
@@ -54,7 +54,64 @@ export function subjects(container) {
         return;
       }
       const catName = new Map(cats.map((c) => [c.id, c.name]));
-      out.append(
+      // Confirmation box and result/error line shown above the table.
+      const slot = el("div", {});
+      const note = el("p", { class: "notice", role: "status", hidden: true });
+      const showNote = (kind, text) => {
+        note.className = `notice ${kind}`;
+        note.textContent = text;
+        note.hidden = false;
+      };
+      let tableNode = null;
+      const rerender = () => {
+        const fresh = renderTable();
+        tableNode.replaceWith(fresh);
+        tableNode = fresh;
+      };
+      async function applyExclusion(subject, excluded, control) {
+        control.disabled = true;
+        try {
+          const updated = await api.setSubjectExcluded(subject.id, excluded);
+          Object.assign(subject, updated);
+          showNote(
+            "ok",
+            excluded
+              ? `${subject.display_name} is excluded: it is no longer recorded and its history is hidden from totals.`
+              : `${subject.display_name} is included again and will be recorded.`,
+          );
+        } catch (err) {
+          const d = describeError(err);
+          showNote("err", `${d.title}: ${d.text}`);
+        }
+        rerender();
+      }
+      function confirmExclude(subject, control) {
+        control.checked = false; // stays off until the user confirms
+        const cancel = el("button", { type: "button" }, "Cancel");
+        const confirm = el("button", { type: "button", class: "danger" }, "Exclude");
+        cancel.addEventListener("click", () => slot.replaceChildren());
+        confirm.addEventListener("click", () => {
+          slot.replaceChildren();
+          applyExclusion(subject, true, control);
+        });
+        slot.replaceChildren(
+          el(
+            "div",
+            { class: "confirm-box", role: "alertdialog", "aria-label": `Confirm excluding ${subject.display_name}` },
+            el("p", { class: "empty-title" }, `Exclude ${subject.display_name}?`),
+            el(
+              "p",
+              {},
+              "2LogIt will stop recording this subject entirely (any open time for it ends now) and " +
+                "hide its history from totals. You can include it again later (use \"Include excluded\" " +
+                "to list excluded subjects).",
+            ),
+            el("div", { class: "toolbar" }, confirm, cancel),
+          ),
+        );
+        cancel.focus();
+      }
+      const renderTable = () =>
         table(
           [
             { label: "Name", render: (s) => s.display_name },
@@ -62,9 +119,25 @@ export function subjects(container) {
             { label: "Canonical key", class: "mono", render: (s) => s.canonical_key },
             { label: "Category", render: (s) => (s.category_id === null ? "" : (catName.get(s.category_id) ?? `#${s.category_id}`)) },
             { label: "", render: (s) => (s.excluded ? badge("excluded", "warn") : "") },
+            {
+              label: "Exclude",
+              render: (s) => {
+                const box = el("input", { type: "checkbox", checked: s.excluded, "aria-label": `Exclude ${s.display_name}` });
+                box.addEventListener("change", () => {
+                  if (box.checked) confirmExclude(s, box);
+                  else applyExclusion(s, false, box);
+                });
+                return box;
+              },
+            },
           ],
           page.items,
-        ),
+        );
+      tableNode = renderTable();
+      out.append(
+        slot,
+        note,
+        tableNode,
         pager({ offset: page.offset, limit: PAGE, total: page.total, onChange: go }),
       );
     },

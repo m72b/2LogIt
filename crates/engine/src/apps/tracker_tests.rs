@@ -1,0 +1,995 @@
+//! Tracker logic against a fake OS.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+
+use twologit_core::{
+    ActivityKind, ChannelSink, EndReason, MetaKey, MetaValue, ProviderEvent, SpanKey, UtcMillis,
+};
+
+use super::*;
+
+#[derive(Default)]
+struct State {
+    now: UtcMillis,
+    mono: u64,
+    foreground: Hwnd,
+    windows: HashMap<Hwnd, WindowInfo>,
+    hosted: HashMap<Hwnd, u32>,
+    procs: HashMap<u32, ProcInfo>,
+    aumids: HashMap<u32, String>,
+    watches: HashMap<WatchId, ProcId>,
+    next_watch: WatchId,
+    unwatched: Vec<WatchId>,
+    /// Time of the last input; `None` = the user is active right now.
+    last_input: Option<UtcMillis>,
+    fullscreen: Fullscreen,
+    find_calls: usize,
+    /// Processes whose exit cannot be watched (watch_exit returns None).
+    unwatchable: HashSet<u32>,
+}
+
+#[derive(Clone, Default)]
+struct FakeOs(Rc<RefCell<State>>);
+
+impl AppOs for FakeOs {
+    fn now_ms(&self) -> UtcMillis {
+        self.0.borrow().now
+    }
+    fn tz_offset_min(&self) -> TzOffsetMin {
+        60
+    }
+    fn mono_ms(&self) -> u64 {
+        self.0.borrow().mono
+    }
+    fn foreground_window(&self) -> Hwnd {
+        self.0.borrow().foreground
+    }
+    fn window_info(&self, hwnd: Hwnd) -> Option<WindowInfo> {
+        self.0.borrow().windows.get(&hwnd).cloned()
+    }
+    fn hosted_app_pid(&self, frame: Hwnd, _host_pid: u32) -> Option<u32> {
+        self.0.borrow().hosted.get(&frame).copied()
+    }
+    fn process_info(&mut self, pid: u32) -> Option<ProcInfo> {
+        self.0.borrow().procs.get(&pid).cloned()
+    }
+    fn app_user_model_id(&self, pid: u32) -> Option<String> {
+        self.0.borrow().aumids.get(&pid).cloned()
+    }
+    fn find_processes(&mut self, exe_names: &HashSet<String>) -> Vec<ProcInfo> {
+        let mut s = self.0.borrow_mut();
+        s.find_calls += 1;
+        let mut found: Vec<ProcInfo> = s
+            .procs
+            .values()
+            .filter(|p| exe_names.contains(&p.exe_name.to_lowercase()))
+            .cloned()
+            .collect();
+        found.sort_by_key(|p| p.id.pid);
+        found
+    }
+    fn watch_exit(&mut self, proc: ProcId) -> Option<WatchId> {
+        let mut s = self.0.borrow_mut();
+        if s.unwatchable.contains(&proc.pid) || s.procs.get(&proc.pid).map(|p| p.id) != Some(proc) {
+            return None;
+        }
+        s.next_watch += 1;
+        let id = s.next_watch;
+        s.watches.insert(id, proc);
+        Some(id)
+    }
+    fn unwatch(&mut self, watch: WatchId) {
+        let mut s = self.0.borrow_mut();
+        if s.watches.remove(&watch).is_some() {
+            s.unwatched.push(watch);
+        }
+    }
+    fn idle_ms(&self) -> u64 {
+        let s = self.0.borrow();
+        s.last_input.map_or(0, |t| (s.now - t).max(0) as u64)
+    }
+    fn fullscreen(&self) -> Fullscreen {
+        self.0.borrow().fullscreen
+    }
+}
+
+/// A readable span event: (verb, kind, app key, time, reason).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ev(
+    &'static str,
+    ActivityKind,
+    String,
+    UtcMillis,
+    Option<EndReason>,
+);
+
+fn start(kind: ActivityKind, key: &str, at: UtcMillis) -> Ev {
+    Ev("start", kind, key.into(), at, None)
+}
+fn end(kind: ActivityKind, key: &str, at: UtcMillis, reason: EndReason) -> Ev {
+    Ev("end", kind, key.into(), at, Some(reason))
+}
+use ActivityKind::{AppForeground as FG, AppRunning as RUN};
+
+struct Harness {
+    os: FakeOs,
+    tracker: Tracker<FakeOs>,
+    rx: Receiver<ProviderEvent>,
+    keys: HashMap<SpanKey, (ActivityKind, String)>,
+    /// Every start event, for metadata/subject checks.
+    starts: Vec<SpanStart>,
+}
+
+impl Harness {
+    fn new(init: AppsInit) -> Self {
+        let os = FakeOs::default();
+        os.0.borrow_mut().now = 1_000;
+        os.0.borrow_mut().mono = 1_000_000;
+        let (sink, rx) = ChannelSink::new();
+        let tracker = Tracker::new(
+            os.clone(),
+            Arc::new(sink),
+            AppsInit {
+                idle_threshold_secs: if init.idle_threshold_secs == 0 {
+                    300
+                } else {
+                    init.idle_threshold_secs
+                },
+                ..init
+            },
+        );
+        Self {
+            os,
+            tracker,
+            rx,
+            keys: HashMap::new(),
+            starts: Vec::new(),
+        }
+    }
+
+    fn known(keys: &[&str]) -> Self {
+        Self::new(AppsInit {
+            known: keys.iter().map(|k| k.to_string()).collect(),
+            ..AppsInit::default()
+        })
+    }
+
+    fn spawn(&self, pid: u32, exe: &str, name: Option<&str>, created: UtcMillis) {
+        self.os.0.borrow_mut().procs.insert(
+            pid,
+            ProcInfo {
+                id: ProcId {
+                    pid,
+                    created_ms: created,
+                },
+                exe_name: exe.into(),
+                product_name: name.map(Into::into),
+                publisher: Some("Contoso".into()),
+                product_version: Some("1.2.3".into()),
+            },
+        );
+    }
+
+    fn window(&self, hwnd: Hwnd, pid: u32, class: &str) {
+        self.os.0.borrow_mut().windows.insert(
+            hwnd,
+            WindowInfo {
+                pid,
+                class: class.into(),
+                visible: true,
+                top_level: true,
+                minimized: false,
+                cloaked: false,
+            },
+        );
+    }
+
+    fn set_now(&self, now: UtcMillis) {
+        let mut s = self.os.0.borrow_mut();
+        let delta = (now - s.now).max(0) as u64;
+        s.now = now;
+        s.mono += delta;
+    }
+
+    /// Move time forward, firing timers as they come due.
+    fn advance_to(&mut self, now: UtcMillis) {
+        loop {
+            let current = self.os.0.borrow().now;
+            match self.tracker.next_wake_in_ms() {
+                Some(wait) if current + wait as UtcMillis <= now => {
+                    self.set_now(current + wait as UtcMillis);
+                    self.tracker.on_timer();
+                }
+                _ => break,
+            }
+        }
+        self.set_now(now);
+    }
+
+    fn focus(&mut self, hwnd: Hwnd, at: UtcMillis) {
+        self.advance_to(at);
+        self.os.0.borrow_mut().foreground = hwnd;
+        self.tracker.handle(Input::WinEvent {
+            kind: WinEventKind::Foreground,
+            hwnd,
+        });
+    }
+
+    fn exit(&mut self, pid: u32, at: UtcMillis) {
+        self.advance_to(at);
+        let watch = {
+            let mut s = self.os.0.borrow_mut();
+            let proc = s.procs.remove(&pid).expect("live process").id;
+            s.watches.iter().find(|(_, p)| **p == proc).map(|(w, _)| *w)
+        };
+        if let Some(watch) = watch {
+            self.tracker
+                .handle(Input::ProcessExited { watch, exit_ms: at });
+        }
+    }
+
+    fn input(&mut self, input: Input) {
+        self.tracker.handle(input);
+    }
+
+    /// Span events since the last call (RegisterSource is checked and
+    /// skipped).
+    fn events(&mut self) -> Vec<Ev> {
+        let mut out = Vec::new();
+        for event in self.rx.try_iter() {
+            match event {
+                ProviderEvent::RegisterSource { id, .. } => assert_eq!(id.as_str(), SOURCE_ID),
+                ProviderEvent::SpanStarted(s) => {
+                    assert_eq!(s.key.source.as_str(), SOURCE_ID);
+                    assert_eq!(s.tz_offset_min, 60);
+                    let key = s.subject.canonical_key.clone();
+                    assert!(
+                        self.keys
+                            .insert(s.key.clone(), (s.kind, key.clone()))
+                            .is_none_or(|(k, old)| k == s.kind && old == key),
+                        "span keys are stable per (app, kind)"
+                    );
+                    out.push(start(s.kind, &key, s.at_ms));
+                    self.starts.push(s);
+                }
+                ProviderEvent::SpanEnded {
+                    key, at_ms, reason, ..
+                } => {
+                    let (kind, app) = self.keys.get(&key).expect("ended a started span").clone();
+                    out.push(end(kind, &app, at_ms, reason));
+                }
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        out
+    }
+}
+
+#[test]
+fn switch_a_b_a() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(10, "A.exe", Some("App A"), 500);
+    h.spawn(20, "b.exe", Some("App B"), 600);
+    h.window(1, 10, "AWindow");
+    h.window(2, 20, "BWindow");
+    h.tracker.start();
+    assert_eq!(h.events(), []);
+
+    h.focus(1, 1_000);
+    assert_eq!(
+        h.events(),
+        [start(RUN, "a.exe", 500), start(FG, "a.exe", 1_000)]
+    );
+    assert_eq!(h.starts[0].subject.detected_name, "App A");
+    assert_eq!(h.starts[0].subject.canonical_key, "a.exe");
+    let meta = h.starts[0].metadata.as_ref().unwrap();
+    assert_eq!(
+        meta.get(MetaKey::Publisher),
+        Some(&MetaValue::Text("Contoso".into()))
+    );
+    assert_eq!(h.starts[1].parent, Some(h.starts[0].key.clone()));
+
+    h.focus(2, 2_000);
+    assert_eq!(
+        h.events(),
+        [
+            start(RUN, "b.exe", 600),
+            end(FG, "a.exe", 2_000, EndReason::Superseded),
+            start(FG, "b.exe", 2_000)
+        ]
+    );
+    h.focus(1, 3_000);
+    assert_eq!(
+        h.events(),
+        [
+            end(FG, "b.exe", 3_000, EndReason::Superseded),
+            start(FG, "a.exe", 3_000)
+        ]
+    );
+    // Another window of the same app: no new span.
+    h.window(3, 10, "AWindow2");
+    h.focus(3, 3_500);
+    assert_eq!(h.events(), []);
+}
+
+#[test]
+fn processes_of_one_app_share_one_running_span_until_the_last_exits() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(10, "multi.exe", Some("Multi"), 100);
+    h.spawn(11, "multi.exe", Some("Multi"), 200);
+    h.spawn(12, "multi.exe", Some("Multi"), 300);
+    h.window(1, 11, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    assert_eq!(
+        h.events(),
+        [start(RUN, "multi.exe", 100), start(FG, "multi.exe", 1_000)]
+    );
+    h.focus(0, 1_500); // desktop
+    h.advance_to(1_500 + LOCK_GRACE_MS as i64);
+    assert_eq!(
+        h.events(),
+        [end(FG, "multi.exe", 1_500, EndReason::Superseded)],
+        "a shell end is held for the lock grace period, then emitted with its time"
+    );
+    h.exit(10, 2_000);
+    h.exit(12, 3_000);
+    assert_eq!(h.events(), [], "other processes are still running");
+    h.exit(11, 4_000);
+    assert_eq!(
+        h.events(),
+        [end(RUN, "multi.exe", 4_000, EndReason::Exited)]
+    );
+    assert_eq!(h.os.0.borrow().watches.len(), 0, "all watches released");
+}
+
+#[test]
+fn unwatched_process_found_on_last_exit_keeps_the_span_open() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(10, "browser.exe", Some("Browser"), 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    // A child process started after we looked.
+    h.spawn(11, "browser.exe", Some("Browser"), 1_500);
+    h.exit(10, 2_000);
+    assert_eq!(h.events(), [], "the running span continues with the child");
+    h.exit(11, 3_000);
+    assert_eq!(
+        h.events(),
+        [
+            end(FG, "browser.exe", 3_000, EndReason::Exited),
+            end(RUN, "browser.exe", 3_000, EndReason::Exited)
+        ]
+    );
+}
+
+#[test]
+fn crash_while_in_front_ends_both_spans_at_the_exit_time() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(10, "crashy.exe", None, 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    assert_eq!(
+        h.starts[0].subject.detected_name, "crashy",
+        "falls back to the stem"
+    );
+    // The exit is reported late; the recorded end is the exit time.
+    h.exit(10, 5_000);
+    assert_eq!(
+        h.events(),
+        [
+            end(FG, "crashy.exe", 5_000, EndReason::Exited),
+            end(RUN, "crashy.exe", 5_000, EndReason::Exited)
+        ]
+    );
+    // Focus moving away afterwards changes nothing.
+    h.focus(0, 6_000);
+    assert_eq!(h.events(), []);
+}
+
+#[test]
+fn known_app_started_hidden_is_found_by_the_snapshot_with_its_creation_time() {
+    let mut h = Harness::new(AppsInit {
+        known: vec!["tray.exe".into(), "sync.exe".into(), "late.exe".into()],
+        last_running_end: HashMap::from([("late.exe".to_owned(), 700)]),
+        ..AppsInit::default()
+    });
+    h.spawn(30, "Tray.exe", Some("Tray"), 400);
+    h.spawn(31, "late.exe", Some("Late"), 500);
+    h.tracker.start();
+    let mut events = h.events();
+    events.sort_by_key(|e| e.2.clone());
+    assert_eq!(
+        events,
+        [
+            // Never before the end of the previous run's span.
+            start(RUN, "late.exe", 700),
+            start(RUN, "tray.exe", 400),
+        ]
+    );
+    // A known app started later, without a window: found within 60 s,
+    // backdated to its creation time.
+    h.spawn(40, "sync.exe", Some("Sync"), 20_000);
+    h.advance_to(20_000 + 61_000);
+    assert_eq!(h.events(), [start(RUN, "sync.exe", 20_000)]);
+    // Nothing left to look for: no snapshot timer.
+    assert_eq!(h.tracker.next_wake_in_ms(), None);
+    h.exit(40, 90_000);
+    assert_eq!(
+        h.events(),
+        [end(RUN, "sync.exe", 90_000, EndReason::Exited)]
+    );
+    assert!(
+        h.tracker.next_wake_in_ms().is_some(),
+        "looking for sync.exe again"
+    );
+}
+
+#[test]
+fn unknown_windowless_processes_are_ignored() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(50, "worker.exe", Some("Worker"), 100);
+    h.tracker.start();
+    h.advance_to(500_000);
+    assert_eq!(h.events(), []);
+    assert_eq!(h.tracker.next_wake_in_ms(), None, "no timers at all");
+    assert_eq!(h.os.0.borrow().find_calls, 0);
+}
+
+#[test]
+fn uwp_apps_resolve_through_their_frame_host() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(
+        40,
+        "ApplicationFrameHost.exe",
+        Some("Application Frame Host"),
+        10,
+    );
+    h.spawn(41, "CalculatorApp.exe", Some("Calculator"), 900);
+    h.os.0
+        .borrow_mut()
+        .aumids
+        .insert(41, "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into());
+    h.window(4, 40, "ApplicationFrameWindow");
+    h.tracker.start();
+
+    // The app window is not attached yet: nothing, and a retry is scheduled.
+    h.focus(4, 1_000);
+    assert_eq!(h.events(), []);
+    assert_eq!(h.tracker.next_wake_in_ms(), Some(PENDING_RETRY_MS));
+    h.advance_to(1_400);
+    h.os.0.borrow_mut().hosted.insert(4, 41);
+    h.advance_to(2_000);
+    let key = "microsoft.windowscalculator_8wekyb3d8bbwe!app";
+    assert_eq!(h.events(), [start(RUN, key, 900), start(FG, key, 1_500)]);
+    let s = &h.starts[0];
+    assert_eq!(s.subject.detected_name, "Calculator");
+    let meta = s.metadata.as_ref().unwrap();
+    assert_eq!(
+        meta.get(MetaKey::AppId),
+        Some(&MetaValue::Text(
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into()
+        ))
+    );
+    assert_eq!(
+        meta.get(MetaKey::ExeName),
+        Some(&MetaValue::Text("calculatorapp.exe".into()))
+    );
+    // The frame host itself never becomes an app; the exit of the real
+    // process ends the spans.
+    h.exit(41, 3_000);
+    assert_eq!(
+        h.events(),
+        [
+            end(FG, key, 3_000, EndReason::Exited),
+            end(RUN, key, 3_000, EndReason::Exited)
+        ]
+    );
+}
+
+#[test]
+fn idle_ends_foreground_at_the_last_input_and_resumes_on_input() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(10, "a.exe", Some("A"), 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    assert_eq!(h.tracker.next_wake_in_ms(), Some(ACTIVE_IDLE_CHECK_MS));
+
+    // Last input at 50_000. Checks run every 30 s (31_000, 61_000, ...);
+    // at 331_000 the user has been idle 281 s, at 361_000 311 s >= 300 s.
+    h.advance_to(50_000);
+    h.os.0.borrow_mut().last_input = Some(50_000);
+    h.advance_to(360_000);
+    assert_eq!(h.events(), [], "not idle long enough yet");
+    h.advance_to(361_000);
+    // Backdated to the last input.
+    assert_eq!(h.events(), [end(FG, "a.exe", 50_000, EndReason::Idle)]);
+    assert_eq!(h.tracker.next_wake_in_ms(), Some(IDLE_RESUME_CHECK_MS));
+    // Still idle: cheap 5 s checks, nothing recorded.
+    h.advance_to(402_000);
+    assert_eq!(h.events(), []);
+    // Input at 402_000; noticed at the next 5 s check (406_000), the new
+    // span starts at the input.
+    h.os.0.borrow_mut().last_input = Some(402_000);
+    h.advance_to(406_000);
+    assert_eq!(h.events(), [start(FG, "a.exe", 402_000)]);
+    assert_eq!(h.tracker.next_wake_in_ms(), Some(ACTIVE_IDLE_CHECK_MS));
+}
+
+#[test]
+fn fullscreen_apps_never_go_idle() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(10, "player.exe", Some("Player"), 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    {
+        let mut s = h.os.0.borrow_mut();
+        s.last_input = Some(5_000);
+        s.fullscreen = Fullscreen::Exclusive;
+    }
+    h.advance_to(2_000_000);
+    assert_eq!(h.events(), []);
+    h.os.0.borrow_mut().fullscreen = Fullscreen::No;
+    h.advance_to(2_031_000);
+    assert_eq!(h.events(), [end(FG, "player.exe", 5_000, EndReason::Idle)]);
+}
+
+#[test]
+fn already_idle_user_gets_no_span_when_a_window_pops_up() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(10, "a.exe", Some("A"), 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.os.0.borrow_mut().last_input = Some(100_000);
+    h.focus(1, 700_000);
+    assert_eq!(h.events(), [start(RUN, "a.exe", 100)]);
+    assert_eq!(h.tracker.next_wake_in_ms(), Some(IDLE_RESUME_CHECK_MS));
+    h.os.0.borrow_mut().last_input = Some(704_900);
+    h.advance_to(705_000);
+    assert_eq!(h.events(), [start(FG, "a.exe", 704_900)]);
+}
+
+#[test]
+fn lock_and_unlock() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(10, "a.exe", Some("A"), 100);
+    h.spawn(60, "LockApp.exe", Some("Lock"), 50);
+    h.window(1, 10, "W");
+    h.window(6, 60, "Windows.UI.Core.CoreWindow");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    // The lock screen takes the foreground first, then WTS reports the lock.
+    h.focus(6, 2_000);
+    h.input(Input::Session(SessionChange::Lock));
+    assert_eq!(h.events(), [end(FG, "a.exe", 2_000, EndReason::Lock)]);
+    assert_eq!(h.tracker.next_wake_in_ms(), None, "no timers while locked");
+    h.advance_to(100_000);
+    // Unlock: the app is in front again.
+    h.os.0.borrow_mut().foreground = 1;
+    h.input(Input::Session(SessionChange::Unlock));
+    assert_eq!(h.events(), [start(FG, "a.exe", 100_000)]);
+
+    // Lock reported without a lock-screen foreground change.
+    h.advance_to(110_000);
+    h.input(Input::Session(SessionChange::Lock));
+    h.focus(1, 120_000); // foreground events while locked are ignored
+    assert_eq!(h.events(), [end(FG, "a.exe", 110_000, EndReason::Lock)]);
+    h.advance_to(130_000);
+    h.input(Input::Session(SessionChange::Disconnect));
+    h.input(Input::Session(SessionChange::Unlock));
+    assert_eq!(h.events(), [], "still disconnected");
+    h.input(Input::Session(SessionChange::Connect));
+    assert_eq!(h.events(), [start(FG, "a.exe", 130_000)]);
+    h.advance_to(140_000);
+    h.input(Input::Session(SessionChange::Disconnect));
+    assert_eq!(
+        h.events(),
+        [end(FG, "a.exe", 140_000, EndReason::UserSwitch)]
+    );
+}
+
+#[test]
+fn sleep_closes_everything_and_resume_restarts_at_resume_time() {
+    let mut h = Harness::known(&["bg.exe"]);
+    h.spawn(10, "a.exe", Some("A"), 100);
+    h.spawn(11, "bg.exe", Some("Bg"), 200);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.advance_to(5_000);
+    h.input(Input::Suspend {
+        at_ms: 5_000,
+        done: Some(tx),
+    });
+    rx.try_recv().expect("suspend acknowledged");
+    let mut events = h.events();
+    events.sort_by_key(|e| (e.2.clone(), e.1));
+    assert_eq!(
+        events,
+        [
+            end(RUN, "a.exe", 5_000, EndReason::Sleep),
+            end(FG, "a.exe", 5_000, EndReason::Sleep),
+            end(RUN, "bg.exe", 5_000, EndReason::Sleep),
+        ]
+    );
+    assert_eq!(h.tracker.next_wake_in_ms(), None, "no timers while asleep");
+    // Events while asleep are ignored.
+    h.focus(1, 6_000);
+    assert_eq!(h.events(), []);
+
+    h.set_now(9_000);
+    h.input(Input::Resume { at_ms: 9_000 });
+    let mut events = h.events();
+    events.sort_by_key(|e| (e.2.clone(), e.1));
+    assert_eq!(
+        events,
+        [
+            start(RUN, "a.exe", 9_000),
+            start(FG, "a.exe", 9_000),
+            start(RUN, "bg.exe", 9_000),
+        ]
+    );
+    // A second resume notification is a no-op.
+    h.input(Input::Resume { at_ms: 9_100 });
+    assert_eq!(h.events(), []);
+}
+
+#[test]
+fn exclusion_applies_live() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(10, "a.exe", Some("A"), 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    h.advance_to(2_000);
+    h.input(Input::SetExcluded {
+        key: "A.exe".into(),
+        excluded: true,
+    });
+    assert_eq!(
+        h.events(),
+        [
+            end(FG, "a.exe", 2_000, EndReason::UserEdit),
+            end(RUN, "a.exe", 2_000, EndReason::UserEdit)
+        ]
+    );
+    assert_eq!(h.os.0.borrow().watches.len(), 0, "watch released");
+    h.focus(0, 2_500);
+    h.focus(1, 3_000);
+    h.advance_to(200_000);
+    assert_eq!(h.events(), [], "excluded: nothing new");
+
+    h.input(Input::SetExcluded {
+        key: "a.exe".into(),
+        excluded: false,
+    });
+    // Starts again from now, not from the process creation time.
+    assert_eq!(
+        h.events(),
+        [start(RUN, "a.exe", 200_000), start(FG, "a.exe", 200_000)]
+    );
+}
+
+#[test]
+fn excluded_at_start_is_never_tracked() {
+    let mut h = Harness::new(AppsInit {
+        known: vec![],
+        excluded: vec!["secret.exe".into()],
+        ..AppsInit::default()
+    });
+    h.spawn(10, "secret.exe", Some("Secret"), 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.advance_to(500_000);
+    assert_eq!(h.events(), []);
+}
+
+#[test]
+fn shell_windows_and_ignored_hosts_are_not_apps() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(10, "a.exe", Some("A"), 100);
+    h.spawn(20, "explorer.exe", Some("Windows Explorer"), 50);
+    h.spawn(30, "SearchHost.exe", Some("Search"), 60);
+    h.spawn(31, "StartMenuExperienceHost.exe", Some("Start"), 60);
+    h.window(1, 10, "W");
+    h.window(2, 20, "Shell_TrayWnd");
+    h.window(3, 20, "Progman");
+    h.window(4, 30, "Windows.UI.Core.CoreWindow");
+    h.window(5, 31, "Windows.UI.Core.CoreWindow");
+    h.window(7, 20, "CabinetWClass");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    for (hwnd, at) in [(2, 2_000), (1, 3_000), (3, 4_000), (4, 5_000), (5, 6_000)] {
+        h.focus(hwnd, at);
+    }
+    assert_eq!(
+        h.events(),
+        [
+            end(FG, "a.exe", 2_000, EndReason::Superseded),
+            start(FG, "a.exe", 3_000),
+            end(FG, "a.exe", 4_000, EndReason::Superseded),
+        ]
+    );
+    // An explorer file window is an app.
+    h.focus(7, 7_000);
+    assert_eq!(
+        h.events(),
+        [
+            start(RUN, "explorer.exe", 50),
+            start(FG, "explorer.exe", 7_000)
+        ]
+    );
+    for exe in [
+        "searchhost.exe",
+        "startmenuexperiencehost.exe",
+        "lockapp.exe",
+    ] {
+        assert!(is_ignored(exe), "{exe}");
+    }
+    assert!(!is_ignored("explorer.exe"));
+    assert!(
+        !is_ignored("2logit-dashboard.exe"),
+        "the dashboard is an app"
+    );
+}
+
+#[test]
+fn minimised_and_invisible_windows_are_not_in_front() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(10, "a.exe", Some("A"), 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    h.advance_to(2_000);
+    h.input(Input::WinEvent {
+        kind: WinEventKind::MinimizeStart,
+        hwnd: 1,
+    });
+    assert_eq!(h.events(), [end(FG, "a.exe", 2_000, EndReason::Superseded)]);
+    // Windows keeps the minimised window as the foreground: still nothing.
+    h.os.0.borrow_mut().windows.get_mut(&1).unwrap().minimized = true;
+    h.focus(1, 2_500);
+    assert_eq!(h.events(), []);
+    // Restored.
+    h.os.0.borrow_mut().windows.get_mut(&1).unwrap().minimized = false;
+    h.advance_to(3_000);
+    h.input(Input::WinEvent {
+        kind: WinEventKind::MinimizeEnd,
+        hwnd: 1,
+    });
+    assert_eq!(h.events(), [start(FG, "a.exe", 3_000)]);
+    // A cloaked window of the same app does not split its span ...
+    h.window(2, 10, "W2");
+    h.os.0.borrow_mut().windows.get_mut(&2).unwrap().cloaked = true;
+    h.focus(2, 3_500);
+    h.advance_to(3_900);
+    assert_eq!(h.events(), []);
+    // ... a cloaked window of another app (other virtual desktop) ends it.
+    h.spawn(20, "b.exe", Some("B"), 100);
+    h.window(3, 20, "W3");
+    h.os.0.borrow_mut().windows.get_mut(&3).unwrap().cloaked = true;
+    h.focus(3, 4_000);
+    h.advance_to(8_000);
+    assert_eq!(h.events(), [end(FG, "a.exe", 4_000, EndReason::Superseded)]);
+}
+
+#[test]
+fn idle_threshold_changes_apply_immediately() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(10, "a.exe", Some("A"), 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    h.advance_to(80_000);
+    h.os.0.borrow_mut().last_input = Some(80_000);
+    h.advance_to(200_000);
+    assert_eq!(h.events(), []);
+    h.input(Input::SetIdleThreshold { secs: 60 });
+    h.advance_to(200_000);
+    h.tracker.on_timer();
+    assert_eq!(
+        h.events(),
+        [end(FG, "a.exe", 80_000, EndReason::Idle)],
+        "backdated to the last input"
+    );
+}
+
+#[test]
+fn window_activated_before_it_is_shown_is_picked_up_by_the_recheck() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(10, "charmap.exe", Some("Character Map"), 900);
+    h.window(1, 10, "#32770");
+    h.os.0.borrow_mut().windows.get_mut(&1).unwrap().visible = false;
+    h.tracker.start();
+    h.focus(1, 1_000);
+    assert_eq!(h.events(), []);
+    h.advance_to(1_600);
+    h.os.0.borrow_mut().windows.get_mut(&1).unwrap().visible = true;
+    h.advance_to(5_000);
+    assert_eq!(
+        h.events(),
+        [
+            start(RUN, "charmap.exe", 900),
+            start(FG, "charmap.exe", 1_750)
+        ]
+    );
+    // A hidden window of the same app keeps the span; one of another app
+    // that never shows up ends it, and the re-checks stop after 3 s.
+    h.window(3, 10, "Hidden");
+    h.os.0.borrow_mut().windows.get_mut(&3).unwrap().visible = false;
+    h.focus(3, 5_500);
+    assert_eq!(h.events(), []);
+    h.spawn(20, "other.exe", Some("Other"), 100);
+    h.window(2, 20, "Hidden");
+    h.os.0.borrow_mut().windows.get_mut(&2).unwrap().visible = false;
+    h.focus(2, 6_000);
+    h.advance_to(6_000 + PENDING_RETRY_MS as i64 * u64::from(PENDING_MAX_RETRIES + 2) as i64);
+    assert_eq!(
+        h.events(),
+        [end(FG, "charmap.exe", 6_000, EndReason::Superseded)]
+    );
+    // No foreground span and nothing pending: no timers.
+    assert_eq!(h.tracker.next_wake_in_ms(), None);
+}
+
+#[test]
+fn rescan_finding_an_unwatchable_process_still_ends_the_running_span() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(10, "a.exe", Some("A"), 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    // A second process the re-scan will find but cannot watch.
+    h.spawn(11, "a.exe", Some("A"), 1_500);
+    h.os.0.borrow_mut().unwatchable.insert(11);
+    h.exit(10, 2_000);
+    assert_eq!(
+        h.events(),
+        [
+            end(FG, "a.exe", 2_000, EndReason::Exited),
+            end(RUN, "a.exe", 2_000, EndReason::Exited)
+        ],
+        "the open span must be ended, not left open in the database"
+    );
+    // Its window in front: no span (cannot be watched), and the process
+    // lookup is rate-limited instead of running on every focus change.
+    h.window(2, 11, "W");
+    let finds = h.os.0.borrow().find_calls;
+    for i in 0..10 {
+        h.focus(0, 3_000 + i * 1_000);
+        h.focus(2, 3_500 + i * 1_000);
+    }
+    assert_eq!(h.os.0.borrow().find_calls, finds, "no lookups within 60 s");
+    assert!(
+        h.events().iter().all(|e| e.1 == FG && e.2 == "a.exe"),
+        "no running span without a watch"
+    );
+    // A new process of it that can be watched is picked up after the limit.
+    h.spawn(12, "a.exe", Some("A"), 70_000);
+    h.window(3, 12, "W");
+    h.focus(3, 75_000);
+    assert!(h.events().contains(&start(RUN, "a.exe", 70_000)));
+}
+
+#[test]
+fn busy_fullscreen_suppresses_idle_only_up_to_twice_the_threshold() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(10, "browser.exe", Some("Browser"), 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    {
+        let mut s = h.os.0.borrow_mut();
+        s.last_input = Some(5_000);
+        s.fullscreen = Fullscreen::Busy;
+    }
+    // 300 s .. 600 s without input: still counted (e.g. reading full screen).
+    h.advance_to(5_000 + 599_000);
+    assert_eq!(h.events(), []);
+    // After 2x the threshold: idle, backdated to the last input as usual.
+    h.advance_to(5_000 + 640_000);
+    assert_eq!(h.events(), [end(FG, "browser.exe", 5_000, EndReason::Idle)]);
+}
+
+#[test]
+fn a_clock_behind_the_previous_end_never_creates_an_overlap() {
+    let mut h = Harness::new(AppsInit {
+        known: vec!["a.exe".into(), "b.exe".into()],
+        last_running_end: HashMap::from([
+            ("a.exe".to_owned(), 101_000),
+            ("b.exe".to_owned(), 11_000),
+        ]),
+        ..AppsInit::default()
+    });
+    h.spawn(10, "a.exe", Some("A"), 100);
+    h.spawn(20, "b.exe", Some("B"), 100);
+    h.tracker.start();
+    // b: the floor is 10 s ahead of now: started at the floor.
+    assert_eq!(h.events(), [start(RUN, "b.exe", 11_000)]);
+    // a: 100 s ahead: postponed, retried by the snapshot until the clock
+    // is within range, then started at the floor (never earlier).
+    h.advance_to(80_000);
+    assert_eq!(h.events(), []);
+    h.advance_to(130_000);
+    assert_eq!(h.events(), [start(RUN, "a.exe", 101_000)]);
+}
+
+#[test]
+fn shell_end_just_before_a_lock_becomes_a_lock() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(10, "a.exe", Some("A"), 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    // Secure desktop / shell first (no foreground window), WTS lock 1 s later.
+    h.focus(0, 2_000);
+    h.advance_to(3_000);
+    assert_eq!(h.events(), []);
+    h.input(Input::Session(SessionChange::Lock));
+    assert_eq!(h.events(), [end(FG, "a.exe", 2_000, EndReason::Lock)]);
+    h.os.0.borrow_mut().foreground = 1;
+    h.input(Input::Session(SessionChange::Unlock));
+    h.events();
+    // A lock long after the switch: the switch stays a switch.
+    h.focus(0, 10_000);
+    h.advance_to(13_000);
+    h.input(Input::Session(SessionChange::Lock));
+    assert_eq!(
+        h.events(),
+        [end(FG, "a.exe", 10_000, EndReason::Superseded)]
+    );
+}
+
+#[test]
+fn returning_from_idle_and_switching_at_once_credits_the_old_app() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(10, "a.exe", Some("A"), 100);
+    h.spawn(20, "b.exe", Some("B"), 100);
+    h.window(1, 10, "W");
+    h.window(2, 20, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.os.0.borrow_mut().last_input = Some(2_000);
+    h.advance_to(400_000);
+    let events = h.events();
+    assert!(
+        events.contains(&end(FG, "a.exe", 2_000, EndReason::Idle)),
+        "{events:?}"
+    );
+    // Input at 401_000, switch to b at 403_000, before the next 5 s check.
+    h.advance_to(401_000);
+    h.os.0.borrow_mut().last_input = Some(401_000);
+    h.focus(2, 403_000);
+    assert_eq!(
+        h.events(),
+        [
+            start(FG, "a.exe", 401_000),
+            start(RUN, "b.exe", 100),
+            end(FG, "a.exe", 403_000, EndReason::Superseded),
+            start(FG, "b.exe", 403_000)
+        ]
+    );
+}

@@ -19,4 +19,4 @@ pub use clock::{Clock, UtcClock};
 pub use db::{Database, LOCAL_DEVICE_NAME, ReadOnlyDatabase};
 pub use error::{Error, Result};
 pub use meta::AppMeta;
-pub use writer::{WriterConfig, WriterHandle, WriterStats};
+pub use writer::{WriterClient, WriterConfig, WriterHandle, WriterStats};

@@ -26,10 +26,52 @@ use crate::paths::{AppPaths, redact_user_profile};
 pub const MIN_LOG_FILES: u32 = 1;
 pub const MAX_LOG_FILES: u32 = 365;
 
+/// Valid values of `tracking.idle_threshold_secs` (1 minute ..= 1 hour).
+pub const IDLE_THRESHOLD_RANGE_SECS: std::ops::RangeInclusive<u32> = 60..=3600;
+pub const DEFAULT_IDLE_THRESHOLD_SECS: u32 = 300;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
     pub logging: LoggingConfig,
+    pub tracking: TrackingConfig,
+}
+
+/// `[tracking]`: application tracking (Feature 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrackingConfig {
+    /// Without keyboard or mouse input for this long the user counts as
+    /// idle and foreground time stops (backdated to the last input).
+    /// 60..=3600, default 300.
+    pub idle_threshold_secs: u32,
+}
+
+impl Default for TrackingConfig {
+    fn default() -> Self {
+        Self {
+            idle_threshold_secs: DEFAULT_IDLE_THRESHOLD_SECS,
+        }
+    }
+}
+
+impl TrackingConfig {
+    pub fn validate(&self) -> Result<()> {
+        check_idle_threshold(self.idle_threshold_secs)
+    }
+}
+
+/// Check a `tracking.idle_threshold_secs` value.
+pub fn check_idle_threshold(secs: u32) -> Result<()> {
+    if IDLE_THRESHOLD_RANGE_SECS.contains(&secs) {
+        Ok(())
+    } else {
+        Err(Error::InvalidConfig(format!(
+            "tracking.idle_threshold_secs must be between {} and {}, got {secs}",
+            IDLE_THRESHOLD_RANGE_SECS.start(),
+            IDLE_THRESHOLD_RANGE_SECS.end()
+        )))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +112,7 @@ impl Config {
                 self.logging.max_files
             )));
         }
+        self.tracking.validate()?;
         Ok(())
     }
 
@@ -178,6 +221,50 @@ impl Config {
         self.validate()?;
         paths.ensure_dirs()?;
         write_atomic(&paths.config_path(), &self.to_toml()?)
+    }
+
+    /// Change settings in `config.toml`: read the file (defaults if it does
+    /// not exist), apply `change`, validate, and write it back atomically.
+    /// Keys this version does not know are kept (comments are not). If the
+    /// file exists but is invalid or unreadable nothing is written and the
+    /// error is returned, so a user's broken edit is never overwritten.
+    /// Returns the config as written.
+    pub fn update_file(paths: &AppPaths, change: impl FnOnce(&mut Config)) -> Result<Config> {
+        paths.ensure_dirs()?;
+        let path = paths.config_path();
+        let (mut table, mut config) = match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let (config, _unknown) = Config::parse(&text)?;
+                (toml::from_str::<toml::Table>(&text)?, config)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                (toml::Table::new(), Config::default())
+            }
+            Err(e) => return Err(Error::io("reading the config file", &path)(e)),
+        };
+        change(&mut config);
+        config.validate()?;
+        let toml::Value::Table(known) = toml::Value::try_from(&config)? else {
+            return Err(Error::InvalidConfig("config is not a table".into()));
+        };
+        merge_tables(&mut table, known);
+        write_atomic(&path, &toml::to_string_pretty(&table)?)?;
+        Ok(config)
+    }
+}
+
+/// Overwrite `into` with every value of `from`, recursing into tables so
+/// keys only present in `into` survive.
+fn merge_tables(into: &mut toml::Table, from: toml::Table) {
+    for (key, value) in from {
+        match (into.get_mut(&key), value) {
+            (Some(toml::Value::Table(existing)), toml::Value::Table(new)) => {
+                merge_tables(existing, new);
+            }
+            (_, value) => {
+                into.insert(key, value);
+            }
+        }
     }
 }
 
@@ -562,6 +649,58 @@ mod tests {
                 "input: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn tracking_idle_threshold_is_validated() {
+        let (c, _) = Config::parse("[tracking]\nidle_threshold_secs = 600\n").unwrap();
+        assert_eq!(c.tracking.idle_threshold_secs, 600);
+        assert_eq!(
+            Config::default().tracking.idle_threshold_secs,
+            DEFAULT_IDLE_THRESHOLD_SECS
+        );
+        for bad in [0, 59, 3601] {
+            let text = format!("[tracking]\nidle_threshold_secs = {bad}\n");
+            assert!(Config::parse(&text).is_err(), "{bad}");
+        }
+        assert!(check_idle_threshold(60).is_ok());
+        assert!(check_idle_threshold(3600).is_ok());
+    }
+
+    #[test]
+    fn update_file_keeps_unknown_keys_and_validates() {
+        let (_t, p) = paths();
+        // No file yet: defaults plus the change.
+        let c = Config::update_file(&p, |c| c.tracking.idle_threshold_secs = 120).unwrap();
+        assert_eq!(c.tracking.idle_threshold_secs, 120);
+        let (loaded, notices) = Config::load_or_init(&p).unwrap();
+        assert_eq!(loaded, c);
+        assert!(notices.is_empty(), "{notices:?}");
+
+        std::fs::write(
+            p.config_path(),
+            "future = 1\n[logging]\nlevel = \"debug\"\nfuture_key = \"x\"\n",
+        )
+        .unwrap();
+        let c = Config::update_file(&p, |c| c.tracking.idle_threshold_secs = 900).unwrap();
+        assert_eq!(c.logging.level, "debug");
+        let text = std::fs::read_to_string(p.config_path()).unwrap();
+        assert!(text.contains("future = 1"), "{text}");
+        assert!(text.contains("future_key"), "{text}");
+        assert!(text.contains("idle_threshold_secs = 900"), "{text}");
+
+        // Invalid change: nothing written.
+        assert!(Config::update_file(&p, |c| c.tracking.idle_threshold_secs = 5).is_err());
+        assert_eq!(std::fs::read_to_string(p.config_path()).unwrap(), text);
+
+        // A broken file is never overwritten.
+        std::fs::write(p.config_path(), "broken [").unwrap();
+        assert!(Config::update_file(&p, |c| c.tracking.idle_threshold_secs = 600).is_err());
+        assert_eq!(
+            std::fs::read_to_string(p.config_path()).unwrap(),
+            "broken ["
+        );
+        assert_eq!(leftover_temp_files(&p), 0);
     }
 
     #[test]

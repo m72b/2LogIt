@@ -363,6 +363,32 @@ pub struct Totals {
     pub truncated: bool,
 }
 
+// ---------------------------------------------------------------- settings
+
+/// Engine settings the dashboard can read (`get_settings`) and change
+/// (`set_settings`). Stored in `config.toml`; changes apply immediately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    /// Seconds without keyboard/mouse input after which foreground time
+    /// stops (`[tracking] idle_threshold_secs`).
+    pub idle_threshold_secs: u32,
+    /// Smallest accepted `idle_threshold_secs` (for the UI's input limits).
+    pub idle_threshold_min_secs: u32,
+    /// Largest accepted `idle_threshold_secs`.
+    pub idle_threshold_max_secs: u32,
+}
+
+impl Settings {
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        let range = crate::config::IDLE_THRESHOLD_RANGE_SECS;
+        Self {
+            idle_threshold_secs: config.tracking.idle_threshold_secs,
+            idle_threshold_min_secs: *range.start(),
+            idle_threshold_max_secs: *range.end(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,7 +8,7 @@ use twologit_core::{AppPaths, Config, ConfigNotice};
 use twologit_engine::cli;
 use twologit_engine::session_end::{self, SessionEndWatcher};
 use twologit_engine::single_instance::{self, Acquired, InstanceGuard, LockScope};
-use twologit_engine::{Engine, EngineError};
+use twologit_engine::{Engine, EngineError, EngineSettings};
 use twologit_ipc::{Client, IpcError, IpcListener};
 
 /// How a run that did not fail ended.
@@ -212,7 +212,15 @@ fn run(
             ),
         }
 
-        let engine = Engine::start_with_listener(paths.clone(), listener)?;
+        let settings = EngineSettings {
+            app_tracking: true,
+            tracking: config.tracking.clone(),
+        };
+        let engine = Engine::start_with_listener(paths.clone(), listener, settings)?;
+        // Power and session notifications go to the engine while it runs.
+        if let Some(watcher) = session_end {
+            watcher.set_handler(Some(engine.system_event_handler()));
+        }
 
         tokio::select! {
             () = wait_for_ctrl_c() => tracing::info!("Ctrl+C received, shutting down"),
@@ -222,6 +230,9 @@ fn run(
             }
         }
 
+        if let Some(watcher) = session_end {
+            watcher.set_handler(None);
+        }
         engine.shutdown().await;
         Ok(Outcome::Stopped)
     })

@@ -10,6 +10,9 @@
 //!   spans [limit] [offset]  newest first, original and effective values
 //!   span <id>               one span with corrections, history and tags
 //!   totals [hours] [kind|subject]   totals over the last N hours (default 24)
+//!   exclude <subject id> | include <subject id>   stop / resume tracking a subject
+//!   settings                get the engine settings
+//!   set-idle <seconds>      change the idle threshold (60..=3600)
 //!
 //! Data commands print the engine's JSON response.
 
@@ -44,7 +47,8 @@ fn arg<T: std::str::FromStr>(args: &[String], i: usize, default: T) -> T {
 fn usage(problem: &str) -> ! {
     eprintln!(
         "{problem}\nusage: engine_ctl status|ping|shutdown|db-info|devices|sources|categories|\
-         subjects [limit] [search]|spans [limit] [offset]|span <id>|totals [hours] [kind|subject]"
+         subjects [limit] [search]|spans [limit] [offset]|span <id>|totals [hours] [kind|subject]|\
+         exclude <id>|include <id>|settings|set-idle <seconds>"
     );
     std::process::exit(64);
 }
@@ -113,6 +117,25 @@ async fn run(command: &str, args: &[String]) -> Result<(), IpcError> {
                 limit: 100,
             };
             print_json(&client.totals(&query).await?);
+        }
+        "exclude" | "include" => {
+            let id: i64 = args
+                .first()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(|| usage("exclude/include needs a numeric subject id"));
+            print_json(
+                &client
+                    .set_subject_excluded(id, command == "exclude")
+                    .await?,
+            );
+        }
+        "settings" => print_json(&client.settings().await?),
+        "set-idle" => {
+            let secs: u32 = args
+                .first()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(|| usage("set-idle needs a number of seconds"));
+            print_json(&client.set_settings(secs).await?);
         }
         other => usage(&format!("unknown command '{other}'")),
     }

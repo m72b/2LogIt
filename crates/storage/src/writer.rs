@@ -216,6 +216,15 @@ impl WriterHandle {
         self.counters.snapshot()
     }
 
+    /// A cloneable handle for queueing jobs and closing spans from other
+    /// threads (IPC write requests, power events). It does not keep the
+    /// writer alive; after shutdown its calls fail with `WriterStopped`.
+    pub fn client(&self) -> WriterClient {
+        WriterClient {
+            tx: self.tx.clone(),
+        }
+    }
+
     fn send(&self, msg: Msg) -> Result<()> {
         self.tx.send(msg).map_err(|_| Error::WriterStopped)
     }
@@ -317,6 +326,42 @@ impl WriterHandle {
 impl Drop for WriterHandle {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// See [`WriterHandle::client`]. Same semantics (and the same rule that
+/// jobs and replies must not call blocking writer methods) as the
+/// corresponding [`WriterHandle`] methods.
+#[derive(Clone)]
+pub struct WriterClient {
+    tx: Sender<Msg>,
+}
+
+impl WriterClient {
+    /// Like [`WriterHandle::exec`].
+    pub fn exec(&self, job: impl FnOnce(&mut Connection) + Send + 'static) -> Result<()> {
+        self.tx
+            .send(Msg::Exec(Box::new(job)))
+            .map_err(|_| Error::WriterStopped)
+    }
+
+    /// Like [`WriterHandle::close_all_open`].
+    pub fn close_all_open(
+        &self,
+        at_ms: UtcMillis,
+        tz: TzOffsetMin,
+        reason: EndReason,
+        reply: impl FnOnce(Result<usize>) + Send + 'static,
+    ) {
+        let msg = Msg::CloseAllOpen {
+            at_ms,
+            tz,
+            reason,
+            reply: Box::new(reply),
+        };
+        if let Err(mpsc::SendError(Msg::CloseAllOpen { reply, .. })) = self.tx.send(msg) {
+            reply(Err(Error::WriterStopped));
+        }
     }
 }
 

@@ -76,6 +76,77 @@ export function settings(container) {
     return parts;
   }
 
+  function idleSection(status, current, currentError) {
+    const parts = [
+      el("h2", {}, "Idle threshold"),
+      el(
+        "p",
+        { class: "muted" },
+        "After this long without keyboard or mouse input, foreground time stops counting. " +
+          "Full-screen games, videos and presentations never count as idle.",
+      ),
+    ];
+    if (!status) {
+      parts.push(el("p", { class: "muted" }, "Start the engine to view or change this setting."));
+      return parts;
+    }
+    if (!current) {
+      const d = describeError(currentError);
+      parts.push(el("p", { class: "warn-text", role: "alert" }, `Could not read the setting: ${d.title}: ${d.text}`));
+      return parts;
+    }
+    const minMinutes = Math.ceil(current.idle_threshold_min_secs / 60);
+    const maxMinutes = Math.floor(current.idle_threshold_max_secs / 60);
+    const input = el("input", {
+      type: "number",
+      id: "idle-minutes",
+      min: minMinutes,
+      max: maxMinutes,
+      step: 1,
+      value: Math.round(current.idle_threshold_secs / 60),
+    });
+    const save = el("button", { type: "button", class: "primary" }, "Save");
+    const msg = el("p", { role: "status", hidden: true });
+    const show = (kind, text) => {
+      msg.className = `notice ${kind}`;
+      msg.textContent = text;
+      msg.hidden = false;
+    };
+    save.addEventListener("click", async () => {
+      const raw = input.value.trim();
+      const minutes = Number(raw);
+      if (raw === "" || !Number.isInteger(minutes) || minutes < minMinutes || minutes > maxMinutes) {
+        show("err", `Enter a whole number of minutes from ${minMinutes} to ${maxMinutes}.`);
+        input.focus();
+        return;
+      }
+      save.disabled = true;
+      input.disabled = true;
+      try {
+        const saved = await api.setSettings(minutes * 60);
+        input.value = Math.round(saved.idle_threshold_secs / 60);
+        show("ok", `Saved: idle after ${Math.round(saved.idle_threshold_secs / 60)} min without input.`);
+      } catch (err) {
+        const d = describeError(err);
+        show("err", `${d.title}: ${d.text}`);
+      } finally {
+        save.disabled = false;
+        input.disabled = false;
+      }
+    });
+    parts.push(
+      el(
+        "div",
+        { class: "toolbar" },
+        el("label", { class: "field", for: "idle-minutes" }, el("span", { class: "muted" }, `Minutes (${minMinutes}\u2013${maxMinutes})`), input),
+        save,
+      ),
+      el("p", { class: "muted" }, `Currently ${current.idle_threshold_secs} s.`),
+      msg,
+    );
+    return parts;
+  }
+
   function stopControl(slot) {
     const stop = el("button", { type: "button" }, "Stop engine");
     stop.addEventListener("click", () => {
@@ -162,11 +233,20 @@ export function settings(container) {
       } catch (err) {
         statusError = err;
       }
+      let current = null;
+      let currentError = null;
+      if (status) {
+        try {
+          current = await api.getSettings();
+        } catch (err) {
+          currentError = err;
+        }
+      }
       if (notice) {
         out.append(el("p", { class: notice.kind === "ok" ? "notice ok" : "notice err", role: "status" }, notice.text));
         notice = null;
       }
-      out.append(...autostartSection(info), ...engineSection(status, statusError));
+      out.append(...autostartSection(info), ...idleSection(status, current, currentError), ...engineSection(status, statusError));
     },
   });
 }

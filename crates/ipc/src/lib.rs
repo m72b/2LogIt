@@ -26,7 +26,9 @@
 //!   and the client checks the version in the server's `Hello`.
 //! * Data inspection (protocol 2): read-only, paginated requests over the
 //!   activity database. See [`Request`], [`Response`] and the records in
-//!   [`model`]. There are no write requests yet.
+//!   [`model`].
+//! * Writes and settings (protocol 3): `set_subject_excluded`,
+//!   `get_settings`, `set_settings` (see [`Request`] and `protocol.rs`).
 
 mod client;
 mod error;
@@ -38,7 +40,9 @@ mod server;
 pub use client::Client;
 pub use error::{IpcError, Result};
 pub use frame::MAX_FRAME_LEN;
-pub use protocol::{DataQuery, EngineStatus, ErrorCode, PROTOCOL_VERSION, Request, Response};
+pub use protocol::{
+    Command, DataQuery, EngineStatus, ErrorCode, PROTOCOL_VERSION, Request, Response,
+};
 pub use security::{current_user_sid_string, pipe_name_for_current_user, pipe_name_for_sid};
 pub use server::{EngineApi, IpcListener, IpcServer, QueryFuture, ServerTimeouts};
 

@@ -4,8 +4,8 @@ use std::time::Duration;
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::time::{sleep, timeout};
 use twologit_core::query::{
-    CategoryRecord, DbInfo, DeviceRecord, Page, SourceRecord, SpanDetail, SpanQuery, SpanRecord,
-    SubjectQuery, SubjectRecord, Totals, TotalsQuery,
+    CategoryRecord, DbInfo, DeviceRecord, Page, Settings, SourceRecord, SpanDetail, SpanQuery,
+    SpanRecord, SubjectQuery, SubjectRecord, Totals, TotalsQuery,
 };
 use windows::Win32::Foundation::HANDLE;
 
@@ -148,6 +148,43 @@ impl Client {
     pub async fn totals(&mut self, query: &TotalsQuery) -> Result<Totals> {
         match roundtrip(&mut self.pipe, &Request::GetTotals(query.clone())).await? {
             Response::Totals(totals) => Ok(totals),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    // ---- writes and settings (protocol 3) ----
+
+    /// Exclude a subject from tracking and totals (or include it again).
+    /// Returns the updated subject; `not_found` if it does not exist.
+    pub async fn set_subject_excluded(
+        &mut self,
+        subject_id: i64,
+        excluded: bool,
+    ) -> Result<SubjectRecord> {
+        let request = Request::SetSubjectExcluded {
+            subject_id,
+            excluded,
+        };
+        match roundtrip(&mut self.pipe, &request).await? {
+            Response::Subject(subject) => Ok(subject),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn settings(&mut self) -> Result<Settings> {
+        match roundtrip(&mut self.pipe, &Request::GetSettings).await? {
+            Response::Settings(settings) => Ok(settings),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Change the idle threshold; `bad_request` if out of range.
+    pub async fn set_settings(&mut self, idle_threshold_secs: u32) -> Result<Settings> {
+        let request = Request::SetSettings {
+            idle_threshold_secs,
+        };
+        match roundtrip(&mut self.pipe, &request).await? {
+            Response::Settings(settings) => Ok(settings),
             other => Err(unexpected(other)),
         }
     }
