@@ -544,7 +544,12 @@ fn fullscreen_apps_never_go_idle() {
     assert_eq!(h.events(), []);
     h.os.0.borrow_mut().fullscreen = Fullscreen::No;
     h.advance_to(2_031_000);
-    assert_eq!(h.events(), [end(FG, "player.exe", 5_000, EndReason::Idle)]);
+    // Ends at the last check that still saw full screen (review fix:
+    // previously backdated to the last input, losing the full-screen time).
+    assert_eq!(
+        h.events(),
+        [end(FG, "player.exe", 1_981_000, EndReason::Idle)]
+    );
 }
 
 #[test]
@@ -1464,4 +1469,143 @@ fn full_screen_right_after_alt_tab_does_not_blame_the_next_app() {
     h.os.0.borrow_mut().fullscreen = Fullscreen::Exclusive;
     h.advance_to(100_000 + 2 * ACTIVE_IDLE_CHECK_MS as i64);
     assert_eq!(hooks.take().len(), 1);
+}
+
+// ---------------------------------------------------------------- media (Feature 7a)
+
+/// Records what the tracker reports to media tracking.
+#[derive(Clone, Default)]
+struct FakePlayerHooks(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl PlayerHooks for FakePlayerHooks {
+    fn wants(&self, exe_key: &str) -> bool {
+        exe_key == "vlc.exe"
+    }
+    fn started(&mut self, exe_key: &str, proc: ProcId) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("start {exe_key} {} {}", proc.pid, proc.created_ms));
+    }
+    fn exited(&mut self, proc: ProcId, at_ms: UtcMillis) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("exit {} {at_ms}", proc.pid));
+    }
+}
+
+#[test]
+fn player_processes_are_reported_with_their_exact_exit() {
+    let mut h = Harness::known(&["vlc.exe"]);
+    let hooks = FakePlayerHooks::default();
+    h.tracker.set_player_hooks(Box::new(hooks.clone()));
+    h.spawn(10, "vlc.exe", Some("VLC"), 500);
+    h.spawn(11, "vlc.exe", Some("VLC"), 600);
+    h.spawn(20, "other.exe", Some("Other"), 700);
+    h.window(2, 20, "W");
+    h.tracker.start();
+    h.focus(2, 1_000);
+    h.exit(11, 2_000);
+    h.exit(10, 3_000);
+    h.exit(20, 4_000);
+    assert_eq!(
+        *hooks.0.lock().unwrap(),
+        [
+            "start vlc.exe 10 500",
+            "start vlc.exe 11 600",
+            "exit 11 2000",
+            "exit 10 3000"
+        ],
+        "only wanted executables; exits at the exact exit time"
+    );
+    // Excluding a player while it runs reports it gone.
+    h.spawn(12, "vlc.exe", Some("VLC"), 5_000);
+    h.window(3, 12, "W");
+    h.focus(3, 5_100);
+    h.input(Input::SetExcluded {
+        key: "vlc.exe".into(),
+        excluded: true,
+    });
+    let log = hooks.0.lock().unwrap().clone();
+    assert_eq!(&log[4..], ["start vlc.exe 12 5000", "exit 12 5100"]);
+}
+
+#[test]
+fn idle_never_cuts_off_an_app_playing_video() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(10, "chrome.exe", Some("Chrome"), 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    h.input(Input::MediaPlaying {
+        keys: vec!["chrome.exe".into()],
+    });
+    h.os.0.borrow_mut().last_input = Some(1_000);
+    h.advance_to(2_000_000);
+    assert_eq!(h.events(), [], "video plays: never idle");
+    // The video stops: the next check ends the span when the video stopped
+    // (the time watched without input is kept), not at the last input.
+    h.input(Input::MediaPlaying { keys: vec![] });
+    h.advance_to(2_040_000);
+    assert_eq!(
+        h.events(),
+        [end(FG, "chrome.exe", 2_000_000, EndReason::Idle)]
+    );
+    // Video starts again while idle: foreground resumes now, not backdated.
+    h.input(Input::MediaPlaying {
+        keys: vec!["Chrome.exe".into()],
+    });
+    assert_eq!(h.events(), [start(FG, "chrome.exe", 2_040_000)]);
+}
+
+#[test]
+fn idle_after_a_game_is_unmarked_keeps_the_time_played() {
+    let (mut h, _) = games_harness(&[("hades.exe", game("exe:hades.exe", "Hades"))]);
+    h.spawn(10, "hades.exe", None, 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    h.os.0.borrow_mut().last_input = Some(1_000);
+    h.advance_to(1_800_000);
+    assert_eq!(h.events(), []);
+    // Unmarked while in front: idle applies from now on, never backdated
+    // to the last input before the unmark.
+    h.input(Input::GameLink {
+        exe_key: "hades.exe".into(),
+        link: None,
+    });
+    h.events();
+    h.advance_to(1_840_000);
+    assert_eq!(
+        h.events(),
+        [end(FG, "hades.exe", 1_800_000, EndReason::Idle)]
+    );
+}
+
+#[test]
+fn idle_after_full_screen_ends_keeps_the_full_screen_time() {
+    let mut h = Harness::new(AppsInit::default());
+    h.spawn(10, "slides.exe", None, 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    {
+        let mut s = h.os.0.borrow_mut();
+        s.fullscreen = Fullscreen::Presentation;
+        s.last_input = Some(1_000);
+    }
+    h.advance_to(1_801_000);
+    assert_eq!(h.events(), [], "presentation: never idle");
+    // The presentation ends; the next check ends the span at the last check
+    // that saw it (1_801_000), not at the last input (1_000).
+    h.os.0.borrow_mut().fullscreen = Fullscreen::No;
+    h.advance_to(1_832_000);
+    assert_eq!(
+        h.events(),
+        [end(FG, "slides.exe", 1_801_000, EndReason::Idle)]
+    );
 }

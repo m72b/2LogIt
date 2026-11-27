@@ -71,19 +71,59 @@
 //!     the sync and then answer with the status at that moment (`syncing`
 //!     true if it is still running). `accept_changes` applies a sync held
 //!     back by the mass-change guard (`pending_guard_warning`).
+//! * 5: media tracking (Feature 7a). Records (`MediaType`,
+//!   `MediaDailyQuery`, `MediaDayRow`, `MediaDaily`, `MediaSessionsQuery`,
+//!   `MediaSessionRecord`, `MediaSettings`, `MediaStatus`,
+//!   `MediaNowPlaying`) are in `twologit_core::query` with field docs.
+//!   `media_type` is `show` | `movie` | `video` | `music`. Sources:
+//!   `windows.media` (Windows media controls) and `windows.media.players`
+//!   (local players: command line, MPC-HC web interface).
+//!
+//!   Reads (reader thread, 10 s timeout):
+//!
+//!   - `{"type":"media_daily","from_ms":..,"to_ms":..,"subject_id":null,
+//!     "media_types":["show","movie"]}` (`subject_id` and `media_types`
+//!     optional; empty types = all, at most 4, duplicates ignored) ->
+//!     `{"type":"media_daily","from_ms":..,
+//!     "to_ms":..,"rows":[MediaDayRow{local_date,media_type,subject_id,
+//!     subject_kind,name,total_ms,session_count,item_count,sources,apps}],
+//!     "truncated":false}`: one row per show / movie / video / artist per
+//!     local day (episodes grouped by show, tracks by artist), union of the
+//!     playing time across sources; newest day first. At most 400 days
+//!     (`bad_request`).
+//!   - `{"type":"media_sessions","subject_id":7,"from_ms":..,"to_ms":..,
+//!     "limit":100,"offset":0}` -> `{"type":"media_sessions",
+//!     ...Page<MediaSessionRecord>}`: the playback spans of a group (all its
+//!     items) or of one item, newest first (item name and kind, season /
+//!     episode / year / track number, app, source, start/end, duration_ms,
+//!     open, confidence, end_reason). At most 400 days.
+//!
+//!   Settings / status (engine):
+//!
+//!   - `{"type":"get_media_settings"}` and `{"type":"set_media_settings",
+//!     "media_controls":true,"local_players":true,"mpc_web":false,
+//!     "mpc_web_port":13579}` (all four fields) -> `{"type":"media_settings",
+//!     ...MediaSettings}`. Written to `config.toml` and applied live;
+//!     `bad_request` for a port outside 1024..=65535.
+//!   - `{"type":"media_status"}` -> `{"type":"media_status",
+//!     ...MediaStatus}`: provider running, media controls active (or the
+//!     error), sessions / player processes seen, MPC web reachability and
+//!     what plays now (`now_playing`: detection, app, media_type, name,
+//!     playing, counted, played_ms).
 
 use serde::{Deserialize, Serialize};
 use twologit_core::GameSource;
 use twologit_core::query::{
     CandidateAnswer, CategoryRecord, DbInfo, DeviceRecord, GameCandidateRecord, GameLobbyStatus,
-    GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, Page, Settings,
-    SourceRecord, SpanDetail, SpanQuery, SpanRecord, SubjectQuery, SubjectRecord, Totals,
+    GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, MediaDaily,
+    MediaDailyQuery, MediaSessionRecord, MediaSessionsQuery, MediaSettings, MediaStatus, Page,
+    Settings, SourceRecord, SpanDetail, SpanQuery, SpanRecord, SubjectQuery, SubjectRecord, Totals,
     TotalsQuery,
 };
 
 /// Bump on any incompatible change to the messages below or to the records
 /// in `twologit_core::query`.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -167,6 +207,18 @@ pub enum Request {
     GamelobbySyncNow,
     /// -> [`Response::GameLobbyStatus`]
     GamelobbyAcceptChanges,
+
+    // ---- media (protocol 5) ----
+    /// -> [`Response::MediaDaily`]. Fields of [`MediaDailyQuery`] are inline.
+    MediaDaily(MediaDailyQuery),
+    /// -> [`Response::MediaSessions`]. Fields of [`MediaSessionsQuery`] are inline.
+    MediaSessions(MediaSessionsQuery),
+    /// -> [`Response::MediaSettings`]
+    GetMediaSettings,
+    /// -> [`Response::MediaSettings`]. Fields of [`MediaSettings`] are inline.
+    SetMediaSettings(MediaSettings),
+    /// -> [`Response::MediaStatus`]
+    MediaStatus,
 }
 
 /// The write / settings requests, as handed to [`crate::EngineApi::command`].
@@ -198,6 +250,9 @@ pub enum Command {
     GamelobbyStatus,
     GamelobbySyncNow,
     GamelobbyAcceptChanges,
+    GetMediaSettings,
+    SetMediaSettings(MediaSettings),
+    MediaStatus,
 }
 
 impl Command {
@@ -236,6 +291,9 @@ impl Command {
             Request::GamelobbyStatus => Command::GamelobbyStatus,
             Request::GamelobbySyncNow => Command::GamelobbySyncNow,
             Request::GamelobbyAcceptChanges => Command::GamelobbyAcceptChanges,
+            Request::GetMediaSettings => Command::GetMediaSettings,
+            Request::SetMediaSettings(s) => Command::SetMediaSettings(s.clone()),
+            Request::MediaStatus => Command::MediaStatus,
             _ => return None,
         })
     }
@@ -255,6 +313,8 @@ pub enum DataQuery {
     GameCandidates,
     Games(GameQuery),
     GamesDaily(GamesDailyQuery),
+    MediaDaily(MediaDailyQuery),
+    MediaSessions(MediaSessionsQuery),
 }
 
 impl DataQuery {
@@ -272,6 +332,8 @@ impl DataQuery {
             Request::ListGameCandidates => DataQuery::GameCandidates,
             Request::ListGames(q) => DataQuery::Games(q.clone()),
             Request::GamesDaily(q) => DataQuery::GamesDaily(q.clone()),
+            Request::MediaDaily(q) => DataQuery::MediaDaily(q.clone()),
+            Request::MediaSessions(q) => DataQuery::MediaSessions(q.clone()),
             Request::Hello { .. }
             | Request::Ping
             | Request::GetStatus
@@ -286,7 +348,10 @@ impl DataQuery {
             | Request::SetGamesSettings { .. }
             | Request::GamelobbyStatus
             | Request::GamelobbySyncNow
-            | Request::GamelobbyAcceptChanges => {
+            | Request::GamelobbyAcceptChanges
+            | Request::GetMediaSettings
+            | Request::SetMediaSettings(_)
+            | Request::MediaStatus => {
                 return None;
             }
         })
@@ -331,6 +396,10 @@ pub enum Response {
     GamesSettings(GamesSettings),
     #[serde(rename = "gamelobby_status")]
     GameLobbyStatus(GameLobbyStatus),
+    MediaDaily(MediaDaily),
+    MediaSessions(Page<MediaSessionRecord>),
+    MediaSettings(MediaSettings),
+    MediaStatus(MediaStatus),
     Error {
         code: ErrorCode,
         message: String,
@@ -545,6 +614,58 @@ mod tests {
             serde_json::to_string(&ErrorCode::Conflict).unwrap(),
             "\"conflict\""
         );
+    }
+
+    #[test]
+    fn media_requests_wire_format() {
+        let r: Request = serde_json::from_str(
+            r#"{"type":"media_daily","from_ms":0,"to_ms":5,"media_types":["video"]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            DataQuery::from_request(&r),
+            Some(DataQuery::MediaDaily(MediaDailyQuery { ref media_types, .. }))
+                if media_types == &[twologit_core::query::MediaType::Video]
+        ));
+        let r: Request = serde_json::from_str(
+            r#"{"type":"media_sessions","subject_id":4,"from_ms":0,"to_ms":5}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            DataQuery::from_request(&r),
+            Some(DataQuery::MediaSessions(MediaSessionsQuery {
+                subject_id: 4,
+                limit: 100,
+                ..
+            }))
+        ));
+        let r: Request = serde_json::from_str(
+            r#"{"type":"set_media_settings","media_controls":false,"local_players":true,"mpc_web":true,"mpc_web_port":13579}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Command::from_request(&r),
+            Some(Command::SetMediaSettings(MediaSettings {
+                media_controls: false,
+                local_players: true,
+                mpc_web: true,
+                mpc_web_port: 13579
+            }))
+        );
+        // All four fields are required.
+        assert!(
+            serde_json::from_str::<Request>(r#"{"type":"set_media_settings","mpc_web":true}"#)
+                .is_err()
+        );
+        for t in ["get_media_settings", "media_status"] {
+            let r: Request = serde_json::from_str(&format!(r#"{{"type":"{t}"}}"#)).unwrap();
+            assert!(Command::from_request(&r).is_some(), "{t}");
+            assert!(DataQuery::from_request(&r).is_none(), "{t}");
+        }
+        let status = Response::MediaStatus(MediaStatus::default());
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(json.starts_with(r#"{"type":"media_status""#), "{json}");
+        assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), status);
     }
 
     #[test]

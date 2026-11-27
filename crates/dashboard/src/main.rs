@@ -12,8 +12,9 @@ use engine_proc::{ProcError, StartResult};
 use serde::Serialize;
 use twologit_ipc::model::{
     CandidateAnswer, CategoryRecord, DbInfo, DeviceRecord, GameCandidateRecord, GameLobbyStatus,
-    GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, Page, Settings,
-    SourceRecord, SpanDetail, SpanQuery, SpanRecord, SubjectQuery, SubjectRecord, Totals,
+    GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, MediaDaily,
+    MediaDailyQuery, MediaSessionRecord, MediaSessionsQuery, MediaSettings, MediaStatus, Page,
+    Settings, SourceRecord, SpanDetail, SpanQuery, SpanRecord, SubjectQuery, SubjectRecord, Totals,
     TotalsQuery,
 };
 use twologit_ipc::{Client, EngineStatus, ErrorCode, IpcError};
@@ -209,6 +210,44 @@ async fn gamelobby_accept_changes() -> CmdResult<GameLobbyStatus> {
     let mut client = Client::connect_current_user().await?;
     Ok(client.gamelobby_accept_changes().await?)
 }
+
+// ---- media (protocol 5) ----
+
+/// One row per show / movie / video / artist per local day (at most 400
+/// days; `bad_request` beyond).
+#[tauri::command]
+async fn media_daily(query: MediaDailyQuery) -> CmdResult<MediaDaily> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.media_daily(&query).await?)
+}
+
+/// The playback sessions of one show / movie / video / artist (or one item).
+#[tauri::command]
+async fn media_sessions(query: MediaSessionsQuery) -> CmdResult<Page<MediaSessionRecord>> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.media_sessions(&query).await?)
+}
+
+#[tauri::command]
+async fn get_media_settings() -> CmdResult<MediaSettings> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.media_settings().await?)
+}
+
+/// All four fields; a port outside 1024..=65535 is `bad_request`.
+#[tauri::command]
+async fn set_media_settings(settings: MediaSettings) -> CmdResult<MediaSettings> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.set_media_settings(settings).await?)
+}
+
+/// What the media provider sees right now (sources active, now playing).
+#[tauri::command]
+async fn media_status() -> CmdResult<MediaStatus> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.media_status().await?)
+}
+
 impl From<AutostartError> for CommandError {
     fn from(e: AutostartError) -> Self {
         Self {
@@ -299,6 +338,7 @@ fn parse_view(v: &str) -> Option<String> {
     const VIEWS: &[&str] = &[
         "overview",
         "games",
+        "media",
         "totals",
         "spans",
         "subjects",
@@ -365,6 +405,11 @@ fn main() {
             gamelobby_status,
             gamelobby_sync_now,
             gamelobby_accept_changes,
+            media_daily,
+            media_sessions,
+            get_media_settings,
+            set_media_settings,
+            media_status,
             initial_view
         ])
         .run(tauri::generate_context!())

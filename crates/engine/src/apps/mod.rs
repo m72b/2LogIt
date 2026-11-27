@@ -38,7 +38,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_QUIT,
 };
 
-pub use tracker::{AppsInit, CandidateInfo, GameHooks, GameRef, GamesInit, Input, SessionChange};
+pub use tracker::{
+    AppsInit, CandidateInfo, GameHooks, GameRef, GamesInit, Input, PlayerHooks, ProcId,
+    SessionChange,
+};
 use tracker::{Tracker, WinEventKind};
 
 /// Thread message that only wakes the tracker loop.
@@ -122,6 +125,11 @@ impl AppsControl {
     pub fn game_link(&self, exe_key: String, link: Option<GameRef>) {
         self.send(Input::GameLink { exe_key, link });
     }
+
+    /// Application keys playing video now (idle never applies to them).
+    pub fn set_media_playing(&self, keys: Vec<String>) {
+        self.send(Input::MediaPlaying { keys });
+    }
 }
 
 /// The `windows.apps` provider.
@@ -130,6 +138,7 @@ pub struct AppsProvider {
     rx: Mutex<Option<Receiver<Input>>>,
     init: Option<AppsInit>,
     hooks: Option<Box<dyn GameHooks>>,
+    player_hooks: Option<Box<dyn PlayerHooks>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -146,6 +155,7 @@ impl AppsProvider {
             rx: Mutex::new(Some(rx)),
             init: Some(init),
             hooks: None,
+            player_hooks: None,
             thread: None,
         }
     }
@@ -153,6 +163,12 @@ impl AppsProvider {
     /// Where new game candidates go (see [`GameHooks`]).
     pub fn with_game_hooks(mut self, hooks: Box<dyn GameHooks>) -> Self {
         self.hooks = Some(hooks);
+        self
+    }
+
+    /// Where local video player processes go (see [`PlayerHooks`]).
+    pub fn with_player_hooks(mut self, hooks: Box<dyn PlayerHooks>) -> Self {
+        self.player_hooks = Some(hooks);
         self
     }
 
@@ -183,11 +199,12 @@ impl Provider for AppsProvider {
             .ok_or_else(|| fail("already started".into()))?;
         let init = self.init.take().unwrap_or_default();
         let hooks = self.hooks.take();
+        let player_hooks = self.player_hooks.take();
         let inner = self.control.inner.clone();
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("2logit-apps".into())
-            .spawn(move || run(rx, inner, init, hooks, ctx, ready_tx))
+            .spawn(move || run(rx, inner, init, (hooks, player_hooks), ctx, ready_tx))
             .map_err(|e| fail(format!("spawning the tracking thread: {e}")))?;
         match ready_rx.recv() {
             Ok(Ok(())) => {
@@ -298,11 +315,14 @@ impl Drop for Hooks {
     }
 }
 
+/// The tracker's game and media hooks.
+type TrackerHooks = (Option<Box<dyn GameHooks>>, Option<Box<dyn PlayerHooks>>);
+
 fn run(
     rx: Receiver<Input>,
     inner: Arc<ControlInner>,
     init: AppsInit,
-    game_hooks: Option<Box<dyn GameHooks>>,
+    (game_hooks, player_hooks): TrackerHooks,
     ctx: ProviderContext,
     ready: Sender<Result<(), String>>,
 ) {
@@ -330,6 +350,9 @@ fn run(
     let mut tracker = Tracker::new(os, ctx.sink.clone(), init);
     if let Some(game_hooks) = game_hooks {
         tracker.set_game_hooks(game_hooks);
+    }
+    if let Some(player_hooks) = player_hooks {
+        tracker.set_player_hooks(player_hooks);
     }
     let _ = ready.send(Ok(()));
     tracker.start();

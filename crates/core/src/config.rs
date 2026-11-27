@@ -36,6 +36,55 @@ pub struct Config {
     pub logging: LoggingConfig,
     pub tracking: TrackingConfig,
     pub games: GamesConfig,
+    pub media: MediaConfig,
+}
+
+/// Default port of MPC-HC's / MPC-BE's local web interface.
+pub const DEFAULT_MPC_WEB_PORT: u16 = 13579;
+/// Accepted `media.mpc_web_port` values (no privileged ports).
+pub const MPC_WEB_PORT_RANGE: std::ops::RangeInclusive<u16> = 1024..=65535;
+
+/// `[media]`: Windows media tracking (Feature 7a). Changes apply live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaConfig {
+    /// Record what apps report to Windows' media controls (browsers,
+    /// Spotify, the Media Player app, players with media-controls support).
+    pub media_controls: bool,
+    /// Record video files opened in known local players (MPC-HC, VLC,
+    /// PotPlayer, mpv, ...), identified from the file the player was
+    /// started with. Only the parsed show / episode / movie is stored.
+    pub local_players: bool,
+    /// Ask MPC-HC's / MPC-BE's own web interface (127.0.0.1 only) which
+    /// file plays and whether it is paused. Off by default; the interface
+    /// must be switched on in the player.
+    pub mpc_web: bool,
+    pub mpc_web_port: u16,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            media_controls: true,
+            local_players: true,
+            mpc_web: false,
+            mpc_web_port: DEFAULT_MPC_WEB_PORT,
+        }
+    }
+}
+
+impl MediaConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !MPC_WEB_PORT_RANGE.contains(&self.mpc_web_port) {
+            return Err(Error::InvalidConfig(format!(
+                "media.mpc_web_port must be between {} and {}, got {}",
+                MPC_WEB_PORT_RANGE.start(),
+                MPC_WEB_PORT_RANGE.end(),
+                self.mpc_web_port
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Who records game sessions (`[games] source`). Exactly one source is
@@ -176,6 +225,7 @@ impl Config {
         }
         self.tracking.validate()?;
         self.games.validate()?;
+        self.media.validate()?;
         Ok(())
     }
 
@@ -783,6 +833,33 @@ mod tests {
         assert_eq!(c.games.source, GameSource::Gamelobby);
         let text = std::fs::read_to_string(p.config_path()).unwrap();
         assert!(text.contains("source = \"gamelobby\""), "{text}");
+    }
+
+    #[test]
+    fn media_section() {
+        let d = Config::default().media;
+        assert!(d.media_controls && d.local_players && !d.mpc_web);
+        assert_eq!(d.mpc_web_port, DEFAULT_MPC_WEB_PORT);
+        let (c, unknown) =
+            Config::parse("[media]\nmedia_controls = false\nmpc_web = true\nmpc_web_port = 8080\n")
+                .unwrap();
+        assert!(unknown.is_empty(), "{unknown:?}");
+        assert!(!c.media.media_controls && c.media.local_players && c.media.mpc_web);
+        assert_eq!(c.media.mpc_web_port, 8080);
+        for bad in [
+            "[media]\nmpc_web_port = 80\n",
+            "[media]\nmpc_web_port = 70000\n",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+        let (_t, p) = paths();
+        let c = Config::update_file(&p, |c| c.media.mpc_web = true).unwrap();
+        assert!(c.media.mpc_web);
+        assert!(
+            std::fs::read_to_string(p.config_path())
+                .unwrap()
+                .contains("mpc_web = true")
+        );
     }
 
     #[test]

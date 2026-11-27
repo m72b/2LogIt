@@ -20,6 +20,10 @@
 //!   games-daily [days] [game subject id]   one row per game per local day
 //!   games-settings | set-game-source engine|gamelobby
 //!   gl-status | gl-sync | gl-accept        Game Lobby import
+//!   media-status | media-settings          media tracking
+//!   set-media controls|players|mpc-web on|off | set-media-port <port>
+//!   media-daily [days] [show|movie|video|music ...]   one row per group per day
+//!   media-sessions <subject id> [days]     playback spans of a show/movie/...
 //!
 //! Data commands print the engine's JSON response.
 
@@ -28,8 +32,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use twologit_core::GameSource;
 use twologit_ipc::model::{
-    CandidateAnswer, GameQuery, GamesDailyQuery, SpanQuery, SubjectQuery, TotalsGroupBy,
-    TotalsQuery,
+    CandidateAnswer, GameQuery, GamesDailyQuery, MediaDailyQuery, MediaSessionsQuery, MediaType,
+    SpanQuery, SubjectQuery, TotalsGroupBy, TotalsQuery,
 };
 use twologit_ipc::{Client, IpcError};
 
@@ -62,7 +66,9 @@ fn usage(problem: &str) -> ! {
          exclude <id>|include <id>|settings|set-idle <seconds>|candidates|\
          answer <id> game <name>|not-game|same-as <game id>|mark-game <id> [name]|\
          unmark-game <id>|games [limit] [search]|games-daily [days] [game id]|games-settings|\
-         set-game-source engine|gamelobby|gl-status|gl-sync|gl-accept"
+         set-game-source engine|gamelobby|gl-status|gl-sync|gl-accept|media-status|\
+         media-settings|set-media controls|players|mpc-web on|off|set-media-port <port>|\
+         media-daily [days] [types]|media-sessions <id> [days]"
     );
     std::process::exit(64);
 }
@@ -216,6 +222,69 @@ async fn run(command: &str, args: &[String]) -> Result<(), IpcError> {
         "gl-status" => print_json(&client.gamelobby_status().await?),
         "gl-sync" => print_json(&client.gamelobby_sync_now().await?),
         "gl-accept" => print_json(&client.gamelobby_accept_changes().await?),
+        "media-status" => print_json(&client.media_status().await?),
+        "media-settings" => print_json(&client.media_settings().await?),
+        "set-media" => {
+            let mut s = client.media_settings().await?;
+            let on = match args.get(1).map(String::as_str) {
+                Some("on") => true,
+                Some("off") => false,
+                _ => usage("set-media controls|players|mpc-web on|off | set-media port <n>"),
+            };
+            match args.first().map(String::as_str) {
+                Some("controls") => s.media_controls = on,
+                Some("players") => s.local_players = on,
+                Some("mpc-web") => s.mpc_web = on,
+                _ => usage("set-media controls|players|mpc-web on|off"),
+            }
+            print_json(&client.set_media_settings(s).await?);
+        }
+        "set-media-port" => {
+            let mut s = client.media_settings().await?;
+            s.mpc_web_port = arg(args, 0, s.mpc_web_port);
+            print_json(&client.set_media_settings(s).await?);
+        }
+        "media-daily" => {
+            let days: i64 = arg(args, 0, 7);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64);
+            let media_types = args[args.len().min(1)..]
+                .iter()
+                .map(|t| match t.as_str() {
+                    "show" => MediaType::Show,
+                    "movie" => MediaType::Movie,
+                    "video" => MediaType::Video,
+                    "music" => MediaType::Music,
+                    other => usage(&format!("unknown media type '{other}'")),
+                })
+                .collect();
+            let query = MediaDailyQuery {
+                from_ms: now.saturating_sub(days.saturating_mul(86_400_000)),
+                to_ms: now,
+                subject_id: None,
+                media_types,
+            };
+            print_json(&client.media_daily(&query).await?);
+        }
+        "media-sessions" => {
+            let id: i64 = args
+                .first()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(|| usage("media-sessions needs a subject id"));
+            let days: i64 = arg(args, 1, 7);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64);
+            let query = MediaSessionsQuery {
+                subject_id: id,
+                from_ms: now.saturating_sub(days.saturating_mul(86_400_000)),
+                to_ms: now,
+                limit: 100,
+                offset: 0,
+            };
+            print_json(&client.media_sessions(&query).await?);
+        }
         other => usage(&format!("unknown command '{other}'")),
     }
     Ok(())

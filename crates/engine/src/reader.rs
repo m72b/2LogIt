@@ -24,7 +24,9 @@ use std::time::Duration;
 use rusqlite::InterruptHandle;
 use tokio::sync::oneshot;
 use twologit_ipc::{DataQuery, ErrorCode, QueryFuture, Response};
-use twologit_storage::{Clock, Error as StorageError, ReadOnlyDatabase, game_queries, queries};
+use twologit_storage::{
+    Clock, Error as StorageError, ReadOnlyDatabase, game_queries, media_queries, queries,
+};
 
 struct Job {
     id: u64,
@@ -278,6 +280,12 @@ fn answer(db: &ReadOnlyDatabase, query: DataQuery, clock: &dyn Clock) -> (Respon
         }
         DataQuery::GamesDaily(q) => {
             game_queries::games_daily(conn, &q, clock.now_ms()).map(Response::GamesDaily)
+        }
+        DataQuery::MediaDaily(q) => {
+            media_queries::media_daily(conn, &q, clock.now_ms()).map(Response::MediaDaily)
+        }
+        DataQuery::MediaSessions(q) => {
+            media_queries::media_sessions(conn, &q, clock.now_ms()).map(Response::MediaSessions)
         }
     };
     match result {

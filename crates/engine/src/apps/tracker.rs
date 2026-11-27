@@ -28,6 +28,9 @@
 //!   executables of a game aggregate). Only while the game source is the
 //!   engine. Idle never applies while such an executable is in front. New
 //!   candidates are found on a strong signal (see [`super::games`]).
+//! * Media (Feature 7a, ADR 0005): processes of known local video players are
+//!   reported to [`PlayerHooks`] (start and exact exit), and idle never
+//!   applies while the app in front plays video ([`Input::MediaPlaying`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
@@ -230,6 +233,18 @@ pub trait GameHooks: Send {
     fn reconcile(&mut self, exe_key: &str);
 }
 
+/// The tracker's link to media tracking: processes of local video players
+/// (the hooks pick them by executable key). Calls must not block.
+pub trait PlayerHooks: Send {
+    /// Whether processes of this executable are of interest.
+    fn wants(&self, exe_key: &str) -> bool;
+    /// A process of a wanted executable is now tracked.
+    fn started(&mut self, exe_key: &str, proc: ProcId);
+    /// A tracked process of a wanted executable has exited (or stopped
+    /// being tracked) at `at_ms`.
+    fn exited(&mut self, proc: ProcId, at_ms: UtcMillis);
+}
+
 /// A candidate as the tracker found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateInfo {
@@ -321,6 +336,11 @@ pub enum Input {
     GameLink {
         exe_key: String,
         link: Option<GameRef>,
+    },
+    /// Application keys that are playing video right now (media tracking):
+    /// idle never applies while one of them is in front.
+    MediaPlaying {
+        keys: Vec<String>,
     },
     /// End the provider thread (handled by the thread loop).
     Stop,
@@ -437,6 +457,13 @@ pub struct Tracker<O: AppOs> {
     fullscreen_probe: Option<(String, u64)>,
     /// The confirming check.
     fullscreen_check_at: Option<u64>,
+    // ---- media
+    player_hooks: Option<Box<dyn PlayerHooks>>,
+    /// Application keys playing video (never idle while in front).
+    media_video: HashSet<String>,
+    /// Last moment idle was known not to apply to the app in front (video,
+    /// game, full screen): idle ends are never backdated before it.
+    exempt_seen: Option<(String, UtcMillis)>,
 }
 
 impl<O: AppOs> Tracker<O> {
@@ -503,6 +530,52 @@ impl<O: AppOs> Tracker<O> {
             exe_in_game: HashMap::new(),
             fullscreen_probe: None,
             fullscreen_check_at: None,
+            player_hooks: None,
+            media_video: HashSet::new(),
+            exempt_seen: None,
+        }
+    }
+
+    /// Where processes of local video players are reported (media tracking).
+    pub fn set_player_hooks(&mut self, hooks: Box<dyn PlayerHooks>) {
+        self.player_hooks = Some(hooks);
+    }
+
+    fn player_started(&mut self, key: &str, proc: ProcId) {
+        if let Some(hooks) = self.player_hooks.as_mut().filter(|h| h.wants(key)) {
+            hooks.started(key, proc);
+        }
+    }
+
+    fn player_exited(&mut self, key: &str, proc: ProcId, at: UtcMillis) {
+        if let Some(hooks) = self.player_hooks.as_mut().filter(|h| h.wants(key)) {
+            hooks.exited(proc, at);
+        }
+    }
+
+    /// Media tracking reports which apps play video now.
+    fn set_media_playing(&mut self, keys: Vec<String>) {
+        let keys: HashSet<String> = keys.into_iter().map(|k| k.trim().to_lowercase()).collect();
+        // Video stopped in the app in front: it was in use (watched) until
+        // now, so a later idle end is never backdated before this moment.
+        if let Some(key) = self
+            .fg
+            .as_ref()
+            .filter(|f| self.media_video.contains(&f.key) && !keys.contains(&f.key))
+            .map(|f| f.key.clone())
+        {
+            self.note_exempt(&key);
+        }
+        self.media_video = keys;
+        // Video started in the app in front while the user counted as idle:
+        // its foreground time resumes now (not backdated).
+        let waiting = self
+            .fg
+            .as_ref()
+            .is_some_and(|f| f.open_since.is_none() && self.media_video.contains(&f.key));
+        if self.idle && waiting && self.can_track_foreground() {
+            let now = self.os.now_ms();
+            self.start_foreground(now);
         }
     }
 
@@ -553,6 +626,7 @@ impl<O: AppOs> Tracker<O> {
             Input::Session(change) => self.session(change),
             Input::GameMode { enabled } => self.set_games_enabled(enabled),
             Input::GameLink { exe_key, link } => self.game_link_changed(&exe_key, link),
+            Input::MediaPlaying { keys } => self.set_media_playing(keys),
             Input::Stop => {}
         }
         self.reschedule_snapshot();
@@ -857,22 +931,50 @@ impl<O: AppOs> Tracker<O> {
     /// Whether `idle_ms` without input counts as idle, given the
     /// full-screen state (see [`Fullscreen`]).
     fn user_idle(&self, idle_ms: u64) -> bool {
-        if idle_ms < self.idle_threshold_ms {
-            return false;
-        }
-        // A game (or pending candidate) in front is never idle: gamepad
-        // input does not count as input for Windows.
-        if self
-            .fg
-            .as_ref()
-            .is_some_and(|f| self.game_links.contains_key(&f.key))
-        {
+        if idle_ms < self.idle_threshold_ms || self.idle_exempt() {
             return false;
         }
         match self.os.fullscreen() {
-            Fullscreen::No => true,
             Fullscreen::Busy => idle_ms >= self.idle_threshold_ms * BUSY_IDLE_FACTOR,
-            Fullscreen::Exclusive | Fullscreen::Presentation => false,
+            _ => true,
+        }
+    }
+
+    /// Idle never applies right now, however long there was no input: a
+    /// game (or pending candidate) in front (gamepad input is not input for
+    /// Windows), the app in front playing video, exclusive full screen or
+    /// presentation mode. (`QUNS_BUSY` only delays idle; see
+    /// [`Self::user_idle`].)
+    fn idle_exempt(&self) -> bool {
+        let front = |set: &dyn Fn(&str) -> bool| self.fg.as_ref().is_some_and(|f| set(&f.key));
+        front(&|k| self.game_links.contains_key(k))
+            || front(&|k| self.media_video.contains(k))
+            || matches!(
+                self.os.fullscreen(),
+                Fullscreen::Exclusive | Fullscreen::Presentation
+            )
+    }
+
+    /// The app `key` in front was in use until now for a reason that does
+    /// not show as input (see [`Self::idle_exempt`]).
+    fn note_exempt(&mut self, key: &str) {
+        if self
+            .fg
+            .as_ref()
+            .is_some_and(|f| f.key == key && f.open_since.is_some())
+        {
+            self.exempt_seen = Some((key.to_owned(), self.os.now_ms()));
+        }
+    }
+
+    /// Where an idle end of the app in front goes: the last input, but
+    /// never before the last moment idle was known not to apply (video
+    /// stopped, game unmarked, full screen left), so the time watched or
+    /// played without input is kept.
+    fn idle_end_at(&self, last_input: UtcMillis) -> UtcMillis {
+        match (&self.exempt_seen, &self.fg) {
+            (Some((key, at)), Some(f)) if *key == f.key => last_input.max(*at),
+            _ => last_input,
         }
     }
 
@@ -901,9 +1003,16 @@ impl<O: AppOs> Tracker<O> {
         let idle_ms = self.os.idle_ms();
         let open = self.fg.as_ref().and_then(|f| f.open_since);
         if open.is_some() {
+            if idle_ms >= self.idle_threshold_ms && self.idle_exempt() {
+                // No input, but in use (game, video, full screen).
+                if let Some(key) = self.fg.as_ref().map(|f| f.key.clone()) {
+                    self.note_exempt(&key);
+                }
+            }
             if self.user_idle(idle_ms) {
                 let last_input = now.saturating_sub(idle_ms as UtcMillis);
-                self.end_foreground(last_input, EndReason::Idle);
+                let at = self.idle_end_at(last_input);
+                self.end_foreground(at, EndReason::Idle);
                 self.idle = true;
                 self.idle_check_at = Some(self.os.mono_ms() + IDLE_RESUME_CHECK_MS);
             } else {
@@ -1005,9 +1114,10 @@ impl<O: AppOs> Tracker<O> {
             }
             self.end_running(&key, now, EndReason::UserEdit);
             if let Some(app) = self.apps.remove(&key) {
-                for watch in app.procs.into_values() {
+                for (proc, watch) in app.procs {
                     self.watches.remove(&watch);
                     self.os.unwatch(watch);
+                    self.player_exited(&key, proc, now);
                 }
             }
         } else if self.excluded.remove(&key) {
@@ -1068,6 +1178,7 @@ impl<O: AppOs> Tracker<O> {
         if app.proc.game_dir.in_game_folder {
             entry.game_dir = app.proc.game_dir.clone();
         }
+        let mut adopted = Vec::new();
         for proc in procs {
             if entry.procs.contains_key(&proc.id)
                 || entry.procs.len() >= MAX_WATCHED_PER_APP
@@ -1078,13 +1189,23 @@ impl<O: AppOs> Tracker<O> {
             if let Some(watch) = self.os.watch_exit(proc.id) {
                 entry.procs.insert(proc.id, watch);
                 self.watches.insert(watch, (app.key.clone(), proc.id));
+                adopted.push(proc.id);
             }
         }
-        if entry.procs.is_empty() {
+        let empty = entry.procs.is_empty();
+        if app.exe_key {
+            for proc in adopted {
+                self.player_started(&app.key, proc);
+            }
+        }
+        if empty {
             // Nothing could be watched, so an end could never be observed.
             // Try again at most every snapshot interval (not on every
             // foreground change).
-            let open = entry.running_since.is_some();
+            let open = self
+                .apps
+                .get(&app.key)
+                .is_some_and(|a| a.running_since.is_some());
             let now = self.os.mono_ms();
             self.unwatchable.insert(app.key.clone(), now);
             if !open {
@@ -1279,6 +1400,10 @@ impl<O: AppOs> Tracker<O> {
     /// The user answered a candidate or (un)marked a game.
     fn game_link_changed(&mut self, exe: &str, link: Option<GameRef>) {
         let exe = exe.trim().to_lowercase();
+        // In front as a game until now (idle may apply from here on).
+        if self.game_links.contains_key(&exe) {
+            self.note_exempt(&exe);
+        }
         self.game_asked.insert(exe.clone());
         let old = self.game_links.get(&exe).cloned();
         if let (Some(old), Some(new)) = (&old, &link) {
@@ -1453,6 +1578,7 @@ impl<O: AppOs> Tracker<O> {
             self.dead.remove(0);
         }
         self.dead.push(proc);
+        self.player_exited(&key, proc, exit_ms);
         let Some(app) = self.apps.get_mut(&key) else {
             return;
         };

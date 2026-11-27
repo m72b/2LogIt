@@ -639,9 +639,243 @@ pub struct GameLobbyStatus {
     pub counts: GameLobbyCounts,
 }
 
+// ---------------------------------------------------------------- media (protocol 5)
+
+/// What a media row is about (`media_daily`), derived from the subject
+/// kinds: `show` = TV episodes grouped by show, `movie`, `video` (online and
+/// other videos), `music` = tracks grouped by artist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaType {
+    Show,
+    Movie,
+    Video,
+    Music,
+}
+
+impl MediaType {
+    pub const ALL: &'static [MediaType] = &[
+        MediaType::Show,
+        MediaType::Movie,
+        MediaType::Video,
+        MediaType::Music,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MediaType::Show => "show",
+            MediaType::Movie => "movie",
+            MediaType::Video => "video",
+            MediaType::Music => "music",
+        }
+    }
+}
+
+/// Parameters of `media_daily`: rows for local days overlapping
+/// `[from_ms, to_ms)` (at most 400 days).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaDailyQuery {
+    pub from_ms: UtcMillis,
+    pub to_ms: UtcMillis,
+    /// Only this group (show / movie / video / artist) or item (episode,
+    /// track): rows of its group.
+    #[serde(default)]
+    pub subject_id: Option<i64>,
+    /// Only these media types; empty = all (e.g. `["show","movie"]` hides
+    /// online videos and music).
+    #[serde(default)]
+    pub media_types: Vec<MediaType>,
+}
+
+/// One show / movie / video / artist on one local day (`media_daily`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaDayRow {
+    /// `YYYY-MM-DD` in the local time of each span's start offset; spans
+    /// crossing local midnight are split.
+    pub local_date: String,
+    pub media_type: MediaType,
+    /// The group subject: a `tv_show` (episodes), `movie`, `video`,
+    /// `artist` (tracks), or the item itself when it has no group
+    /// (a `tv_episode` or `music_track` without a parent).
+    pub subject_id: i64,
+    pub subject_kind: SubjectKind,
+    pub name: String,
+    /// Union of the day's playing time of the group's items across sources
+    /// (the same playback seen by two sources counts once), clipped to the
+    /// requested range. Paused time is never recorded.
+    pub total_ms: i64,
+    /// Separate sessions that day after merging overlaps.
+    pub session_count: u64,
+    /// Distinct items played (episodes, tracks; 1 for a movie or video).
+    pub item_count: u64,
+    /// Source ids (`windows.media`, `windows.media.players`).
+    pub sources: Vec<String>,
+    /// Apps that played it (`chrome.exe`, `vlc.exe`, an AUMID), when known.
+    pub apps: Vec<String>,
+}
+
+/// Result of `media_daily`: newest day first, then largest total.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaDaily {
+    pub from_ms: UtcMillis,
+    pub to_ms: UtcMillis,
+    pub rows: Vec<MediaDayRow>,
+    /// More rows existed than [`MAX_MEDIA_DAY_ROWS`].
+    pub truncated: bool,
+}
+
+/// Most rows one `media_daily` answer carries.
+pub const MAX_MEDIA_DAY_ROWS: usize = 3000;
+
+/// Parameters of `media_sessions`: the playback spans ("sessions") of one
+/// group (all its items) or one item, overlapping `[from_ms, to_ms)`,
+/// newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSessionsQuery {
+    pub subject_id: i64,
+    pub from_ms: UtcMillis,
+    pub to_ms: UtcMillis,
+    #[serde(default = "default_limit")]
+    pub limit: u32,
+    #[serde(default)]
+    pub offset: u64,
+}
+
+/// One playback span (`media_sessions`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSessionRecord {
+    pub span_id: i64,
+    pub source_id: String,
+    /// The item played (episode, movie, video, track).
+    pub item_subject_id: i64,
+    pub item_kind: SubjectKind,
+    pub item_name: String,
+    /// Its group (show, artist; the item itself when it has none).
+    pub group_subject_id: i64,
+    pub group_name: String,
+    pub media_type: MediaType,
+    pub season: Option<u64>,
+    pub episode: Option<u64>,
+    pub episode_end: Option<u64>,
+    pub year: Option<u64>,
+    pub track_number: Option<u64>,
+    /// App that played it, when known.
+    pub media_app: Option<String>,
+    /// Effective (corrected) times; `end_utc_ms` is `None` while playing.
+    pub start_utc_ms: UtcMillis,
+    pub end_utc_ms: Option<UtcMillis>,
+    pub start_tz_offset_min: TzOffsetMin,
+    /// Playing time of this span (open spans up to now).
+    pub duration_ms: i64,
+    pub open: bool,
+    pub confidence: Confidence,
+    pub end_reason: Option<EndReason>,
+}
+
+/// `get_media_settings` / `set_media_settings` (`[media]` in
+/// `config.toml`). Applied live.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSettings {
+    /// Windows media controls (browsers, Spotify, Media Player, ...).
+    pub media_controls: bool,
+    /// Video files opened in known local players.
+    pub local_players: bool,
+    /// MPC-HC / MPC-BE web interface on 127.0.0.1 (opt-in).
+    pub mpc_web: bool,
+    /// Its port (1024..=65535, default 13579).
+    pub mpc_web_port: u16,
+}
+
+impl MediaSettings {
+    pub fn from_config(c: &crate::config::MediaConfig) -> Self {
+        Self {
+            media_controls: c.media_controls,
+            local_players: c.local_players,
+            mpc_web: c.mpc_web,
+            mpc_web_port: c.mpc_web_port,
+        }
+    }
+
+    pub fn to_config(&self) -> crate::config::MediaConfig {
+        crate::config::MediaConfig {
+            media_controls: self.media_controls,
+            local_players: self.local_players,
+            mpc_web: self.mpc_web,
+            mpc_web_port: self.mpc_web_port,
+        }
+    }
+}
+
+/// Something playing (or paused) right now (`media_status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaNowPlaying {
+    /// `media_controls`, `command_line` or `player_web`.
+    pub detection: String,
+    /// The app (`chrome.exe`, `vlc.exe`, ...), when known.
+    pub app: Option<String>,
+    pub media_type: MediaType,
+    /// Display name of the item (episode, movie, video, track).
+    pub name: String,
+    pub playing: bool,
+    /// Played long enough (30 s) to be recorded.
+    pub counted: bool,
+    /// Playing time of the current watch before the stretch playing now.
+    pub played_ms: i64,
+    /// Start of the stretch playing now (`None` while paused). Played so
+    /// far = `played_ms + (now - playing_since_utc_ms)`.
+    pub playing_since_utc_ms: Option<UtcMillis>,
+}
+
+/// `media_status`: what the media provider sees right now.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaStatus {
+    /// The media provider runs. It runs whenever the engine has a media
+    /// backend (always in the real engine, also with app tracking off; then
+    /// only media-controls sessions are seen, no player processes).
+    pub running: bool,
+    /// Windows media controls are being listened to.
+    pub media_controls_active: bool,
+    /// Why the media controls could not be used, if they could not.
+    pub media_controls_error: Option<String>,
+    /// Media-controls sessions currently reported by Windows.
+    pub media_sessions: u32,
+    /// Running processes of known local players.
+    pub players_running: u32,
+    /// Result of the last MPC-HC web interface request (`None` while it is
+    /// off or no MPC process runs).
+    pub mpc_web_reachable: Option<bool>,
+    pub now_playing: Vec<MediaNowPlaying>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_wire_forms() {
+        let q: MediaDailyQuery =
+            serde_json::from_str(r#"{"from_ms":0,"to_ms":5,"media_types":["show","music"]}"#)
+                .unwrap();
+        assert_eq!(q.media_types, [MediaType::Show, MediaType::Music]);
+        assert_eq!(q.subject_id, None);
+        let q: MediaDailyQuery = serde_json::from_str(r#"{"from_ms":0,"to_ms":5}"#).unwrap();
+        assert!(q.media_types.is_empty());
+        let q: MediaSessionsQuery =
+            serde_json::from_str(r#"{"subject_id":3,"from_ms":0,"to_ms":5}"#).unwrap();
+        assert_eq!((q.limit, q.offset), (DEFAULT_PAGE_LIMIT, 0));
+        for t in MediaType::ALL {
+            assert_eq!(
+                serde_json::to_string(t).unwrap(),
+                format!("\"{}\"", t.as_str())
+            );
+        }
+        let s = MediaSettings::from_config(&crate::config::MediaConfig::default());
+        assert_eq!(
+            serde_json::to_string(&s).unwrap(),
+            r#"{"media_controls":true,"local_players":true,"mpc_web":false,"mpc_web_port":13579}"#
+        );
+        assert_eq!(s.to_config(), crate::config::MediaConfig::default());
+    }
 
     #[test]
     fn game_wire_forms() {

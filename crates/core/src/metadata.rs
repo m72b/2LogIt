@@ -78,6 +78,8 @@ meta_keys! {
     TrackNumber => "track_number": MetaType::Count,
     SeasonNumber => "season_number": MetaType::Count,
     EpisodeNumber => "episode_number": MetaType::Count,
+    /// Last episode of a multi-episode file (`S01E01-E02` -> 2).
+    EpisodeEndNumber => "episode_end_number": MetaType::Count,
     ReleaseYear => "release_year": MetaType::Count,
     /// Whether the window/app ran elevated.
     Elevated => "elevated": MetaType::Bool,

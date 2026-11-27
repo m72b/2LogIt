@@ -34,6 +34,11 @@ fn main() {
             "gamelobby_status",
             "gamelobby_sync_now",
             "gamelobby_accept_changes",
+            "media_daily",
+            "media_sessions",
+            "get_media_settings",
+            "set_media_settings",
+            "media_status",
         ]));
     tauri_build::try_build(attributes).expect("failed to run tauri-build");
 }

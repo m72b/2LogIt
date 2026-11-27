@@ -147,7 +147,7 @@ fn hwnd(h: Hwnd) -> HWND {
 }
 
 /// FILETIME (100 ns since 1601) -> Unix epoch milliseconds.
-fn filetime_ms(ft: FILETIME) -> UtcMillis {
+pub(crate) fn filetime_ms(ft: FILETIME) -> UtcMillis {
     let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
     const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
     (ticks.saturating_sub(EPOCH_DIFF) / 10_000) as UtcMillis

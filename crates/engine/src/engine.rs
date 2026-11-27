@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use std::path::PathBuf;
 
 use tokio::sync::oneshot;
-use twologit_core::query::Settings;
+use twologit_core::config::MediaConfig;
+use twologit_core::query::{MediaSettings, Settings};
 use twologit_core::{
     AppPaths, Config, EndReason, GameSource, GamesConfig, ProviderContext, ProviderRegistry,
     SharedSink, SubjectKind, TrackingConfig,
@@ -27,6 +28,7 @@ use crate::error::{EngineError, Result};
 use crate::games::gamelobby::{self, GlConfig, GlControl, GlImporter};
 use crate::games::toast::Notifier;
 use crate::games::{EngineGameHooks, GamesService};
+use crate::media::{MediaBackend, MediaControl, MediaInit, MediaProvider};
 use crate::reader::Reader;
 use crate::session_end::{SystemEvent, SystemEventHandler};
 
@@ -57,6 +59,11 @@ pub struct EngineSettings {
     /// Show "new game detected" toasts (registers the per-user toast
     /// identity and the `2logit:` URI on the first one).
     pub notifications: bool,
+    /// `[media]` from `config.toml`.
+    pub media: MediaConfig,
+    /// Where media-controls sessions come from; `None`: no media provider
+    /// (tests that must not record the machine's real media).
+    pub media_backend: Option<MediaBackend>,
 }
 
 /// The Game Lobby database of the import.
@@ -78,13 +85,15 @@ impl Default for EngineSettings {
             games: GamesConfig::default(),
             gamelobby_db: GameLobbyDb::Default,
             notifications: true,
+            media: MediaConfig::default(),
+            media_backend: Some(MediaBackend::System),
         }
     }
 }
 
 impl EngineSettings {
-    /// No providers, no Game Lobby import, no toasts (for tests); default
-    /// tracking settings.
+    /// No providers, no Game Lobby import, no toasts, no media (for
+    /// tests); default tracking settings.
     pub fn without_tracking() -> Self {
         Self {
             app_tracking: false,
@@ -92,6 +101,8 @@ impl EngineSettings {
             games: GamesConfig::default(),
             gamelobby_db: GameLobbyDb::Disabled,
             notifications: false,
+            media: MediaConfig::default(),
+            media_backend: None,
         }
     }
 }
@@ -111,6 +122,8 @@ struct EngineService {
     tracking: Arc<Mutex<TrackingConfig>>,
     settings_writer: SettingsWriter,
     games: GamesService,
+    media: Option<MediaControl>,
+    media_config: Arc<Mutex<MediaConfig>>,
 }
 
 impl EngineApi for EngineService {
@@ -164,6 +177,33 @@ impl EngineApi for EngineService {
             }
             Command::GamelobbySyncNow => self.games.gamelobby_sync(false),
             Command::GamelobbyAcceptChanges => self.games.gamelobby_sync(true),
+            Command::GetMediaSettings => {
+                let config = *self
+                    .media_config
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                Box::pin(
+                    async move { Response::MediaSettings(MediaSettings::from_config(&config)) },
+                )
+            }
+            Command::SetMediaSettings(settings) => {
+                let config = settings.to_config();
+                if let Err(e) = config.validate() {
+                    let message = e.to_string();
+                    return Box::pin(
+                        async move { Response::error(ErrorCode::BadRequest, message) },
+                    );
+                }
+                self.set_settings(SettingsChange::Media(config))
+            }
+            Command::MediaStatus => {
+                let status = self
+                    .media
+                    .as_ref()
+                    .map(MediaControl::status)
+                    .unwrap_or_default();
+                Box::pin(async move { Response::MediaStatus(status) })
+            }
         }
     }
 }
@@ -188,12 +228,19 @@ impl EngineService {
         let (tx, rx) = oneshot::channel();
         let now = self.clock.now_ms();
         let apps = self.apps.clone();
+        let media = self.media.clone();
         let queued = self.writer.exec(move |conn| {
             let result = edits::set_subject_excluded(conn, subject_id, excluded, now)
                 .and_then(|()| queries::get_subject(conn, subject_id));
-            if let (Ok(Some(subject)), Some(apps)) = (&result, &apps) {
+            if let Ok(Some(subject)) = &result {
                 if subject.kind == SubjectKind::Application {
-                    apps.set_excluded(subject.canonical_key.clone(), subject.excluded);
+                    if let Some(apps) = &apps {
+                        apps.set_excluded(subject.canonical_key.clone(), subject.excluded);
+                    }
+                    // Excluded apps are not recorded at all, media included.
+                    if let Some(media) = &media {
+                        media.set_app_excluded(subject.canonical_key.clone(), subject.excluded);
+                    }
                 }
             }
             let _ = tx.send(result);
@@ -248,6 +295,7 @@ impl EngineService {
 enum SettingsChange {
     IdleThreshold(u32),
     GameSource(GameSource),
+    Media(MediaConfig),
 }
 
 type SettingsJob = (SettingsChange, oneshot::Sender<Response>);
@@ -264,6 +312,8 @@ struct LiveSettings {
     games: Arc<Mutex<GamesConfig>>,
     apps: Option<AppsControl>,
     gamelobby: Option<GlControl>,
+    media: Arc<Mutex<MediaConfig>>,
+    media_control: Option<MediaControl>,
 }
 
 struct SettingsWriter {
@@ -303,6 +353,7 @@ fn apply_settings(live: &LiveSettings, change: SettingsChange) -> Response {
     let result = Config::update_file(&live.paths, |c| match change {
         SettingsChange::IdleThreshold(secs) => c.tracking.idle_threshold_secs = secs,
         SettingsChange::GameSource(source) => c.games.source = source,
+        SettingsChange::Media(media) => c.media = media,
     });
     match result {
         Ok(config) => match change {
@@ -311,6 +362,9 @@ fn apply_settings(live: &LiveSettings, change: SettingsChange) -> Response {
                     config.tracking.clone();
                 if let Some(apps) = &live.apps {
                     apps.set_idle_threshold(config.tracking.idle_threshold_secs);
+                }
+                if let Some(media) = &live.media_control {
+                    media.set_idle_threshold(config.tracking.idle_threshold_secs);
                 }
                 tracing::info!(idle_threshold_secs = secs, "settings changed");
                 Response::Settings(Settings::from_config(&config))
@@ -324,6 +378,19 @@ fn apply_settings(live: &LiveSettings, change: SettingsChange) -> Response {
                 );
                 tracing::info!(source = source.as_str(), "game source changed");
                 Response::GamesSettings(twologit_core::query::GamesSettings { source })
+            }
+            SettingsChange::Media(_) => {
+                *live.media.lock().unwrap_or_else(PoisonError::into_inner) = config.media;
+                if let Some(media) = &live.media_control {
+                    media.set_settings(config.media);
+                }
+                tracing::info!(
+                    media_controls = config.media.media_controls,
+                    local_players = config.media.local_players,
+                    mpc_web = config.media.mpc_web,
+                    "media settings changed"
+                );
+                Response::MediaSettings(MediaSettings::from_config(&config.media))
             }
         },
         Err(e) => {
@@ -345,6 +412,7 @@ fn unavailable() -> Response {
 /// Power and session events from the hidden window (see `session_end`).
 struct SystemEvents {
     apps: Option<AppsControl>,
+    media: Option<MediaControl>,
     writer: WriterClient,
     clock: Arc<dyn Clock>,
     /// Suspend and resume each run once per sleep, although Windows may
@@ -367,6 +435,11 @@ impl SystemEventHandler for SystemEvents {
                 if let Some(apps) = &self.apps {
                     if !apps.suspend(now) {
                         tracing::warn!("the application tracker did not confirm the suspend");
+                    }
+                }
+                if let Some(media) = &self.media {
+                    if !media.suspend(now) {
+                        tracing::warn!("media tracking did not confirm the suspend");
                     }
                 }
                 // ... then the writer commits and closes anything still open.
@@ -393,6 +466,9 @@ impl SystemEventHandler for SystemEvents {
                 tracing::info!("system resumed");
                 if let Some(apps) = &self.apps {
                     apps.resume(now);
+                }
+                if let Some(media) = &self.media {
+                    media.resume(now);
                 }
             }
             other => {
@@ -468,6 +544,27 @@ impl Engine {
 
         let mut providers = ProviderRegistry::new();
         let mut apps = None;
+        // Media tracking: created first so the application tracker can
+        // report player processes to it; registered after it (stopped
+        // before it).
+        let mut media_provider = match settings.media_backend.clone() {
+            Some(backend) => {
+                let excluded_apps = writer
+                    .exec_blocking(|conn| queries::application_subjects(conn))?
+                    .into_iter()
+                    .filter(|s| s.excluded)
+                    .map(|s| s.canonical_key)
+                    .collect();
+                Some(
+                    MediaProvider::new(settings.media, backend).with_init(MediaInit {
+                        excluded_apps,
+                        idle_threshold_secs: settings.tracking.idle_threshold_secs,
+                    }),
+                )
+            }
+            None => None,
+        };
+        let media = media_provider.as_ref().map(MediaProvider::control);
         if settings.app_tracking {
             let init = load_apps_init(&writer, &settings.tracking, &settings.games)?;
             tracing::info!(
@@ -486,10 +583,26 @@ impl Engine {
                 clock: clock.clone(),
                 notifier,
             };
-            let provider = AppsProvider::new(init).with_game_hooks(Box::new(hooks));
-            apps = Some(provider.control());
+            let mut provider = AppsProvider::new(init).with_game_hooks(Box::new(hooks));
+            if let Some(media) = &media {
+                provider = provider.with_player_hooks(media.player_hooks());
+            }
+            let control = provider.control();
+            apps = Some(control.clone());
             providers.register(Box::new(provider))?;
+            media_provider = media_provider
+                .map(|m| m.with_video_hook(Box::new(move |keys| control.set_media_playing(keys))));
         }
+        if let Some(media_provider) = media_provider {
+            tracing::info!(
+                media_controls = settings.media.media_controls,
+                local_players = settings.media.local_players,
+                mpc_web = settings.media.mpc_web,
+                "media tracking enabled"
+            );
+            providers.register(Box::new(media_provider))?;
+        }
+        let media_config = Arc::new(Mutex::new(settings.media));
 
         let tracking = Arc::new(Mutex::new(settings.tracking.clone()));
         let games_config = Arc::new(Mutex::new(settings.games.clone()));
@@ -510,6 +623,8 @@ impl Engine {
                     games: games_config.clone(),
                     apps: apps.clone(),
                     gamelobby: gamelobby_control.clone(),
+                    media: media_config.clone(),
+                    media_control: media.clone(),
                 },
             },
             games: GamesService {
@@ -520,6 +635,8 @@ impl Engine {
                 config: games_config,
                 last_sync_now: Mutex::new(None),
             },
+            media: media.clone(),
+            media_config,
         });
         let server = IpcServer::serve(listener, api, ServerTimeouts::default());
 
@@ -532,6 +649,7 @@ impl Engine {
 
         let system_events = Arc::new(SystemEvents {
             apps,
+            media,
             writer: writer.client(),
             clock,
             suspended: AtomicBool::new(false),

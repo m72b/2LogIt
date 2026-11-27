@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-media-daily"
+description = "Enables the media_daily command without any pre-configured scope."
+commands.allow = ["media_daily"]
+
+[[permission]]
+identifier = "deny-media-daily"
+description = "Denies the media_daily command without any pre-configured scope."
+commands.deny = ["media_daily"]

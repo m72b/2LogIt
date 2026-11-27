@@ -318,6 +318,156 @@ export function settings(container) {
     }
     return parts;
   }
+  function mediaToggle(id, title, text, checked, onChange) {
+    const input = el("input", { type: "checkbox", id, checked });
+    input.addEventListener("change", () => onChange(input));
+    return el(
+      "div",
+      { class: "settings-block" },
+      el("label", { class: "field check switch", for: id }, input, el("span", {}, title)),
+      el("p", { class: "muted" }, text),
+    );
+  }
+
+  function mediaSection(status, media, mediaStatus, mediaError) {
+    const parts = [
+      el("h2", {}, "Media"),
+      el(
+        "p",
+        { class: "muted" },
+        "2LogIt records what you watch and listen to: shows, movies, videos and music. Changes apply right away, " +
+          "without restarting the engine. Nothing is sent anywhere.",
+      ),
+    ];
+    if (!status) {
+      parts.push(el("p", { class: "muted" }, "Start the engine to view or change these settings."));
+      return parts;
+    }
+    if (!media) {
+      const d = describeError(mediaError);
+      parts.push(el("p", { class: "warn-text", role: "alert" }, `Could not read the settings: ${d.title}: ${d.text}`));
+      return parts;
+    }
+    let current = { ...media };
+    const msg = el("p", { role: "status", hidden: true });
+    const show = (kind, text) => {
+      msg.className = `notice ${kind}`;
+      msg.textContent = text;
+      msg.hidden = false;
+    };
+    const save = async (next, okText, revert) => {
+      try {
+        current = await api.setMediaSettings(next);
+        reload({ kind: "ok", text: okText });
+      } catch (err) {
+        if (revert) revert();
+        const d = describeError(err);
+        show("err", `${d.title}: ${d.text}`);
+      }
+    };
+    const toggle = (key, onText, offText) => async (input) => {
+      input.disabled = true;
+      await save({ ...current, [key]: input.checked }, input.checked ? onText : offText, () => {
+        input.checked = !input.checked;
+      });
+      input.disabled = false;
+    };
+
+    parts.push(
+      mediaToggle(
+        "media-controls-switch",
+        "Apps that report to Windows",
+        "Browsers (YouTube, Netflix, ...), Spotify, the Media Player app and other players that show up in the Windows volume and media pop-up.",
+        current.media_controls,
+        toggle("media_controls", "Windows media controls are on.", "Windows media controls are off."),
+      ),
+      mediaToggle(
+        "media-players-switch",
+        "Video files in local players",
+        "Recognizes the show, episode or movie from the file name when you play a file in VLC, MPC-HC / MPC-BE, PotPlayer or mpv. Only the file name and folder names are read.",
+        current.local_players,
+        toggle("local_players", "Local player tracking is on.", "Local player tracking is off."),
+      ),
+      mediaToggle(
+        "media-mpc-switch",
+        "MPC-HC web interface",
+        "Lets 2LogIt see which file is open and when it's paused in MPC-HC / MPC-BE for more exact times. Off by default. To use it, turn on " +
+          "Options > Player > Web Interface > \"Listen on port\" in MPC-HC. 2LogIt only talks to it on this PC (127.0.0.1).",
+        current.mpc_web,
+        toggle("mpc_web", "The MPC-HC web interface is on.", "The MPC-HC web interface is off."),
+      ),
+    );
+
+    const port = el("input", {
+      type: "number",
+      id: "media-mpc-port",
+      min: 1024,
+      max: 65535,
+      step: 1,
+      value: current.mpc_web_port,
+      "aria-describedby": "media-mpc-port-error",
+    });
+    const portError = el("p", { id: "media-mpc-port-error", class: "field-error", role: "alert", hidden: true });
+    const savePort = el("button", { type: "button", class: "primary" }, "Save port");
+    const checkPort = () => {
+      const raw = port.value.trim();
+      const n = Number(raw);
+      const ok = raw !== "" && Number.isInteger(n) && n >= 1024 && n <= 65535;
+      portError.textContent = ok ? "" : "Enter a whole number from 1024 to 65535.";
+      portError.hidden = ok;
+      port.setAttribute("aria-invalid", ok ? "false" : "true");
+      return ok ? n : null;
+    };
+    port.addEventListener("input", checkPort);
+    savePort.addEventListener("click", async () => {
+      const n = checkPort();
+      if (n === null) {
+        port.focus();
+        return;
+      }
+      savePort.disabled = true;
+      await save({ ...current, mpc_web_port: n }, `The MPC-HC web interface port is now ${n}.`);
+      savePort.disabled = false;
+    });
+    parts.push(
+      el(
+        "div",
+        { class: "toolbar" },
+        el("label", { class: "field", for: "media-mpc-port" }, el("span", { class: "muted" }, "MPC-HC web interface port (1024–65535)"), port),
+        savePort,
+      ),
+      portError,
+      msg,
+    );
+
+    if (mediaStatus) {
+      const mpc =
+        mediaStatus.mpc_web_reachable === null || mediaStatus.mpc_web_reachable === undefined
+          ? "not checked (off, or MPC-HC is not running)"
+          : mediaStatus.mpc_web_reachable
+            ? "reachable"
+            : "not reachable (is \"Listen on port\" on, with this port?)";
+      parts.push(
+        el("h3", {}, "Media status"),
+        keyValues([
+          ["Tracking", badge(mediaStatus.running ? "Running" : "Not running", mediaStatus.running ? "ok" : "warn")],
+          [
+            "Windows media controls",
+            badge(mediaStatus.media_controls_active ? "Active" : "Not active", mediaStatus.media_controls_active ? "ok" : ""),
+          ],
+          ["Media controls error", mediaStatus.media_controls_error || "none"],
+          ["Sessions reported by Windows", mediaStatus.media_sessions],
+          ["Local players running", mediaStatus.players_running],
+          ["MPC-HC web interface", mpc],
+        ]),
+      );
+      if (mediaStatus.media_controls_error) {
+        parts.push(el("p", { class: "warn-text", role: "alert" }, `Windows media controls could not be used: ${mediaStatus.media_controls_error}`));
+      }
+    }
+    return parts;
+  }
+
   function stopControl(slot) {
     const stop = el("button", { type: "button" }, "Stop engine");
     stop.addEventListener("click", () => {
@@ -424,11 +574,22 @@ export function settings(container) {
           gamesError = err;
         }
       }
+      let media = null;
+      let mediaStatus = null;
+      let mediaError = null;
+      if (status) {
+        try {
+          media = await api.mediaSettings();
+          mediaStatus = await api.mediaStatus().catch(() => null);
+        } catch (err) {
+          mediaError = err;
+        }
+      }
       if (notice) {
         out.append(el("p", { class: notice.kind === "ok" ? "notice ok" : "notice err", role: "status" }, notice.text));
         notice = null;
       }
-      out.append(...autostartSection(info), ...idleSection(status, current, currentError), ...gamesSection(status, games, lobby, gamesError), ...engineSection(status, statusError));
+      out.append(...autostartSection(info), ...idleSection(status, current, currentError), ...gamesSection(status, games, lobby, gamesError), ...mediaSection(status, media, mediaStatus, mediaError), ...engineSection(status, statusError));
     },
   });
 }

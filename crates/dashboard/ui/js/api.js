@@ -32,6 +32,12 @@ export const api = {
   gamelobbyStatus: () => invoke("gamelobby_status"),
   gamelobbySyncNow: () => invoke("gamelobby_sync_now"),
   gamelobbyAcceptChanges: () => invoke("gamelobby_accept_changes"),
+  // media (protocol 5)
+  mediaDaily: (query) => invoke("media_daily", { query }),
+  mediaSessions: (query) => invoke("media_sessions", { query }),
+  mediaSettings: () => invoke("get_media_settings"),
+  setMediaSettings: (settings) => invoke("set_media_settings", { settings }),
+  mediaStatus: () => invoke("media_status"),
 };
 
 /** Human-readable explanation for a command error `{code, message}`. */

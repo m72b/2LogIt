@@ -150,6 +150,98 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None,
     );
 
+    // Media playback: a show (two episodes today, one yesterday), a movie, an
+    // online video, music, and one estimated session still playing.
+    let media_meta = |app: &str, counts: &[(MetaKey, u64)]| {
+        let mut m = ProviderMetadata::new().with(MetaKey::MediaApp, app).ok();
+        if let Some(meta) = m.as_mut() {
+            for (k, v) in counts {
+                let _ = meta.insert(*k, *v);
+            }
+        }
+        m
+    };
+    let show = SubjectRef::new(SubjectKind::TvShow, "demo show", "The Demo Show");
+    let episode = |season: u64, ep: u64| {
+        SubjectRef::new(
+            SubjectKind::TvEpisode,
+            format!("demo show|s{season:02}e{ep:02}"),
+            format!("The Demo Show S{season:02}E{ep:02}"),
+        )
+        .with_parent(show.clone())
+    };
+    let ep_counts = |s: u64, e: u64| [(MetaKey::SeasonNumber, s), (MetaKey::EpisodeNumber, e)];
+    span(
+        &episode(2, 5),
+        ActivityKind::MediaPlayback,
+        base,
+        base + 44 * MIN,
+        media_meta("vlc.exe", &ep_counts(2, 5)),
+    );
+    span(
+        &episode(2, 6),
+        ActivityKind::MediaPlayback,
+        base + 46 * MIN,
+        base + 90 * MIN,
+        media_meta(
+            "vlc.exe",
+            &[
+                (MetaKey::SeasonNumber, 2),
+                (MetaKey::EpisodeNumber, 6),
+                (MetaKey::EpisodeEndNumber, 7),
+            ],
+        ),
+    );
+    span(
+        &episode(2, 4),
+        ActivityKind::MediaPlayback,
+        base - 26 * 60 * MIN,
+        base - 26 * 60 * MIN + 42 * MIN,
+        media_meta("vlc.exe", &ep_counts(2, 4)),
+    );
+    span(
+        &SubjectRef::new(SubjectKind::Movie, "demo movie|1999", "The Demo Movie"),
+        ActivityKind::MediaPlayback,
+        base - 3 * 24 * 60 * MIN,
+        base - 3 * 24 * 60 * MIN + 118 * MIN,
+        media_meta("mpc-hc64.exe", &[(MetaKey::ReleaseYear, 1999)]),
+    );
+    span(
+        &SubjectRef::new(SubjectKind::Video, "demo video", "How demos are made"),
+        ActivityKind::MediaPlayback,
+        base + 100 * MIN,
+        base + 112 * MIN,
+        media_meta("chrome.exe", &[]),
+    );
+    let artist = SubjectRef::new(SubjectKind::Artist, "demo band", "Demo Band");
+    for (i, title) in ["First Light", "Second Wind"].iter().enumerate() {
+        let start = base + (120 + 5 * i as i64) * MIN;
+        span(
+            &SubjectRef::new(
+                SubjectKind::MusicTrack,
+                format!("demo band|{}", title.to_lowercase()),
+                format!("Demo Band - {title}"),
+            )
+            .with_parent(artist.clone()),
+            ActivityKind::MediaPlayback,
+            start,
+            start + 4 * MIN,
+            media_meta("Spotify.exe", &[(MetaKey::TrackNumber, i as u64 + 1)]),
+        );
+    }
+    {
+        let key = SpanKey::new(observer.clone(), 9_000);
+        let open = SubjectRef::new(
+            SubjectKind::Movie,
+            "demo movie 2|2021",
+            "Another Demo Movie",
+        );
+        let mut s = SpanStart::observed(key, open, ActivityKind::MediaPlayback, now - 20 * MIN, 0);
+        s.confidence = Confidence::Estimated;
+        s.metadata = media_meta("vlc.exe", &[(MetaKey::ReleaseYear, 2021)]);
+        sink.emit(ProviderEvent::SpanStarted(s));
+    }
+
     // Imported plays from "another device".
     let album = SubjectRef::new(SubjectKind::MusicAlbum, "demo:album:1", "Demo Album")
         .with_category_hint("music");

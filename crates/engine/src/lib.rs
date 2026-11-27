@@ -7,9 +7,11 @@ pub mod clock;
 mod engine;
 mod error;
 pub mod games;
+pub mod media;
 mod reader;
 pub mod session_end;
 pub mod single_instance;
 
 pub use engine::{Engine, EngineOptions, EngineSettings, GameLobbyDb};
 pub use error::{EngineError, Result};
+pub use media::{FakeSessions, MediaBackend};

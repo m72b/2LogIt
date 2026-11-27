@@ -215,6 +215,7 @@ fn run(
         let settings = EngineSettings {
             tracking: config.tracking.clone(),
             games: config.games.clone(),
+            media: config.media,
             ..EngineSettings::default()
         };
         let engine = Engine::start_with_listener(paths.clone(), listener, settings)?;

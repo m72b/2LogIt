@@ -6,8 +6,9 @@ use tokio::time::{sleep, timeout};
 use twologit_core::GameSource;
 use twologit_core::query::{
     CandidateAnswer, CategoryRecord, DbInfo, DeviceRecord, GameCandidateRecord, GameLobbyStatus,
-    GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, Page, Settings,
-    SourceRecord, SpanDetail, SpanQuery, SpanRecord, SubjectQuery, SubjectRecord, Totals,
+    GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, MediaDaily,
+    MediaDailyQuery, MediaSessionRecord, MediaSessionsQuery, MediaSettings, MediaStatus, Page,
+    Settings, SourceRecord, SpanDetail, SpanQuery, SpanRecord, SubjectQuery, SubjectRecord, Totals,
     TotalsQuery,
 };
 use windows::Win32::Foundation::HANDLE;
@@ -279,6 +280,47 @@ impl Client {
 
     pub async fn gamelobby_accept_changes(&mut self) -> Result<GameLobbyStatus> {
         self.gamelobby(Request::GamelobbyAcceptChanges).await
+    }
+
+    // ---- media (protocol 5) ----
+
+    pub async fn media_daily(&mut self, query: &MediaDailyQuery) -> Result<MediaDaily> {
+        match roundtrip(&mut self.pipe, &Request::MediaDaily(query.clone())).await? {
+            Response::MediaDaily(d) => Ok(d),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn media_sessions(
+        &mut self,
+        query: &MediaSessionsQuery,
+    ) -> Result<Page<MediaSessionRecord>> {
+        match roundtrip(&mut self.pipe, &Request::MediaSessions(query.clone())).await? {
+            Response::MediaSessions(p) => Ok(p),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn media_settings(&mut self) -> Result<MediaSettings> {
+        match roundtrip(&mut self.pipe, &Request::GetMediaSettings).await? {
+            Response::MediaSettings(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Change the media settings; `bad_request` for a port out of range.
+    pub async fn set_media_settings(&mut self, settings: MediaSettings) -> Result<MediaSettings> {
+        match roundtrip(&mut self.pipe, &Request::SetMediaSettings(settings)).await? {
+            Response::MediaSettings(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn media_status(&mut self) -> Result<MediaStatus> {
+        match roundtrip(&mut self.pipe, &Request::MediaStatus).await? {
+            Response::MediaStatus(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
     }
 }
 

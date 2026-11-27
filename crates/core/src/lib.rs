@@ -6,6 +6,7 @@ pub mod activity;
 pub mod config;
 pub mod error;
 pub mod logging;
+pub mod media_name;
 pub mod metadata;
 pub mod paths;
 pub mod provider;
