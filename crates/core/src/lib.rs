@@ -15,7 +15,7 @@ pub use activity::{
     ActivityKind, Confidence, DeviceHint, DeviceKind, EndReason, SourceId, SourceKind, SpanKey,
     SpanStatus, SubjectKind, SubjectRef, TrackingMethod, TzOffsetMin, UtcMillis, ValidationError,
 };
-pub use config::{Config, ConfigNotice, LoggingConfig, TrackingConfig};
+pub use config::{Config, ConfigNotice, GameSource, GamesConfig, LoggingConfig, TrackingConfig};
 pub use error::{Error, Result};
 pub use metadata::{MetaKey, MetaValue, ProviderMetadata};
 pub use paths::{AppPaths, redact_user_profile};

@@ -26,16 +26,64 @@
 //!     `internal` if the config file could not be written (e.g. the user
 //!     left it invalid); nothing changes then.
 //!   - the `records` (`SubjectRecord`, `Settings`) are in `twologit_core::query`.
+//! * 4: game tracking (Feature 6). Records (`GameCandidateRecord`,
+//!   `CandidateAnswer`, `GameSummary`, `GameDayRow`, `GamesDaily`,
+//!   `GamesSettings`, `GameLobbyStatus`, `GameLobbyCounts`) are in
+//!   `twologit_core::query` with field docs. Durations are milliseconds.
+//!   New error code `conflict`.
+//!
+//!   Reads (reader thread, 10 s timeout):
+//!
+//!   - `{"type":"list_game_candidates"}` -> `{"type":"game_candidates",
+//!     "items":[GameCandidateRecord...]}`: pending candidates, newest first
+//!     (id, exe_name, suggested_name, signal `fullscreen`|`game_folder`,
+//!     first_seen_utc_ms, provisional_ms, provisional_sessions, ...).
+//!   - `{"type":"list_games","search":"ring","limit":50,"offset":0}` ->
+//!     `{"type":"games", ...Page<GameSummary>}`: per game total_ms (union
+//!     across sources), active_ms (foreground of its executables),
+//!     session_count, first/last played, playing_now, sources, executables;
+//!     most recently played first.
+//!   - `{"type":"games_daily","from_ms":..,"to_ms":..,"subject_id":null}`
+//!     -> `{"type":"games_daily","from_ms":..,"to_ms":..,"rows":[GameDayRow
+//!     {local_date:"2026-11-27",subject_id,name,total_ms,active_ms,
+//!     session_count,sources}],"truncated":false}`: one row per game per
+//!     local day (newest day first); at most 400 days (`bad_request`).
+//!
+//!   Writes / settings (engine, 10 s timeout):
+//!
+//!   - `{"type":"answer_game_candidate","candidate_id":3,"answer":
+//!     {"kind":"game","name":"Elden Ring"}}` (or `{"kind":"not_game"}`,
+//!     `{"kind":"same_as","game_subject_id":42}`) -> `{"type":
+//!     "game_candidate", ...GameCandidateRecord}` (the answered candidate).
+//!     `not_found`, `conflict` (already answered), `bad_request` (bad name or
+//!     target).
+//!   - `{"type":"mark_as_game","subject_id":12,"name":"Celeste"}` (name
+//!     optional) -> `{"type":"subject", ...SubjectRecord}` of the game.
+//!     `subject_id` must be an application.
+//!   - `{"type":"unmark_game","subject_id":12}` (an application or a game)
+//!     -> `subject` (the subject given). Sessions recorded so far stay.
+//!   - `{"type":"get_games_settings"}` / `{"type":"set_games_settings",
+//!     "source":"engine"|"gamelobby"}` -> `{"type":"games_settings",
+//!     "source":"engine"}`. Applied live and written to `config.toml`.
+//!   - `{"type":"gamelobby_status"}`, `{"type":"gamelobby_sync_now"}`,
+//!     `{"type":"gamelobby_accept_changes"}` -> `{"type":"gamelobby_status",
+//!     ...GameLobbyStatus}`. `sync_now` / `accept_changes` wait up to 3 s for
+//!     the sync and then answer with the status at that moment (`syncing`
+//!     true if it is still running). `accept_changes` applies a sync held
+//!     back by the mass-change guard (`pending_guard_warning`).
 
 use serde::{Deserialize, Serialize};
+use twologit_core::GameSource;
 use twologit_core::query::{
-    CategoryRecord, DbInfo, DeviceRecord, Page, Settings, SourceRecord, SpanDetail, SpanQuery,
-    SpanRecord, SubjectQuery, SubjectRecord, Totals, TotalsQuery,
+    CandidateAnswer, CategoryRecord, DbInfo, DeviceRecord, GameCandidateRecord, GameLobbyStatus,
+    GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, Page, Settings,
+    SourceRecord, SpanDetail, SpanQuery, SpanRecord, SubjectQuery, SubjectRecord, Totals,
+    TotalsQuery,
 };
 
 /// Bump on any incompatible change to the messages below or to the records
 /// in `twologit_core::query`.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -84,35 +132,112 @@ pub enum Request {
     SetSettings {
         idle_threshold_secs: u32,
     },
+
+    // ---- games (protocol 4) ----
+    /// -> [`Response::GameCandidates`]
+    ListGameCandidates,
+    /// -> [`Response::GameCandidate`]
+    AnswerGameCandidate {
+        candidate_id: i64,
+        answer: CandidateAnswer,
+    },
+    /// -> [`Response::Subject`] (the game).
+    MarkAsGame {
+        subject_id: i64,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// -> [`Response::Subject`] (the subject given).
+    UnmarkGame {
+        subject_id: i64,
+    },
+    /// -> [`Response::Games`]. Fields of [`GameQuery`] are inline.
+    ListGames(GameQuery),
+    /// -> [`Response::GamesDaily`]. Fields of [`GamesDailyQuery`] are inline.
+    GamesDaily(GamesDailyQuery),
+    /// -> [`Response::GamesSettings`]
+    GetGamesSettings,
+    /// -> [`Response::GamesSettings`]
+    SetGamesSettings {
+        source: GameSource,
+    },
+    /// -> [`Response::GameLobbyStatus`]
+    GamelobbyStatus,
+    /// -> [`Response::GameLobbyStatus`]
+    GamelobbySyncNow,
+    /// -> [`Response::GameLobbyStatus`]
+    GamelobbyAcceptChanges,
 }
 
 /// The write / settings requests, as handed to [`crate::EngineApi::command`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    SetSubjectExcluded { subject_id: i64, excluded: bool },
+    SetSubjectExcluded {
+        subject_id: i64,
+        excluded: bool,
+    },
     GetSettings,
-    SetSettings { idle_threshold_secs: u32 },
+    SetSettings {
+        idle_threshold_secs: u32,
+    },
+    AnswerGameCandidate {
+        candidate_id: i64,
+        answer: CandidateAnswer,
+    },
+    MarkAsGame {
+        subject_id: i64,
+        name: Option<String>,
+    },
+    UnmarkGame {
+        subject_id: i64,
+    },
+    GetGamesSettings,
+    SetGamesSettings {
+        source: GameSource,
+    },
+    GamelobbyStatus,
+    GamelobbySyncNow,
+    GamelobbyAcceptChanges,
 }
 
 impl Command {
     /// The command a request asks for, or `None` for the other requests.
     pub fn from_request(request: &Request) -> Option<Command> {
-        match *request {
+        Some(match request {
             Request::SetSubjectExcluded {
                 subject_id,
                 excluded,
-            } => Some(Command::SetSubjectExcluded {
-                subject_id,
-                excluded,
-            }),
-            Request::GetSettings => Some(Command::GetSettings),
+            } => Command::SetSubjectExcluded {
+                subject_id: *subject_id,
+                excluded: *excluded,
+            },
+            Request::GetSettings => Command::GetSettings,
             Request::SetSettings {
                 idle_threshold_secs,
-            } => Some(Command::SetSettings {
-                idle_threshold_secs,
-            }),
-            _ => None,
-        }
+            } => Command::SetSettings {
+                idle_threshold_secs: *idle_threshold_secs,
+            },
+            Request::AnswerGameCandidate {
+                candidate_id,
+                answer,
+            } => Command::AnswerGameCandidate {
+                candidate_id: *candidate_id,
+                answer: answer.clone(),
+            },
+            Request::MarkAsGame { subject_id, name } => Command::MarkAsGame {
+                subject_id: *subject_id,
+                name: name.clone(),
+            },
+            Request::UnmarkGame { subject_id } => Command::UnmarkGame {
+                subject_id: *subject_id,
+            },
+            Request::GetGamesSettings => Command::GetGamesSettings,
+            Request::SetGamesSettings { source } => Command::SetGamesSettings { source: *source },
+            Request::GamelobbyStatus => Command::GamelobbyStatus,
+            Request::GamelobbySyncNow => Command::GamelobbySyncNow,
+            Request::GamelobbyAcceptChanges => Command::GamelobbyAcceptChanges,
+            _ => return None,
+        })
     }
 }
 
@@ -127,6 +252,9 @@ pub enum DataQuery {
     Spans(SpanQuery),
     Span { id: i64 },
     Totals(TotalsQuery),
+    GameCandidates,
+    Games(GameQuery),
+    GamesDaily(GamesDailyQuery),
 }
 
 impl DataQuery {
@@ -141,13 +269,24 @@ impl DataQuery {
             Request::ListSpans(q) => DataQuery::Spans(q.clone()),
             Request::GetSpan { id } => DataQuery::Span { id: *id },
             Request::GetTotals(q) => DataQuery::Totals(q.clone()),
+            Request::ListGameCandidates => DataQuery::GameCandidates,
+            Request::ListGames(q) => DataQuery::Games(q.clone()),
+            Request::GamesDaily(q) => DataQuery::GamesDaily(q.clone()),
             Request::Hello { .. }
             | Request::Ping
             | Request::GetStatus
             | Request::Shutdown
             | Request::SetSubjectExcluded { .. }
             | Request::GetSettings
-            | Request::SetSettings { .. } => {
+            | Request::SetSettings { .. }
+            | Request::AnswerGameCandidate { .. }
+            | Request::MarkAsGame { .. }
+            | Request::UnmarkGame { .. }
+            | Request::GetGamesSettings
+            | Request::SetGamesSettings { .. }
+            | Request::GamelobbyStatus
+            | Request::GamelobbySyncNow
+            | Request::GamelobbyAcceptChanges => {
                 return None;
             }
         })
@@ -182,6 +321,16 @@ pub enum Response {
     Subject(SubjectRecord),
     /// Answer to `get_settings` / `set_settings`.
     Settings(Settings),
+    GameCandidates {
+        items: Vec<GameCandidateRecord>,
+    },
+    /// Answer to `answer_game_candidate`.
+    GameCandidate(GameCandidateRecord),
+    Games(Page<GameSummary>),
+    GamesDaily(GamesDaily),
+    GamesSettings(GamesSettings),
+    #[serde(rename = "gamelobby_status")]
+    GameLobbyStatus(GameLobbyStatus),
     Error {
         code: ErrorCode,
         message: String,
@@ -217,6 +366,9 @@ pub enum ErrorCode {
     ResponseTooLarge,
     /// Unexpected engine-side failure (details are in the engine log).
     Internal,
+    /// The request conflicts with the current state (e.g. a game candidate
+    /// that was already answered).
+    Conflict,
 }
 
 impl Response {
@@ -322,6 +474,76 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Response::Devices { items: vec![] }).unwrap(),
             r#"{"type":"devices","items":[]}"#
+        );
+    }
+
+    #[test]
+    fn game_requests_wire_format() {
+        let r: Request = serde_json::from_str(
+            r#"{"type":"answer_game_candidate","candidate_id":3,"answer":{"kind":"same_as","game_subject_id":9}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Command::from_request(&r),
+            Some(Command::AnswerGameCandidate {
+                candidate_id: 3,
+                answer: CandidateAnswer::SameAs { game_subject_id: 9 }
+            })
+        );
+        let r: Request = serde_json::from_str(r#"{"type":"mark_as_game","subject_id":5}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::MarkAsGame {
+                subject_id: 5,
+                name: None
+            }
+        );
+        let r: Request =
+            serde_json::from_str(r#"{"type":"set_games_settings","source":"gamelobby"}"#).unwrap();
+        assert_eq!(
+            Command::from_request(&r),
+            Some(Command::SetGamesSettings {
+                source: GameSource::Gamelobby
+            })
+        );
+        assert!(
+            serde_json::from_str::<Request>(r#"{"type":"set_games_settings","source":"x"}"#)
+                .is_err()
+        );
+        let r: Request =
+            serde_json::from_str(r#"{"type":"games_daily","from_ms":0,"to_ms":5}"#).unwrap();
+        assert!(matches!(
+            DataQuery::from_request(&r),
+            Some(DataQuery::GamesDaily(GamesDailyQuery {
+                subject_id: None,
+                ..
+            }))
+        ));
+        let r: Request = serde_json::from_str(r#"{"type":"list_games"}"#).unwrap();
+        assert_eq!(
+            DataQuery::from_request(&r),
+            Some(DataQuery::Games(GameQuery::default()))
+        );
+        for t in [
+            "list_game_candidates",
+            "get_games_settings",
+            "gamelobby_status",
+            "gamelobby_sync_now",
+            "gamelobby_accept_changes",
+        ] {
+            let r: Request = serde_json::from_str(&format!(r#"{{"type":"{t}"}}"#)).unwrap();
+            assert!(
+                DataQuery::from_request(&r).is_some() != Command::from_request(&r).is_some(),
+                "{t}"
+            );
+        }
+        let status = Response::GameLobbyStatus(Default::default());
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(json.starts_with(r#"{"type":"gamelobby_status""#), "{json}");
+        assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), status);
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::Conflict).unwrap(),
+            "\"conflict\""
         );
     }
 

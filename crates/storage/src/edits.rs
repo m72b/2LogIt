@@ -5,7 +5,7 @@
 //! writer's connection (e.g. via [`crate::WriterHandle::exec`]) so the
 //! single-writer rule holds.
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use twologit_core::UtcMillis;
 use twologit_core::ValidationError;
@@ -48,13 +48,57 @@ pub fn set_span_correction(
     now: UtcMillis,
 ) -> Result<()> {
     let tx = conn.transaction()?;
-    set_span_correction_in(&tx, span_id, correction, now)?;
+    set_span_correction_on(&tx, span_id, correction, now)?;
     tx.commit()?;
     Ok(())
 }
 
+/// [`set_span_correction`] on a connection whose transaction the caller
+/// owns (importers and game answers that change many spans atomically).
+pub fn set_span_correction_on(
+    tx: &Connection,
+    span_id: i64,
+    c: &SpanCorrection,
+    now: UtcMillis,
+) -> Result<()> {
+    set_span_correction_in(tx, span_id, c, now)
+}
+
+/// The current correction of a span (an empty one if it has none).
+pub fn span_correction(conn: &Connection, span_id: i64) -> Result<SpanCorrection> {
+    Ok(current_correction(conn, span_id)?.unwrap_or_default())
+}
+
+/// Exclude (or include again) one finished span, keeping every other field
+/// of an existing correction. `note` replaces the note when given; when
+/// including again, a note equal to `clear_note` is removed. Runs inside the
+/// caller's transaction. Returns whether anything changed.
+pub fn set_span_excluded_on(
+    tx: &Connection,
+    span_id: i64,
+    excluded: bool,
+    note: Option<&str>,
+    clear_note: Option<&str>,
+    now: UtcMillis,
+) -> Result<bool> {
+    let before = span_correction(tx, span_id)?;
+    let mut after = before.clone();
+    after.excluded = excluded;
+    if let Some(note) = note {
+        after.note = Some(note.to_owned());
+    }
+    if !excluded && after.note.as_deref().is_some_and(|n| Some(n) == clear_note) {
+        after.note = None;
+    }
+    if after == before {
+        return Ok(false);
+    }
+    set_span_correction_in(tx, span_id, &after, now)?;
+    Ok(true)
+}
+
 fn set_span_correction_in(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     span_id: i64,
     c: &SpanCorrection,
     now: UtcMillis,

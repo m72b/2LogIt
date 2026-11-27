@@ -389,9 +389,292 @@ impl Settings {
     }
 }
 
+// ---------------------------------------------------------------- games (protocol 4)
+
+/// Why 2LogIt thinks a running executable may be a game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameSignal {
+    /// It ran in exclusive (Direct3D) full screen while in front.
+    Fullscreen,
+    /// Its executable lives under a typical game library folder
+    /// (`\steamapps\common\`, `\Epic Games\`, ...).
+    GameFolder,
+    /// No detection: the user marked or unmarked the application as a game.
+    Manual,
+}
+
+impl GameSignal {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            GameSignal::Fullscreen => "fullscreen",
+            GameSignal::GameFolder => "game_folder",
+            GameSignal::Manual => "manual",
+        }
+    }
+}
+
+impl std::str::FromStr for GameSignal {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, ()> {
+        match s {
+            "fullscreen" => Ok(GameSignal::Fullscreen),
+            "game_folder" => Ok(GameSignal::GameFolder),
+            "manual" => Ok(GameSignal::Manual),
+            _ => Err(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateStatus {
+    /// Waiting for the user's answer; its sessions are hidden from totals.
+    Pending,
+    /// The user said it is a game (or the same as an existing game).
+    Confirmed,
+    /// The user said it is not a game; never asked again.
+    Rejected,
+}
+
+impl CandidateStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CandidateStatus::Pending => "pending",
+            CandidateStatus::Confirmed => "confirmed",
+            CandidateStatus::Rejected => "rejected",
+        }
+    }
+}
+
+impl std::str::FromStr for CandidateStatus {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, ()> {
+        match s {
+            "pending" => Ok(CandidateStatus::Pending),
+            "confirmed" => Ok(CandidateStatus::Confirmed),
+            "rejected" => Ok(CandidateStatus::Rejected),
+            _ => Err(()),
+        }
+    }
+}
+
+/// An executable 2LogIt's own detection thinks may be a game
+/// (`list_game_candidates`, `answer_game_candidate`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameCandidateRecord {
+    pub id: i64,
+    /// Executable file name as on disk (`EldenRing.exe`), never a path.
+    pub exe_name: String,
+    /// Name to prefill in "Yes, this is the game ...": the version
+    /// resource's FileDescription / ProductName, else the game's folder
+    /// name under its library folder.
+    pub suggested_name: Option<String>,
+    pub signal: GameSignal,
+    pub status: CandidateStatus,
+    pub first_seen_utc_ms: UtcMillis,
+    pub answered_utc_ms: Option<UtcMillis>,
+    /// Game-session time recorded provisionally while pending (open
+    /// sessions count up to now).
+    pub provisional_ms: i64,
+    pub provisional_sessions: u64,
+    /// The provisional `game` subject the sessions are recorded under.
+    pub subject_id: i64,
+    /// The game it became (confirmed only).
+    pub game_subject_id: Option<i64>,
+}
+
+/// The user's answer to a candidate. Wire form (`kind` tag):
+/// `{"kind":"game","name":"Elden Ring"}`, `{"kind":"not_game"}`,
+/// `{"kind":"same_as","game_subject_id":42}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CandidateAnswer {
+    /// It is a game with this name; its provisional time counts.
+    Game { name: String },
+    /// Not a game: remembered, its provisional time stays hidden.
+    NotGame,
+    /// Another executable of an existing game: linked to it and its
+    /// provisional sessions are re-attributed (originals preserved).
+    SameAs { game_subject_id: i64 },
+}
+
+/// Filter for `list_games`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameQuery {
+    /// Case-insensitive substring of the game's name or key.
+    #[serde(default)]
+    pub search: Option<String>,
+    #[serde(default = "default_limit")]
+    pub limit: u32,
+    #[serde(default)]
+    pub offset: u64,
+}
+
+impl Default for GameQuery {
+    fn default() -> Self {
+        Self {
+            search: None,
+            limit: DEFAULT_PAGE_LIMIT,
+            offset: 0,
+        }
+    }
+}
+
+/// One game with its lifetime figures (`list_games`), most recently
+/// played first. All durations are unions over the game's sessions from
+/// every source, so play recorded by both Game Lobby and the engine counts
+/// once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameSummary {
+    pub subject_id: i64,
+    pub name: String,
+    /// `steam:620`, `gog:...`, `gamelobby:<id>` (Game Lobby) or
+    /// `exe:<file name>` (2LogIt's own detection).
+    pub canonical_key: String,
+    /// Union of all `game_session` time (open sessions up to now).
+    pub total_ms: i64,
+    /// Foreground time of the game's executables inside its sessions
+    /// (engine-detected games only; 0 for imported-only games).
+    pub active_ms: i64,
+    /// Number of separate sessions after merging overlaps across sources.
+    pub session_count: u64,
+    pub first_played_utc_ms: Option<UtcMillis>,
+    pub last_played_utc_ms: Option<UtcMillis>,
+    /// A session is open right now.
+    pub playing_now: bool,
+    /// Source ids that recorded sessions (`windows.apps`, `gamelobby`).
+    pub sources: Vec<String>,
+    /// Executable file names linked to this game (lowercase).
+    pub executables: Vec<String>,
+}
+
+/// Parameters of `games_daily`: rows for local days overlapping
+/// `[from_ms, to_ms)`, optionally for one game.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamesDailyQuery {
+    pub from_ms: UtcMillis,
+    pub to_ms: UtcMillis,
+    #[serde(default)]
+    pub subject_id: Option<i64>,
+}
+
+/// One game on one local day (`games_daily`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameDayRow {
+    /// `YYYY-MM-DD` in the local time of the session (each span's stored
+    /// UTC offset at its start). Sessions crossing local midnight are split.
+    pub local_date: String,
+    pub subject_id: i64,
+    pub name: String,
+    /// Union of the day's `game_session` time across sources, clipped to
+    /// the requested range.
+    pub total_ms: i64,
+    /// Foreground time of the game's executables inside that time.
+    pub active_ms: i64,
+    /// Separate sessions that day after merging overlaps.
+    pub session_count: u64,
+    pub sources: Vec<String>,
+}
+
+/// Result of `games_daily`: newest day first, then largest total.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamesDaily {
+    pub from_ms: UtcMillis,
+    pub to_ms: UtcMillis,
+    pub rows: Vec<GameDayRow>,
+    /// More rows existed than [`MAX_GAME_DAY_ROWS`].
+    pub truncated: bool,
+}
+
+/// Most rows one `games_daily` answer carries.
+pub const MAX_GAME_DAY_ROWS: usize = 3000;
+
+/// `get_games_settings` / `set_games_settings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamesSettings {
+    /// `engine` or `gamelobby` (`[games] source`).
+    pub source: crate::config::GameSource,
+}
+
+/// Figures of the Game Lobby import.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameLobbyCounts {
+    /// Imported sessions currently shown (not hidden because they were
+    /// changed or deleted in Game Lobby).
+    pub imported_sessions: u64,
+    /// Imported sessions hidden because Game Lobby changed or deleted them.
+    pub hidden_sessions: u64,
+    /// Games that have imported sessions.
+    pub games: u64,
+    /// Last sync: sessions added, hidden, shown again, still running in
+    /// Game Lobby (skipped until they end), and invalid rows skipped.
+    pub last_inserted: u64,
+    pub last_hidden: u64,
+    pub last_unhidden: u64,
+    pub last_skipped_open: u64,
+    pub last_skipped_invalid: u64,
+}
+
+/// `gamelobby_status` (also the answer to `gamelobby_sync_now` and
+/// `gamelobby_accept_changes`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameLobbyStatus {
+    /// Game Lobby's library database exists on this PC.
+    pub installed: bool,
+    /// `[games] source = "gamelobby"`: the import is on.
+    pub mode_active: bool,
+    /// A sync is running or scheduled.
+    pub syncing: bool,
+    /// Result of the last schema check (`None` before the first one).
+    pub schema_ok: Option<bool>,
+    pub last_attempt_utc_ms: Option<UtcMillis>,
+    pub last_success_utc_ms: Option<UtcMillis>,
+    /// Why the last attempt failed (schema mismatch, database busy, ...).
+    pub last_error: Option<String>,
+    /// Set when a sync would have hidden many sessions or the Game Lobby
+    /// database looks replaced: nothing was changed, and the import waits
+    /// for `gamelobby_accept_changes`.
+    pub pending_guard_warning: Option<String>,
+    pub counts: GameLobbyCounts,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_wire_forms() {
+        let a: CandidateAnswer =
+            serde_json::from_str(r#"{"kind":"game","name":"Elden Ring"}"#).unwrap();
+        assert_eq!(
+            a,
+            CandidateAnswer::Game {
+                name: "Elden Ring".into()
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&CandidateAnswer::NotGame).unwrap(),
+            r#"{"kind":"not_game"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&CandidateAnswer::SameAs { game_subject_id: 4 }).unwrap(),
+            r#"{"kind":"same_as","game_subject_id":4}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&GameSignal::GameFolder).unwrap(),
+            "\"game_folder\""
+        );
+        let s = GamesSettings {
+            source: crate::config::GameSource::Gamelobby,
+        };
+        assert_eq!(
+            serde_json::to_string(&s).unwrap(),
+            r#"{"source":"gamelobby"}"#
+        );
+        let q: GameQuery = serde_json::from_str("{}").unwrap();
+        assert_eq!(q, GameQuery::default());
+    }
 
     #[test]
     fn metric_strings() {

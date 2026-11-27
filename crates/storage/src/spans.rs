@@ -151,10 +151,18 @@ fn resolve_validated(conn: &Connection, subject: &SubjectRef, now: UtcMillis) ->
             .optional()?,
         None => None,
     };
+    // A game the engine's own detection names (`exe:<exe>`) only counts once
+    // a game link says so (an answered candidate or a manual mark, which
+    // include it explicitly). Created excluded, so its time can never count
+    // by accident, e.g. if storing its candidate row failed.
+    let excluded = subject.kind == twologit_core::SubjectKind::Game
+        && subject
+            .canonical_key
+            .starts_with(crate::games::ENGINE_GAME_PREFIX);
     let id = conn.query_row(
         "INSERT INTO subjects (uuid, kind, canonical_key, detected_name, category_id,
-                               parent_subject_id, created_utc_ms, updated_utc_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                               parent_subject_id, excluded, created_utc_ms, updated_utc_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
          RETURNING id",
         params![
             uuid::Uuid::new_v4().to_string(),
@@ -163,6 +171,7 @@ fn resolve_validated(conn: &Connection, subject: &SubjectRef, now: UtcMillis) ->
             name,
             category_id,
             parent_id,
+            excluded,
             now
         ],
         |r| r.get(0),

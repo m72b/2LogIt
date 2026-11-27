@@ -85,6 +85,47 @@ export function subjects(container) {
         }
         rerender();
       }
+      async function applyGameChange(subject, action, okText, control) {
+        control.disabled = true;
+        try {
+          const updated = await action();
+          Object.assign(subject, updated);
+          showNote("ok", okText(updated));
+        } catch (err) {
+          const d = describeError(err);
+          showNote("err", `${d.title}: ${d.text}`);
+        }
+        rerender();
+      }
+      function promptMarkAsGame(subject, control) {
+        const name = el("input", { type: "text", maxLength: 100, placeholder: subject.display_name, "aria-label": "Game name (optional)" });
+        const cancel = el("button", { type: "button" }, "Cancel");
+        const confirm = el("button", { type: "button", class: "primary" }, "Mark as game");
+        cancel.addEventListener("click", () => slot.replaceChildren());
+        confirm.addEventListener("click", () => {
+          const chosen = name.value.trim();
+          slot.replaceChildren();
+          applyGameChange(
+            subject,
+            () => api.markAsGame(subject.id, chosen),
+            (u) => `${u.display_name} is now a game. Its play time shows up in Games.`,
+            control,
+          );
+        });
+        name.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") confirm.click();
+        });
+        slot.replaceChildren(
+          el(
+            "div",
+            { class: "confirm-box", role: "dialog", "aria-label": `Mark ${subject.display_name} as a game` },
+            el("p", { class: "empty-title" }, `Mark ${subject.display_name} as a game?`),
+            el("p", {}, "Optionally give it a different name (leave empty to keep the current one)."),
+            el("div", { class: "toolbar" }, name, confirm, cancel),
+          ),
+        );
+        name.focus();
+      }
       function confirmExclude(subject, control) {
         control.checked = false; // stays off until the user confirms
         const cancel = el("button", { type: "button" }, "Cancel");
@@ -120,6 +161,23 @@ export function subjects(container) {
             { label: "Category", render: (s) => (s.category_id === null ? "" : (catName.get(s.category_id) ?? `#${s.category_id}`)) },
             { label: "", render: (s) => (s.excluded ? badge("excluded", "warn") : "") },
             {
+              label: "Game",
+              render: (s) => {
+                if (s.kind === "application") {
+                  const b = el("button", { type: "button", "aria-label": `Mark ${s.display_name} as a game` }, "Mark as game");
+                  b.addEventListener("click", () => promptMarkAsGame(s, b));
+                  return b;
+                }
+                if (s.kind === "game") {
+                  const b = el("button", { type: "button", "aria-label": `Unmark ${s.display_name} as a game` }, "Unmark game");
+                  b.addEventListener("click", () =>
+                    applyGameChange(s, () => api.unmarkGame(s.id), (u) => `${u.display_name} is no longer a game. Sessions recorded so far stay.`, b),
+                  );
+                  return b;
+                }
+                return "";
+              },
+            },            {
               label: "Exclude",
               render: (s) => {
                 const box = el("input", { type: "checkbox", checked: s.excluded, "aria-label": `Exclude ${s.display_name}` });

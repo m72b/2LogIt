@@ -170,6 +170,7 @@ impl Harness {
                 product_name: name.map(Into::into),
                 publisher: Some("Contoso".into()),
                 product_version: Some("1.2.3".into()),
+                game_dir: Default::default(),
             },
         );
     }
@@ -992,4 +993,475 @@ fn returning_from_idle_and_switching_at_once_credits_the_old_app() {
             start(FG, "b.exe", 403_000)
         ]
     );
+}
+
+// ---------------------------------------------------------------- games (Feature 6)
+
+use std::sync::Mutex;
+
+use ActivityKind::GameSession as GAME;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Hook {
+    Candidate(CandidateInfo),
+    Reconcile(String),
+}
+
+#[derive(Clone, Default)]
+struct FakeHooks(Arc<Mutex<Vec<Hook>>>);
+
+impl GameHooks for FakeHooks {
+    fn candidate_detected(&mut self, candidate: CandidateInfo) {
+        self.0.lock().unwrap().push(Hook::Candidate(candidate));
+    }
+    fn reconcile(&mut self, exe_key: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(Hook::Reconcile(exe_key.to_owned()));
+    }
+}
+
+impl FakeHooks {
+    fn take(&self) -> Vec<Hook> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+fn game(key: &str, name: &str) -> GameRef {
+    GameRef {
+        canonical_key: key.into(),
+        name: name.into(),
+    }
+}
+
+/// A harness in engine game mode with `links` (exe -> game) known.
+fn games_harness(links: &[(&str, GameRef)]) -> (Harness, FakeHooks) {
+    let mut h = Harness::new(AppsInit {
+        games: GamesInit {
+            enabled: true,
+            links: links
+                .iter()
+                .map(|(e, g)| (e.to_string(), g.clone()))
+                .collect(),
+            ..GamesInit::default()
+        },
+        ..AppsInit::default()
+    });
+    let hooks = FakeHooks::default();
+    h.tracker.set_game_hooks(Box::new(hooks.clone()));
+    (h, hooks)
+}
+
+fn in_game_folder(h: &Harness, pid: u32, folder: Option<&str>) {
+    h.os.0.borrow_mut().procs.get_mut(&pid).unwrap().game_dir = GameDir {
+        in_game_folder: true,
+        folder_name: folder.map(Into::into),
+    };
+}
+
+#[test]
+fn known_game_records_a_session_for_its_process_lifetime() {
+    let (mut h, hooks) = games_harness(&[("hades.exe", game("exe:hades.exe", "Hades"))]);
+    h.spawn(10, "Hades.exe", Some("Hades"), 500);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    // Known game executables are found by the snapshot (hidden start).
+    assert_eq!(
+        h.events(),
+        [
+            start(RUN, "hades.exe", 500),
+            start(GAME, "exe:hades.exe", 500)
+        ]
+    );
+    let s = h.starts.last().unwrap();
+    assert_eq!(s.subject.kind, twologit_core::SubjectKind::Game);
+    assert_eq!(s.subject.detected_name, "Hades");
+    assert_eq!(s.subject.category_hint.as_deref(), Some("games"));
+    h.focus(1, 1_000);
+    assert_eq!(h.events(), [start(FG, "hades.exe", 1_000)]);
+    h.exit(10, 9_000);
+    assert_eq!(
+        h.events(),
+        [
+            end(FG, "hades.exe", 9_000, EndReason::Exited),
+            end(RUN, "hades.exe", 9_000, EndReason::Exited),
+            end(GAME, "exe:hades.exe", 9_000, EndReason::Exited),
+        ]
+    );
+    assert_eq!(hooks.take(), [], "a known game is never asked about");
+}
+
+#[test]
+fn all_executables_of_a_game_aggregate_into_one_session() {
+    let g = game("steam:1", "Big Game");
+    let (mut h, _) = games_harness(&[("launcher-free.exe", g.clone()), ("game-x64.exe", g)]);
+    h.spawn(10, "launcher-free.exe", None, 100);
+    h.tracker.start();
+    assert_eq!(
+        h.events(),
+        [
+            start(RUN, "launcher-free.exe", 100),
+            start(GAME, "steam:1", 100)
+        ]
+    );
+    h.spawn(11, "game-x64.exe", None, 2_000);
+    h.advance_to(2_000 + SNAPSHOT_INTERVAL_MS as i64);
+    assert_eq!(
+        h.events(),
+        [start(RUN, "game-x64.exe", 2_000)],
+        "joins the open session"
+    );
+    h.exit(10, 70_000);
+    assert_eq!(
+        h.events(),
+        [end(RUN, "launcher-free.exe", 70_000, EndReason::Exited)]
+    );
+    h.exit(11, 80_000);
+    assert_eq!(
+        h.events(),
+        [
+            end(RUN, "game-x64.exe", 80_000, EndReason::Exited),
+            end(GAME, "steam:1", 80_000, EndReason::Exited)
+        ]
+    );
+}
+
+#[test]
+fn sleep_ends_and_resume_restarts_game_sessions() {
+    let (mut h, _) = games_harness(&[("hades.exe", game("exe:hades.exe", "Hades"))]);
+    h.spawn(10, "hades.exe", None, 500);
+    h.tracker.start();
+    h.events();
+    h.advance_to(5_000);
+    h.input(Input::Suspend {
+        at_ms: 5_000,
+        done: None,
+    });
+    assert_eq!(
+        h.events(),
+        [
+            end(RUN, "hades.exe", 5_000, EndReason::Sleep),
+            end(GAME, "exe:hades.exe", 5_000, EndReason::Sleep)
+        ]
+    );
+    h.advance_to(60_000);
+    h.input(Input::Resume { at_ms: 60_000 });
+    assert_eq!(
+        h.events(),
+        [
+            start(RUN, "hades.exe", 60_000),
+            start(GAME, "exe:hades.exe", 60_000)
+        ]
+    );
+}
+
+#[test]
+fn idle_never_applies_while_a_game_is_in_front() {
+    let (mut h, _) = games_harness(&[("hades.exe", game("exe:hades.exe", "Hades"))]);
+    h.spawn(10, "hades.exe", None, 100);
+    h.spawn(20, "notes.exe", None, 100);
+    h.window(1, 10, "W");
+    h.window(2, 20, "N");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    // Gamepad play: Windows sees no input for half an hour.
+    h.os.0.borrow_mut().last_input = Some(1_000);
+    h.advance_to(1_800_000);
+    assert_eq!(h.events(), [], "no idle end while the game is in front");
+    // Another app in front does go idle.
+    h.focus(2, 1_800_000);
+    assert_eq!(
+        h.events(),
+        [
+            start(RUN, "notes.exe", 100),
+            end(FG, "hades.exe", 1_800_000, EndReason::Superseded)
+        ],
+        "the switch starts no foreground span for an idle user"
+    );
+}
+
+#[test]
+fn exclusive_full_screen_makes_a_candidate_asked_once() {
+    let (mut h, hooks) = games_harness(&[]);
+    h.spawn(10, "Celeste.exe", Some("Celeste"), 300);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    assert_eq!(
+        h.events(),
+        [
+            start(RUN, "celeste.exe", 300),
+            start(FG, "celeste.exe", 1_000)
+        ]
+    );
+    assert_eq!(hooks.take(), [], "not full screen yet");
+    // The game switches to exclusive full screen; the next check notices.
+    h.os.0.borrow_mut().fullscreen = Fullscreen::Exclusive;
+    h.advance_to(1_000 + ACTIVE_IDLE_CHECK_MS as i64);
+    assert_eq!(hooks.take(), [], "one sighting is not enough");
+    h.advance_to(1_000 + (ACTIVE_IDLE_CHECK_MS + FULLSCREEN_CONFIRM_MS) as i64);
+    let calls = hooks.take();
+    let [Hook::Candidate(c)] = calls.as_slice() else {
+        panic!("{calls:?}")
+    };
+    assert_eq!(c.exe_key, "celeste.exe");
+    assert_eq!(c.exe_name, "Celeste.exe");
+    assert_eq!(c.signal, GameSignal::Fullscreen);
+    assert_eq!(c.suggested_name.as_deref(), Some("Celeste"));
+    assert_eq!(c.game, game("exe:celeste.exe", "Celeste"));
+    // Its provisional session starts at the process start.
+    assert_eq!(h.events(), [start(GAME, "exe:celeste.exe", 300)]);
+    // Never asked again, also after a restart of the game.
+    h.advance_to(200_000);
+    h.exit(10, 200_000);
+    h.events();
+    h.spawn(11, "Celeste.exe", Some("Celeste"), 250_000);
+    h.focus(1, 250_000);
+    h.window(1, 11, "W");
+    h.focus(1, 251_000);
+    h.advance_to(400_000);
+    assert_eq!(hooks.take(), []);
+}
+
+#[test]
+fn presentation_mode_is_not_a_game_signal() {
+    let (mut h, hooks) = games_harness(&[]);
+    h.spawn(10, "slides.exe", None, 300);
+    h.window(1, 10, "W");
+    h.os.0.borrow_mut().fullscreen = Fullscreen::Presentation;
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.advance_to(200_000);
+    assert_eq!(hooks.take(), []);
+}
+
+#[test]
+fn game_folder_makes_a_candidate_with_the_folder_name() {
+    let (mut h, hooks) = games_harness(&[]);
+    h.spawn(10, "eldenring.exe", None, 300);
+    in_game_folder(&h, 10, Some("ELDEN RING"));
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    let calls = hooks.take();
+    let [Hook::Candidate(c)] = calls.as_slice() else {
+        panic!("{calls:?}")
+    };
+    assert_eq!(c.signal, GameSignal::GameFolder);
+    assert_eq!(c.suggested_name.as_deref(), Some("ELDEN RING"));
+    assert_eq!(
+        h.events(),
+        [
+            start(RUN, "eldenring.exe", 300),
+            start(GAME, "exe:eldenring.exe", 300),
+            start(FG, "eldenring.exe", 1_000)
+        ]
+    );
+}
+
+#[test]
+fn launchers_and_rejected_executables_are_never_asked() {
+    let mut h = Harness::new(AppsInit {
+        games: GamesInit {
+            enabled: true,
+            asked: vec!["rejected.exe".into()],
+            ..GamesInit::default()
+        },
+        ..AppsInit::default()
+    });
+    let hooks = FakeHooks::default();
+    h.tracker.set_game_hooks(Box::new(hooks.clone()));
+    h.spawn(10, "steam.exe", Some("Steam"), 100);
+    in_game_folder(&h, 10, None);
+    h.spawn(20, "rejected.exe", None, 100);
+    in_game_folder(&h, 20, Some("Something"));
+    h.spawn(30, "UnityCrashHandler64.exe", None, 100);
+    in_game_folder(&h, 30, Some("Game"));
+    h.window(1, 10, "W");
+    h.window(2, 20, "W");
+    h.window(3, 30, "W");
+    h.os.0.borrow_mut().fullscreen = Fullscreen::Exclusive;
+    h.tracker.start();
+    for (i, hwnd) in [1, 2, 3].into_iter().enumerate() {
+        h.focus(hwnd, 1_000 + i as i64 * 1_000);
+    }
+    h.advance_to(100_000);
+    assert_eq!(hooks.take(), []);
+    assert!(h.events().iter().all(|e| e.1 != GAME));
+}
+
+#[test]
+fn gamelobby_mode_records_no_game_sessions_and_asks_nothing() {
+    let mut h = Harness::new(AppsInit {
+        games: GamesInit {
+            enabled: false,
+            links: vec![("hades.exe".into(), game("exe:hades.exe", "Hades"))],
+            ..GamesInit::default()
+        },
+        ..AppsInit::default()
+    });
+    let hooks = FakeHooks::default();
+    h.tracker.set_game_hooks(Box::new(hooks.clone()));
+    h.spawn(10, "hades.exe", None, 100);
+    h.spawn(20, "new.exe", None, 100);
+    in_game_folder(&h, 20, Some("New"));
+    h.window(2, 20, "W");
+    h.tracker.start();
+    h.focus(2, 1_000);
+    assert_eq!(
+        h.events(),
+        [
+            start(RUN, "hades.exe", 100),
+            start(RUN, "new.exe", 100),
+            start(FG, "new.exe", 1_000)
+        ]
+    );
+    assert_eq!(hooks.take(), []);
+    // Switching to engine mode live: running games start now, candidates
+    // are looked for.
+    h.advance_to(5_000);
+    h.input(Input::GameMode { enabled: true });
+    let events = h.events();
+    assert!(
+        events.contains(&start(GAME, "exe:hades.exe", 5_000)),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&start(GAME, "exe:new.exe", 100)),
+        "{events:?}"
+    );
+    assert_eq!(hooks.take().len(), 1);
+    // And back: open game sessions end.
+    h.advance_to(9_000);
+    h.input(Input::GameMode { enabled: false });
+    let mut events = h.events();
+    events.sort_by(|a, b| a.2.cmp(&b.2));
+    assert_eq!(
+        events,
+        [
+            end(GAME, "exe:hades.exe", 9_000, EndReason::UserEdit),
+            end(GAME, "exe:new.exe", 9_000, EndReason::UserEdit)
+        ]
+    );
+}
+
+#[test]
+fn answers_confirm_move_or_end_the_provisional_session() {
+    // "Yes, a game": the provisional session simply continues.
+    let (mut h, hooks) = games_harness(&[]);
+    h.spawn(10, "a.exe", None, 100);
+    in_game_folder(&h, 10, Some("A"));
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    hooks.take();
+    h.advance_to(5_000);
+    h.input(Input::GameLink {
+        exe_key: "a.exe".into(),
+        link: Some(game("exe:a.exe", "A")),
+    });
+    assert_eq!(h.events(), []);
+    assert_eq!(hooks.take(), [], "nothing to reconcile");
+
+    // "Not a game": the open session ends now, then its sessions are
+    // reconciled (hidden); no new session.
+    let (mut h, hooks) = games_harness(&[]);
+    h.spawn(10, "b.exe", None, 100);
+    in_game_folder(&h, 10, Some("B"));
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    hooks.take();
+    h.advance_to(5_000);
+    h.input(Input::GameLink {
+        exe_key: "b.exe".into(),
+        link: None,
+    });
+    assert_eq!(
+        h.events(),
+        [end(GAME, "exe:b.exe", 5_000, EndReason::UserEdit)]
+    );
+    assert_eq!(hooks.take(), [Hook::Reconcile("b.exe".into())]);
+    // The user may be idle in it now: it is no longer a game.
+    h.os.0.borrow_mut().last_input = Some(5_000);
+    h.advance_to(400_000);
+    assert_eq!(h.events(), [end(FG, "b.exe", 5_000, EndReason::Idle)]);
+
+    // "Same as game Y": the session moves to Y.
+    let (mut h, hooks) = games_harness(&[]);
+    h.spawn(10, "c-dx12.exe", None, 100);
+    in_game_folder(&h, 10, Some("C"));
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    hooks.take();
+    h.advance_to(5_000);
+    h.input(Input::GameLink {
+        exe_key: "c-dx12.exe".into(),
+        link: Some(game("steam:42", "C")),
+    });
+    assert_eq!(
+        h.events(),
+        [
+            end(GAME, "exe:c-dx12.exe", 5_000, EndReason::UserEdit),
+            start(GAME, "steam:42", 5_000)
+        ]
+    );
+    assert_eq!(hooks.take(), [Hook::Reconcile("c-dx12.exe".into())]);
+    h.exit(10, 8_000);
+    let events = h.events();
+    assert!(
+        events.contains(&end(GAME, "steam:42", 8_000, EndReason::Exited)),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn marking_a_running_application_as_a_game_starts_its_session_now() {
+    let (mut h, _) = games_harness(&[]);
+    h.spawn(10, "tool.exe", None, 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    h.advance_to(7_000);
+    h.input(Input::GameLink {
+        exe_key: "tool.exe".into(),
+        link: Some(game("exe:tool.exe", "Tool")),
+    });
+    assert_eq!(h.events(), [start(GAME, "exe:tool.exe", 7_000)]);
+    h.input(Input::GameLink {
+        exe_key: "tool.exe".into(),
+        link: None,
+    });
+    assert_eq!(
+        h.events(),
+        [end(GAME, "exe:tool.exe", 7_000, EndReason::UserEdit)]
+    );
+}
+
+#[test]
+fn full_screen_right_after_alt_tab_does_not_blame_the_next_app() {
+    let (mut h, hooks) = games_harness(&[]);
+    h.spawn(10, "chat.exe", Some("Chat"), 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    // A full-screen game was just left: the system-wide state still says
+    // exclusive full screen when the chat app comes to the front ...
+    h.os.0.borrow_mut().fullscreen = Fullscreen::Exclusive;
+    h.focus(1, 1_000);
+    // ... and is back to normal a moment later.
+    h.advance_to(1_500);
+    h.os.0.borrow_mut().fullscreen = Fullscreen::No;
+    h.advance_to(100_000);
+    assert_eq!(hooks.take(), []);
+    // A real full-screen app in front for longer is asked about.
+    h.os.0.borrow_mut().fullscreen = Fullscreen::Exclusive;
+    h.advance_to(100_000 + 2 * ACTIVE_IDLE_CHECK_MS as i64);
+    assert_eq!(hooks.take().len(), 1);
 }

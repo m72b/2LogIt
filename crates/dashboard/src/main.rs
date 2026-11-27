@@ -3,6 +3,7 @@
 
 mod autostart;
 mod engine_proc;
+mod single_instance;
 
 use std::path::PathBuf;
 
@@ -10,8 +11,10 @@ use autostart::{Autostart, AutostartError, Info as AutostartInfo, Keys};
 use engine_proc::{ProcError, StartResult};
 use serde::Serialize;
 use twologit_ipc::model::{
-    CategoryRecord, DbInfo, DeviceRecord, Page, Settings, SourceRecord, SpanDetail, SpanQuery,
-    SpanRecord, SubjectQuery, SubjectRecord, Totals, TotalsQuery,
+    CandidateAnswer, CategoryRecord, DbInfo, DeviceRecord, GameCandidateRecord, GameLobbyStatus,
+    GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, Page, Settings,
+    SourceRecord, SpanDetail, SpanQuery, SpanRecord, SubjectQuery, SubjectRecord, Totals,
+    TotalsQuery,
 };
 use twologit_ipc::{Client, EngineStatus, ErrorCode, IpcError};
 
@@ -33,6 +36,7 @@ impl From<IpcError> for CommandError {
                 ErrorCode::Unavailable => "unavailable",
                 ErrorCode::ResponseTooLarge => "response_too_large",
                 ErrorCode::BadRequest => "bad_request",
+                ErrorCode::Conflict => "conflict",
                 ErrorCode::Internal => "internal",
                 _ => "engine_error",
             },
@@ -125,6 +129,86 @@ async fn set_settings(idle_threshold_secs: u32) -> CmdResult<Settings> {
     Ok(client.set_settings(idle_threshold_secs).await?)
 }
 
+// ---- games (protocol 4) ----
+
+/// Pending candidates (executables 2LogIt thinks may be games), newest first.
+#[tauri::command]
+async fn list_game_candidates() -> CmdResult<Vec<GameCandidateRecord>> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.game_candidates().await?)
+}
+
+/// Answer one candidate: a game (with a name), not a game, or the same as an
+/// existing game. Errors: `not_found`, `conflict` (already answered),
+/// `bad_request`.
+#[tauri::command]
+async fn answer_game_candidate(
+    candidate_id: i64,
+    answer: CandidateAnswer,
+) -> CmdResult<GameCandidateRecord> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.answer_game_candidate(candidate_id, answer).await?)
+}
+
+/// Turn an application subject into a game (optionally renaming it).
+#[tauri::command]
+async fn mark_as_game(subject_id: i64, name: Option<String>) -> CmdResult<SubjectRecord> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.mark_as_game(subject_id, name).await?)
+}
+
+/// Stop treating a subject as a game; sessions recorded so far stay.
+#[tauri::command]
+async fn unmark_game(subject_id: i64) -> CmdResult<SubjectRecord> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.unmark_game(subject_id).await?)
+}
+
+#[tauri::command]
+async fn list_games(query: GameQuery) -> CmdResult<Page<GameSummary>> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.games(&query).await?)
+}
+
+/// One row per game per local day (at most 400 days; `bad_request` beyond).
+#[tauri::command]
+async fn games_daily(query: GamesDailyQuery) -> CmdResult<GamesDaily> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.games_daily(&query).await?)
+}
+
+#[tauri::command]
+async fn get_games_settings() -> CmdResult<GamesSettings> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.games_settings().await?)
+}
+
+/// Pick the game source (`{"source":"engine"|"gamelobby"}`). The page cannot
+/// name the enum type directly, so the whole settings record is the argument.
+#[tauri::command]
+async fn set_games_settings(settings: GamesSettings) -> CmdResult<GamesSettings> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.set_games_settings(settings.source).await?)
+}
+
+#[tauri::command]
+async fn gamelobby_status() -> CmdResult<GameLobbyStatus> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.gamelobby_status().await?)
+}
+
+#[tauri::command]
+async fn gamelobby_sync_now() -> CmdResult<GameLobbyStatus> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.gamelobby_sync_now().await?)
+}
+
+/// Apply a Game Lobby sync that the mass-change guard held back.
+#[tauri::command]
+async fn gamelobby_accept_changes() -> CmdResult<GameLobbyStatus> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.gamelobby_accept_changes().await?)
+}
 impl From<AutostartError> for CommandError {
     fn from(e: AutostartError) -> Self {
         Self {
@@ -191,12 +275,30 @@ async fn stop_engine() -> CmdResult<bool> {
     Ok(engine_proc::stop_engine(engine_proc::STOP_WAIT).await?)
 }
 
-/// Developer aid: `TWOLOGIT_DASHBOARD_VIEW` picks the view shown at startup
-/// (used to capture screenshots). Only known view names are passed on.
+/// The view to show at startup. `TWOLOGIT_DASHBOARD_VIEW` (a developer aid
+/// used to capture screenshots) wins; otherwise a `2logit:<view>` URI argument
+/// (the engine's toast registers `2logit:games`, Windows passes it as the
+/// first argument). The argument is untrusted (any web page can launch the
+/// `2logit:` URI), so only [`parse_view`]'s canonical output reaches the page.
 #[tauri::command]
 fn initial_view() -> Option<String> {
+    if let Ok(v) = std::env::var("TWOLOGIT_DASHBOARD_VIEW")
+        && let Some(view) = parse_view(&v)
+    {
+        return Some(view);
+    }
+    std::env::args()
+        .skip(1)
+        .find_map(|a| uri_view(&a).and_then(|v| parse_view(&v)))
+}
+
+/// An exact known view name, or `spans:<id>` with a positive integer id of at
+/// most 18 digits (opens that span's detail panel). Returns the canonical
+/// form; anything else -> `None`.
+fn parse_view(v: &str) -> Option<String> {
     const VIEWS: &[&str] = &[
         "overview",
+        "games",
         "totals",
         "spans",
         "subjects",
@@ -205,14 +307,29 @@ fn initial_view() -> Option<String> {
         "categories",
         "settings",
     ];
-    let v = std::env::var("TWOLOGIT_DASHBOARD_VIEW").ok()?;
     let v = v.trim().to_ascii_lowercase();
-    // `spans:<id>` also opens that span's detail panel.
-    let base = v.split(':').next().unwrap_or("");
-    VIEWS.contains(&base).then_some(v)
+    if let Some(id) = v.strip_prefix("spans:") {
+        let ok = (1..=18).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit());
+        let n: i64 = if ok { id.parse().ok()? } else { return None };
+        return (n > 0).then(|| format!("spans:{n}"));
+    }
+    VIEWS.contains(&v.as_str()).then_some(v)
 }
 
+/// `2logit:games`, `2logit://games/` -> `games`. Anything else -> `None`.
+fn uri_view(arg: &str) -> Option<String> {
+    let lower = arg.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("2logit:")?;
+    let v = rest.trim_matches('/');
+    (!v.is_empty()).then(|| v.to_owned())
+}
 fn main() {
+    // A second launch (for example a toast click) brings the running
+    // dashboard to the front and exits instead of opening another window.
+    let _single_instance = match single_instance::acquire() {
+        single_instance::Outcome::First(guard) => guard,
+        single_instance::Outcome::AlreadyRunning => return,
+    };
     // First launch: autostart is on by default (an installer will take over
     // this job later). A failure here must not keep the dashboard from opening.
     if let Ok(a) = autostart_for_this_install() {
@@ -237,8 +354,84 @@ fn main() {
             set_subject_excluded,
             get_settings,
             set_settings,
+            list_game_candidates,
+            answer_game_candidate,
+            mark_as_game,
+            unmark_game,
+            list_games,
+            games_daily,
+            get_games_settings,
+            set_games_settings,
+            gamelobby_status,
+            gamelobby_sync_now,
+            gamelobby_accept_changes,
             initial_view
         ])
         .run(tauri::generate_context!())
         .expect("error while running the 2LogIt dashboard");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_view, uri_view};
+
+    fn from_arg(a: &str) -> Option<String> {
+        uri_view(a).and_then(|v| parse_view(&v))
+    }
+
+    #[test]
+    fn uri_argument_to_view() {
+        assert_eq!(from_arg("2logit:games").as_deref(), Some("games"));
+        assert_eq!(from_arg("2logit://Games/").as_deref(), Some("games"));
+        assert_eq!(from_arg("2logit:spans:42").as_deref(), Some("spans:42"));
+        assert_eq!(from_arg("2logit:"), None);
+        assert_eq!(from_arg("games"), None);
+        assert_eq!(from_arg("other:games"), None);
+    }
+
+    #[test]
+    fn view_names_are_exact() {
+        assert_eq!(parse_view("settings").as_deref(), Some("settings"));
+        assert_eq!(parse_view(" Overview ").as_deref(), Some("overview"));
+        for bad in [
+            "",
+            "gamesx",
+            "games:1",
+            "games:<script>",
+            "games --flag",
+            "settings;calc",
+            "../games",
+            "games\n",
+            "ga mes",
+        ] {
+            // trim() allows surrounding whitespace only
+            let expect_ok = bad == "games\n";
+            assert_eq!(parse_view(bad).is_some(), expect_ok, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn span_ids_are_strict_positive_integers() {
+        assert_eq!(parse_view("spans:7").as_deref(), Some("spans:7"));
+        assert_eq!(parse_view("spans:007").as_deref(), Some("spans:7"));
+        assert_eq!(
+            parse_view("spans:999999999999999999").as_deref(),
+            Some("spans:999999999999999999")
+        );
+        for bad in [
+            "spans:",
+            "spans:0",
+            "spans:-1",
+            "spans:+1",
+            "spans:1x",
+            "spans:1.5",
+            "spans: 1",
+            "spans:1:2",
+            "spans:1000000000000000000",
+            "spans:99999999999999999999",
+            "spans:\u{0661}",
+        ] {
+            assert_eq!(parse_view(bad), None, "{bad:?}");
+        }
+    }
 }

@@ -35,6 +35,68 @@ pub const DEFAULT_IDLE_THRESHOLD_SECS: u32 = 300;
 pub struct Config {
     pub logging: LoggingConfig,
     pub tracking: TrackingConfig,
+    pub games: GamesConfig,
+}
+
+/// Who records game sessions (`[games] source`). Exactly one source is
+/// active; data recorded earlier by the other one is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameSource {
+    /// 2LogIt's own detection (running game processes) records sessions;
+    /// the Game Lobby import is off.
+    #[default]
+    Engine,
+    /// Sessions are imported from Game Lobby; 2LogIt's own game-session
+    /// detection is off (application tracking continues).
+    Gamelobby,
+}
+
+impl GameSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            GameSource::Engine => "engine",
+            GameSource::Gamelobby => "gamelobby",
+        }
+    }
+}
+
+/// Most extra game folders accepted in `[games] extra_game_folders`.
+pub const MAX_EXTRA_GAME_FOLDERS: usize = 32;
+
+/// `[games]`: game tracking (Feature 6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GamesConfig {
+    pub source: GameSource,
+    /// Folders (besides the built-in store library folders) whose
+    /// executables count as "probably a game" and are asked about, e.g.
+    /// `D:\Games\`. Matched case-insensitively against the executable's
+    /// path in memory only; paths are never stored in the database.
+    pub extra_game_folders: Vec<String>,
+}
+
+impl GamesConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.extra_game_folders.len() > MAX_EXTRA_GAME_FOLDERS {
+            return Err(Error::InvalidConfig(format!(
+                "games.extra_game_folders has more than {MAX_EXTRA_GAME_FOLDERS} entries"
+            )));
+        }
+        for folder in &self.extra_game_folders {
+            let trimmed = folder.trim();
+            if trimmed.len() < 3
+                || folder.chars().count() > 260
+                || folder.chars().any(char::is_control)
+            {
+                return Err(Error::InvalidConfig(
+                    "games.extra_game_folders entries must be folder paths of 3-260 characters"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `[tracking]`: application tracking (Feature 3).
@@ -113,6 +175,7 @@ impl Config {
             )));
         }
         self.tracking.validate()?;
+        self.games.validate()?;
         Ok(())
     }
 
@@ -701,6 +764,25 @@ mod tests {
             "broken ["
         );
         assert_eq!(leftover_temp_files(&p), 0);
+    }
+
+    #[test]
+    fn games_section() {
+        assert_eq!(Config::default().games.source, GameSource::Engine);
+        let (c, unknown) = Config::parse(
+            "[games]\nsource = \"gamelobby\"\nextra_game_folders = ['D:\\Games\\']\n",
+        )
+        .unwrap();
+        assert!(unknown.is_empty(), "{unknown:?}");
+        assert_eq!(c.games.source, GameSource::Gamelobby);
+        assert_eq!(c.games.extra_game_folders, [r"D:\Games\"]);
+        assert!(Config::parse("[games]\nsource = \"steam\"\n").is_err());
+        assert!(Config::parse("[games]\nextra_game_folders = ['']\n").is_err());
+        let (_t, p) = paths();
+        let c = Config::update_file(&p, |c| c.games.source = GameSource::Gamelobby).unwrap();
+        assert_eq!(c.games.source, GameSource::Gamelobby);
+        let text = std::fs::read_to_string(p.config_path()).unwrap();
+        assert!(text.contains("source = \"gamelobby\""), "{text}");
     }
 
     #[test]

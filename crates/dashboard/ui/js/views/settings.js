@@ -1,7 +1,7 @@
 import { api, describeError } from "../api.js";
 import { badge, el, keyValues } from "../dom.js";
 import { startEngineButton } from "../engine-controls.js";
-import { formatUptime } from "../format.js";
+import { formatTime, formatUptime } from "../format.js";
 import { mountView } from "../view.js";
 
 const AUTOSTART_TEXT = {
@@ -147,6 +147,177 @@ export function settings(container) {
     return parts;
   }
 
+  function sourceChoice(value, title, text, current, onPick) {
+    const input = el("input", { type: "radio", name: "game-source", value, checked: current === value });
+    input.addEventListener("change", () => input.checked && onPick(value));
+    return el("label", { class: `radio-row${current === value ? " chosen" : ""}` }, input, el("span", {}, el("strong", {}, title), el("p", { class: "muted" }, text)));
+  }
+
+  function lobbyStatusBlock(lobby) {
+    const when = (ms) => (ms === null || ms === undefined ? "never" : formatTime(ms));
+    const c = lobby.counts;
+    const schema = lobby.schema_ok === null || lobby.schema_ok === undefined ? "not checked yet" : lobby.schema_ok ? "compatible" : "not compatible";
+    const parts = [
+      el("h3", {}, "Game Lobby"),
+      keyValues([
+        ["Installed", badge(lobby.installed ? "Found" : "Not found", lobby.installed ? "ok" : "warn")],
+        ["Import", badge(lobby.mode_active ? (lobby.syncing ? "Active, syncing" : "Active") : "Off", lobby.mode_active ? "ok" : "")],
+        ["Last sync", when(lobby.last_success_utc_ms)],
+        ["Last attempt", when(lobby.last_attempt_utc_ms)],
+        ["Last error", lobby.last_error || "none"],
+        ["Database layout", schema],
+        ["Imported sessions", `${c.imported_sessions} in ${c.games} games`],
+        ["Hidden sessions", `${c.hidden_sessions} (changed or deleted in Game Lobby)`],
+        [
+          "Last sync changed",
+          `${c.last_inserted} added, ${c.last_hidden} hidden, ${c.last_unhidden} shown again` +
+            (c.last_skipped_open ? `, ${c.last_skipped_open} still running (skipped until they end)` : "") +
+            (c.last_skipped_invalid ? `, ${c.last_skipped_invalid} invalid skipped` : ""),
+        ],
+      ]),
+    ];
+    if (lobby.last_error) parts.push(el("p", { class: "warn-text", role: "alert" }, `The last sync failed: ${lobby.last_error}`));
+    if (!lobby.installed) {
+      parts.push(el("p", { class: "muted" }, "Game Lobby's library database was not found on this PC, so there is nothing to import."));
+    }
+    const sync = el("button", { type: "button", class: "primary" }, "Sync now");
+    sync.disabled = !lobby.installed || !lobby.mode_active;
+    sync.addEventListener("click", async () => {
+      sync.disabled = true;
+      sync.textContent = "Syncing\u2026";
+      try {
+        const after = await api.gamelobbySyncNow();
+        reload({
+          kind: "ok",
+          text: after.syncing
+            ? "The sync is still running; refresh in a moment to see the result."
+            : after.last_error
+              ? `The sync finished with an error: ${after.last_error}`
+              : after.pending_guard_warning
+                ? "The sync was held back; see the warning below."
+                : `Synced: ${after.counts.last_inserted} sessions added, ${after.counts.last_hidden} hidden, ${after.counts.last_unhidden} shown again.`,
+        });
+      } catch (err) {
+        fail(err);
+      }
+    });
+    parts.push(
+      el("div", { class: "toolbar" }, sync),
+      lobby.mode_active ? null : el("p", { class: "muted" }, "Choose Game Lobby above to turn the import on."),
+    );
+    if (lobby.pending_guard_warning) parts.push(...guardWarning(lobby));
+    return parts;
+  }
+
+  function guardWarning(lobby) {
+    const slot = el("div", {});
+    const accept = el("button", { type: "button", class: "danger" }, "Accept changes\u2026");
+    accept.addEventListener("click", () => {
+      const cancel = el("button", { type: "button" }, "Cancel");
+      const confirm = el("button", { type: "button", class: "danger" }, "Accept changes");
+      cancel.addEventListener("click", () => slot.replaceChildren());
+      confirm.addEventListener("click", async () => {
+        confirm.disabled = true;
+        cancel.disabled = true;
+        try {
+          const after = await api.gamelobbyAcceptChanges();
+          reload(
+            after.pending_guard_warning
+              ? { kind: "err", text: "The changes could not be applied yet; try again in a moment." }
+              : { kind: "ok", text: "The Game Lobby changes were applied." },
+          );
+        } catch (err) {
+          fail(err);
+        }
+      });
+      slot.replaceChildren(
+        el(
+          "div",
+          { class: "confirm-box", role: "alertdialog", "aria-label": "Confirm accepting the Game Lobby changes" },
+          el("p", { class: "empty-title" }, "Apply the Game Lobby changes?"),
+          el(
+            "p",
+            {},
+            "Sessions that Game Lobby no longer reports will be hidden from your games. " +
+              "Only accept this if you meant to change or reset Game Lobby.",
+          ),
+          el("div", { class: "toolbar" }, confirm, cancel),
+        ),
+      );
+      cancel.focus();
+    });
+    return [
+      el(
+        "div",
+        { class: "confirm-box", role: "alert" },
+        el("p", { class: "empty-title" }, "A Game Lobby sync is on hold"),
+        el(
+          "p",
+          {},
+          "The last sync would have hidden many of your imported sessions, or the Game Lobby database looks " +
+            "replaced (for example reinstalled or restored from an older copy). Nothing has been changed. " +
+            "Check Game Lobby first; if the change is expected, accept it.",
+        ),
+        el("p", { class: "muted" }, lobby.pending_guard_warning),
+        el("div", { class: "toolbar" }, accept),
+      ),
+      slot,
+    ];
+  }
+
+  function gamesSection(status, games, lobby, gamesError) {
+    const parts = [
+      el("h2", {}, "Game tracking source"),
+      el(
+        "p",
+        { class: "muted" },
+        "Only one source records games at a time. Game data already recorded by the other source is kept " +
+          "and is not deleted when you switch.",
+      ),
+    ];
+    if (!status) {
+      parts.push(el("p", { class: "muted" }, "Start the engine to view or change this setting."));
+      return parts;
+    }
+    if (!games) {
+      const d = describeError(gamesError);
+      parts.push(el("p", { class: "warn-text", role: "alert" }, `Could not read the setting: ${d.title}: ${d.text}`));
+      return parts;
+    }
+    const pick = async (source) => {
+      try {
+        await api.setGamesSource(source);
+        reload({
+          kind: "ok",
+          text: source === "gamelobby" ? "Game tracking now imports from Game Lobby." : "Game tracking now uses 2LogIt's own detection.",
+        });
+      } catch (err) {
+        fail(err);
+      }
+    };
+    parts.push(
+      sourceChoice(
+        "engine",
+        "2LogIt's own detection",
+        "Notices games running on this PC (full-screen programs and programs in game library folders) and asks you to confirm new ones.",
+        games.source,
+        pick,
+      ),
+      sourceChoice(
+        "gamelobby",
+        "Game Lobby",
+        "Imports play sessions from Game Lobby's library on this PC (read-only). 2LogIt's own game detection is switched off; application tracking continues.",
+        games.source,
+        pick,
+      ),
+    );
+    if (lobby) parts.push(...lobbyStatusBlock(lobby));
+    else if (gamesError) {
+      const d = describeError(gamesError);
+      parts.push(el("p", { class: "warn-text", role: "alert" }, `Could not read the Game Lobby status: ${d.title}: ${d.text}`));
+    }
+    return parts;
+  }
   function stopControl(slot) {
     const stop = el("button", { type: "button" }, "Stop engine");
     stop.addEventListener("click", () => {
@@ -242,11 +413,22 @@ export function settings(container) {
           currentError = err;
         }
       }
+      let games = null;
+      let gamesError = null;
+      let lobby = null;
+      if (status) {
+        try {
+          games = await api.gamesSettings();
+          lobby = await api.gamelobbyStatus();
+        } catch (err) {
+          gamesError = err;
+        }
+      }
       if (notice) {
         out.append(el("p", { class: notice.kind === "ok" ? "notice ok" : "notice err", role: "status" }, notice.text));
         notice = null;
       }
-      out.append(...autostartSection(info), ...idleSection(status, current, currentError), ...engineSection(status, statusError));
+      out.append(...autostartSection(info), ...idleSection(status, current, currentError), ...gamesSection(status, games, lobby, gamesError), ...engineSection(status, statusError));
     },
   });
 }

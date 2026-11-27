@@ -3,9 +3,12 @@ use std::time::Duration;
 
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::time::{sleep, timeout};
+use twologit_core::GameSource;
 use twologit_core::query::{
-    CategoryRecord, DbInfo, DeviceRecord, Page, Settings, SourceRecord, SpanDetail, SpanQuery,
-    SpanRecord, SubjectQuery, SubjectRecord, Totals, TotalsQuery,
+    CandidateAnswer, CategoryRecord, DbInfo, DeviceRecord, GameCandidateRecord, GameLobbyStatus,
+    GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, Page, Settings,
+    SourceRecord, SpanDetail, SpanQuery, SpanRecord, SubjectQuery, SubjectRecord, Totals,
+    TotalsQuery,
 };
 use windows::Win32::Foundation::HANDLE;
 
@@ -187,6 +190,95 @@ impl Client {
             Response::Settings(settings) => Ok(settings),
             other => Err(unexpected(other)),
         }
+    }
+
+    // ---- games (protocol 4) ----
+
+    pub async fn game_candidates(&mut self) -> Result<Vec<GameCandidateRecord>> {
+        match roundtrip(&mut self.pipe, &Request::ListGameCandidates).await? {
+            Response::GameCandidates { items } => Ok(items),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn answer_game_candidate(
+        &mut self,
+        candidate_id: i64,
+        answer: CandidateAnswer,
+    ) -> Result<GameCandidateRecord> {
+        let request = Request::AnswerGameCandidate {
+            candidate_id,
+            answer,
+        };
+        match roundtrip(&mut self.pipe, &request).await? {
+            Response::GameCandidate(c) => Ok(c),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn mark_as_game(
+        &mut self,
+        subject_id: i64,
+        name: Option<String>,
+    ) -> Result<SubjectRecord> {
+        match roundtrip(&mut self.pipe, &Request::MarkAsGame { subject_id, name }).await? {
+            Response::Subject(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn unmark_game(&mut self, subject_id: i64) -> Result<SubjectRecord> {
+        match roundtrip(&mut self.pipe, &Request::UnmarkGame { subject_id }).await? {
+            Response::Subject(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn games(&mut self, query: &GameQuery) -> Result<Page<GameSummary>> {
+        match roundtrip(&mut self.pipe, &Request::ListGames(query.clone())).await? {
+            Response::Games(page) => Ok(page),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn games_daily(&mut self, query: &GamesDailyQuery) -> Result<GamesDaily> {
+        match roundtrip(&mut self.pipe, &Request::GamesDaily(query.clone())).await? {
+            Response::GamesDaily(d) => Ok(d),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn games_settings(&mut self) -> Result<GamesSettings> {
+        match roundtrip(&mut self.pipe, &Request::GetGamesSettings).await? {
+            Response::GamesSettings(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn set_games_settings(&mut self, source: GameSource) -> Result<GamesSettings> {
+        match roundtrip(&mut self.pipe, &Request::SetGamesSettings { source }).await? {
+            Response::GamesSettings(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    async fn gamelobby(&mut self, request: Request) -> Result<GameLobbyStatus> {
+        match roundtrip(&mut self.pipe, &request).await? {
+            Response::GameLobbyStatus(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn gamelobby_status(&mut self) -> Result<GameLobbyStatus> {
+        self.gamelobby(Request::GamelobbyStatus).await
+    }
+
+    pub async fn gamelobby_sync_now(&mut self) -> Result<GameLobbyStatus> {
+        self.gamelobby(Request::GamelobbySyncNow).await
+    }
+
+    pub async fn gamelobby_accept_changes(&mut self) -> Result<GameLobbyStatus> {
+        self.gamelobby(Request::GamelobbyAcceptChanges).await
     }
 }
 

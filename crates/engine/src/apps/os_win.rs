@@ -51,6 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use super::WM_APP_WAKE;
+use super::games::GameFolders;
 use super::tracker::{AppOs, Fullscreen, Hwnd, Input, ProcId, ProcInfo, WatchId, WindowInfo};
 use crate::clock::local_tz_offset_min;
 
@@ -93,11 +94,12 @@ pub struct WinOs {
     names: HashMap<String, VersionNames>,
     watches: HashMap<WatchId, Watch>,
     next_watch: WatchId,
+    game_folders: GameFolders,
 }
 
 impl WinOs {
     /// `tx` / `thread_id`: the tracker thread's input channel and id.
-    pub fn new(tx: Sender<Input>, thread_id: u32) -> Self {
+    pub fn new(tx: Sender<Input>, thread_id: u32, game_folders: GameFolders) -> Self {
         // SAFETY: plain queries about our own process.
         let own_pid = unsafe { GetCurrentProcessId() };
         let mut session_id = 0;
@@ -113,6 +115,7 @@ impl WinOs {
             names: HashMap::new(),
             watches: HashMap::new(),
             next_watch: 0,
+            game_folders,
         }
     }
 
@@ -335,6 +338,8 @@ impl AppOs for WinOs {
         if exe_name.is_empty() {
             return None;
         }
+        // Classified in memory; the path itself never leaves this function.
+        let game_dir = self.game_folders.classify(&path);
         let mut nul_terminated = wide;
         nul_terminated.push(0);
         let names = self.version_names(&path, &nul_terminated);
@@ -344,6 +349,7 @@ impl AppOs for WinOs {
             product_name: names.product_name,
             publisher: names.publisher,
             product_version: names.product_version,
+            game_dir,
         })
     }
 
@@ -482,7 +488,8 @@ impl AppOs for WinOs {
     fn fullscreen(&self) -> Fullscreen {
         // SAFETY: no arguments.
         match unsafe { SHQueryUserNotificationState() } {
-            Ok(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE) => Fullscreen::Exclusive,
+            Ok(QUNS_RUNNING_D3D_FULL_SCREEN) => Fullscreen::Exclusive,
+            Ok(QUNS_PRESENTATION_MODE) => Fullscreen::Presentation,
             Ok(QUNS_BUSY) => Fullscreen::Busy,
             _ => Fullscreen::No,
         }
@@ -604,7 +611,7 @@ mod tests {
     #[test]
     fn own_process_is_never_reported_and_idle_is_sane() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut os = WinOs::new(tx, 0);
+        let mut os = WinOs::new(tx, 0, GameFolders::default());
         // SAFETY: no arguments.
         let me = unsafe { GetCurrentProcessId() };
         assert!(os.process_info(me).is_none());

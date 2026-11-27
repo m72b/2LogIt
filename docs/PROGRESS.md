@@ -42,13 +42,26 @@
 * IPC protocol 3: `set_subject_excluded`, `get_settings`, `set_settings` (see `crates/ipc/src/protocol.rs` header and ADR 0003). `engine_ctl` gained `exclude <id>`, `include <id>`, `settings`, `set-idle <secs>`. `Config::update_file` writes settings atomically, keeping unknown keys. `WriterHandle::client()` gives a cloneable job/close handle; `queries::application_subjects` loads the tracker's start-up state.
 * Engine: `EngineOptions`/`start_with_listener` take `EngineSettings { app_tracking, tracking }` (tests use `EngineSettings::without_tracking()`); `Engine::system_event_handler()` is installed on the session-end watcher by `main`.
 
+### Feature 6: Game tracking incl. Game Lobby integration (backend)
+
+See [adr/0004-game-tracking.md](adr/0004-game-tracking.md). The dashboard UI is pending (developer, against IPC protocol 4).
+
+* One game source chosen by the user: `[games] source = "engine" | "gamelobby"` (default `engine`), switchable live (`set_games_settings`); data of the other mode is kept. `[games] extra_game_folders` adds library folders.
+* Own detection (engine mode, `crates/engine/src/apps/games.rs` + tracker): no store scanning; candidates only on exclusive D3D full screen in front or an executable under a game library folder; launchers, media players, browsers and helpers are never asked; each executable asked at most once. Pending candidates record provisional `game_session` spans under an excluded `exe:<exe>` game subject. Answers: game named X / not a game (hidden by corrections) / same as game Y (linked, re-attributed by corrections). `mark_as_game` / `unmark_game`. Toast "New game detected: <exe> — open 2LogIt to confirm" (WinRT, per-user AUMID `2LogIt`, `2logit:games` URI opening the dashboard; one per candidate, max 3/hour).
+* `game_session` = process lifetime of the game's executables (all aggregate); active play = their `app_foreground`; idle never applies while a known game or pending candidate is in front (Feature 3 tracker changed).
+* Views: `list_games` (per game: union total, active, sessions, first/last played, sources, executables) and `games_daily` (one row per game per local day, split at local midnight, union across sources). Storage keeps every session exactly.
+* Game Lobby import (`crates/engine/src/games/gamelobby.rs`, source `gamelobby`): never writes Game Lobby's files. SQLite touches them only while Game Lobby runs (read-only, `NO_CKPT_ON_CLOSE`); closed without sidecars -> in-memory copy (max 64 MB, never a live fallback); closed with leftover `-wal`/`-shm` -> private copy under `<data>\tmp\gamelobby`. Only `games(id,title)` and `play_sessions(id,gameId,startedAt,endedAt,edited,interrupted)`, schema check before every sync, store-qualified keys, `external_id = id:startedAt:endedAt`, mirror of edits/deletes tracked in `import_hidden` (user corrections never overwritten), mass-change / replaced-database guard (fingerprint survives editing the oldest session) with `gamelobby_accept_changes`, one writer transaction per sync, idempotent; triggers: start, `ReadDirectoryChangesW` on `library.sqlite` / `-wal` only (10 s debounce), `gamelobby_sync_now` (max one sync per 5 s); retry with backoff.
+* Storage: migration 0003 (`game_executables`, `game_candidates`, generic `sync_state`); `twologit_storage::{games, game_queries, imports}`; `edits::set_span_correction_on` / `set_span_excluded_on` for corrections inside a caller's transaction.
+* IPC protocol 4 (documented in `crates/ipc/src/protocol.rs`): `list_game_candidates`, `answer_game_candidate`, `mark_as_game`, `unmark_game`, `list_games`, `games_daily`, `get_games_settings`, `set_games_settings`, `gamelobby_status`, `gamelobby_sync_now`, `gamelobby_accept_changes`; error code `conflict`. `engine_ctl` gained `candidates`, `answer`, `mark-game`, `unmark-game`, `games`, `games-daily`, `games-settings`, `set-game-source`, `gl-status`, `gl-sync`, `gl-accept`.
+* Engine: `EngineSettings` gained `games`, `gamelobby_db` (`GameLobbyDb::Default | Path | Disabled`; `without_tracking()` disables it) and `notifications`. `clock::tz_offset_at` gives historic UTC offsets for imports.
+
 ## Pending features
 
 2. Core activity data model: dashboard inspection UI (developer, against IPC protocol 2)
 3. Windows application tracking: dashboard UI (exclusion toggle, idle threshold setting) against IPC protocol 3
 4. Custom tracking configuration
 5. Website tracking
-6. Game tracking
+6. Game tracking: dashboard UI (candidates, games list, daily view, game source and Game Lobby status) against IPC protocol 4
 7. Windows media tracking
 8. External service integrations
 9. Cross-device sync
@@ -86,6 +99,7 @@
 * Dashboard: CSP adds `object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`; only `engine_status` is in the app ACL manifest and the main window's capability grants exactly `allow-engine-status`.
 * Feature 3 ([ADR 0003](adr/0003-windows-app-tracking.md)): application identity = lowercase exe file name (UWP: AUMID); names from the version resource; no paths/titles/command lines are read or stored. Known apps = persisted `application` subjects (hybrid rule). `app_running` starts are never before the app's previous local `app_running` end or the last resume (no double counting across restarts/sleep). Exclusion closes with `user_edit`. Write requests run on the writer and notify the tracker inside the writer job. Settings writes keep unknown config keys and never overwrite an invalid file.
 * Engine threads with app tracking: IPC runtime, writer, reader, `2logit-apps` (hooks, blocked in `MsgWaitForMultipleObjectsEx`), session-end window, plus thread-pool exit waits.
+* Feature 6 ([ADR 0004](adr/0004-game-tracking.md)): exactly one game source (`engine` or `gamelobby`); engine-found games are `game` subjects `exe:<exe>` linked through `game_executables`; candidates are asked once, recorded provisionally under an excluded subject; answers and imports change observed spans only through corrections; daily/summary views merge overlapping game time across sources at read time. Game Lobby is read strictly read-only on the importer thread; mass changes are held for the user. New threads: `2logit-gamelobby` (blocked), `2logit-notify` (after the first toast).
 
 ## Known issues
 
@@ -117,6 +131,7 @@
 * Registry tests rely on HKCU being writable; a test that panics before its drop guard could leave a `Software\2LogIt-test-*` key behind (harmless).
 * Placeholder app icon.
 * The dashboard capability grants no plugin or core permissions (only the app's own commands); revisit when the UI needs events or windowing APIs.
+* Feature 6 limitations: borderless-window games are found only through the game-folder signal (they report `QUNS_BUSY`); a Game Lobby game and an engine-found game are separate subjects unless the user answers "same as" (only then are their sessions merged); the toast's `2logit:` URI points at the dashboard next to the running engine (a dev build if that is what runs, like autostart) and the dashboard does not handle the `2logit:games` argument yet (UI work), nor a second instance; after the first toast the WinRT libraries stay loaded (working set ~16.5 -> ~25.7 MB); the toast itself was not checked visually (its `Show()` succeeded per the log). Game Lobby: sessions whose game id fails the privacy check get a hashed key; a session crossing a DST change uses its start offset for the day split; when Game Lobby is closed the database is read from an in-memory copy (bounded to 256 MB, else a normal read-only open). The Game Lobby watch is only set up while the import is on and its folder exists; if Game Lobby is installed later, the next sync request or engine start picks it up. `games_daily` is limited to 400 days per request. Also documented, not fixed: sessions are not merged after the fact (only at read time; Feature 10); the local-day split uses each span's start offset, so a session crossing a DST change is split in that offset; uninstalling will need to remove `HKCU\Software\Classes\AppUserModelId\2LogIt` and `HKCU\Software\Classes\2logit` (no installer yet); the `2logit:` URI can be invoked by any web page or program (it only opens the dashboard; the dashboard must parse its argument strictly, e.g. `spans:<id>`, and never act on it beyond navigation).
 
 ## Tests performed
 
@@ -145,6 +160,22 @@ Feature 3 review fixes (2026-11-26): 14 findings of an independent review fixed 
 * `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`: clean. `cargo test --workspace`: all passed (engine lib 45 + 2 ignored, e2e 5; new tracker tests for the unwatchable re-scan, which was confirmed to fail without the fix, busy full screen, clock behind, lock after a shell end, idle return + switch; e2e test that a duplicate suspend closes nothing new and the next sleep after a resume is handled). Real charmap test (`--ignored`) passed: running 1795725273322 -> 1795725275115 (`exited`), foreground 1795725273810 -> 1795725275096 (`superseded`).
 * Release re-measurement with `TWOLOGIT_HOME` = temp dir (confirmed in the log, real `%LOCALAPPDATA%\2LogIt` unchanged): see the table below.
 * Final coordinator check (release, temp `TWOLOGIT_HOME`, 90 s with real use): Notepad, Character Map, Discord and Claude recorded with running, foreground and derived background totals; Character Map closed after 4 s gave running 4.0 s / foreground 3.5 s. The database contained no `\Users\` path and no username. Engine exit code 0.
+
+Feature 6 backend (2026-11-27):
+* `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`: clean. `cargo test --workspace`: all passed (engine lib 76 + 3 ignored, engine e2e 5 + games e2e 1, storage 16 + 29 + 10 new game tests, ipc 26 + 3 + 13, core 34, dashboard 18 + 1 ignored). New: 11 tracker game tests with a fake OS (full-screen and game-folder candidates, asked once, launchers/helpers/rejected never asked, presentation mode no signal, idle suppression while a game is in front, process-lifetime aggregation of several executables, sleep/resume, answers game / not game / same as, mark/unmark live, mode switching live) plus 2 detection-rule tests (launcher/helper lists, game folders), 15 Game Lobby tests against temporary databases built from the real tables' CREATE statements (schema ok / extra columns / missing column / missing table / newer `user_version` / not a database / missing file, open sessions skipped then imported, invalid rows, edited -> new span + old hidden, delete -> hidden and restore -> shown, idempotent re-sync, mass-deletion guard + accept, empty and replaced database guard, busy database (2 s timeout) never written, no file or sidecar created by reading, identities without paths, importer thread: start/switch/folder change/off/schema mismatch, folder watch filter), 10 storage game tests (candidate hidden, answers incl. re-attribution with originals kept, conflict/invalid/not found, mark/unmark, daily split at local midnight, union across sources, active play, crash reconcile, sync state), protocol wire forms, toast XML and rate limit, historic UTC offsets.
+* Real Game Lobby database, read-only dry run (`games::gamelobby::tests::real_gamelobby_dry_run`, `--ignored`): `user_version` 1, schema matches, 23 finished sessions of 4 games, 0 open, 0 invalid, read in ~2 ms; `library.sqlite`, `-wal` and `-shm` size and mtime unchanged.
+* Manual (release, `TWOLOGIT_HOME` = temp dir, confirmed by the log location; real `%LOCALAPPDATA%\2LogIt` unchanged since 2026-11-23): (a) `[games] source = "gamelobby"`: the engine imported the real 23 sessions at start (8 ms, read 2 ms); `engine_ctl gl-status` / `games` (TEKKEN 8, Soundpad, Zelda: Ocarina of Time with 20 sessions, Silver Pines) / `games-daily 60` correct; `gl-sync` again: 0 inserted, 2 ms (36 ms IPC round trip). (b) `set-game-source engine` live, then Character Map started from a temp `...\steamapps\common\Char Quest\` folder: candidate 1 (`game_folder`, suggestion "Character Map"), provisional session hidden from `games`, toast shown (`Show()` succeeded; not checked visually), `answer 1 game Char Quest` -> confirmed, the game counted with its provisional time and the `game_session` matched the process lifetime exactly (`exited`); daily row shown. The registry keys created by the toast (`HKCU\Software\Classes\AppUserModelId\2LogIt`, `HKCU\Software\Classes\2logit`) did not exist before and were deleted afterwards. Game Lobby's files were unchanged after the runs.
+
+Feature 6 review fixes (2026-11-27): an independent review found 6 issues plus nits, all fixed:
+* (critical) with Game Lobby closed but `-wal`/`-shm` left behind, the importer opened Game Lobby's files: SQLite wrote `-shm` on every read, the watch followed it, and the close tried a checkpoint under an exclusive lock. Now: the watch ignores `-shm`; live reads only while Game Lobby runs, with `NO_CKPT_ON_CLOSE`; otherwise private copies; no live fallback when no sidecars exist. Regression test hashes all three files (it fails when the live path is used, checked);
+* the replaced-database guard tripped on an edited oldest session (fingerprint now `v2:` with the gameId hash, ignoring a start change marked `edited`);
+* `games_daily` range overflow (`checked_sub`, times bounded to 1970..3000) and the reader thread survives a panicking query (`catch_unwind` -> `internal`);
+* full-screen candidates after Alt+Tab (now confirmed by a second check 5 s later with the same app in front);
+* mirror state lived in the correction note (now `import_hidden`; user exclusions and notes survive hide/unhide);
+* a failed `create_candidate` could make provisional time count (new `exe:` subjects are created excluded; unlinked `exe:` games never count);
+* nits: only read columns required; 64 MB copy cap; unmark after "same as" stops re-attribution; no "same as" to an excluded game; `gamelobby_sync_now` rate-limited (5 s); populated v2 -> v3 upgrade test; helper names matched as whole words (`crashbandicoot.exe` is asked about).
+* `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`: clean. `cargo test --workspace`: all passed (engine lib 84 + 3 ignored, engine e2e 5 + games e2e 1, storage 16 + 29 + 14, ipc 26 + 3 + 13, core 34; dashboard tests also passed while another developer was changing that crate). `cargo build --release -p twologit-engine` OK.
+* Real Game Lobby dry run again (Game Lobby running, live read-only path): 24 finished sessions of 5 games, 0 open, 0 invalid, read in ~11 ms incl. the process check; `library.sqlite`, `-wal`, `-shm` size and mtime unchanged.
 
 ## Performance measurements
 
@@ -199,6 +230,18 @@ Feature 3 after the review fixes, release build, same machine (2026-11-26):
 | Threads | 8 |
 | Engine exe size | 2.97 MB |
 
+Feature 6, release build, same machine (2026-11-27):
+
+| Metric | Result |
+| --- | --- |
+| CPU over 60 s, game source `gamelobby` (import idle, watching Game Lobby's folder) | 0 ms |
+| CPU over 60 s, game source `engine`, fresh engine | 15.6 ms (one scheduler tick) |
+| Working set / private bytes, `gamelobby` mode | 17.0 / 6.7 MB, 9 threads |
+| Working set / private bytes, `engine` mode before any toast | 16.5 / 6.5 MB, 9 threads |
+| Working set / private bytes, `engine` mode after a toast (WinRT loaded) | 25.7 / 7.8 MB, 13 threads |
+| Game Lobby sync, 23 sessions: first import / idempotent re-sync | 8 ms (read 2 ms) / 2 ms (read 1 ms) |
+| Engine exe size | 3.79 MB (WinRT toast bindings, SQLite serialize) |
+
 ## Deferred suggestions
 
 * Tray icon for the engine (status, open dashboard, pause), now that it runs invisibly from sign-in.
@@ -209,3 +252,4 @@ Feature 3 after the review fixes, release build, same machine (2026-11-26):
 * Lenient IPC enum decoding (`unknown` fallback) so new kinds do not force a protocol bump (review nit 16).
 * Effective-range index or materialised columns for `activity_effective` if history queries become slow (Feature 11).
 * Installer / MSIX packaging and code signing.
+* Feature 6: run toasts on a thread that exits (or in the dashboard) to give back the WinRT working set; offer "same as" suggestions between engine-found and Game Lobby games; single-instance handling of `2logit:games` in the dashboard.

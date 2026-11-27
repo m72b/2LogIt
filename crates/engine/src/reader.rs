@@ -24,7 +24,7 @@ use std::time::Duration;
 use rusqlite::InterruptHandle;
 use tokio::sync::oneshot;
 use twologit_ipc::{DataQuery, ErrorCode, QueryFuture, Response};
-use twologit_storage::{Clock, Error as StorageError, ReadOnlyDatabase, queries};
+use twologit_storage::{Clock, Error as StorageError, ReadOnlyDatabase, game_queries, queries};
 
 struct Job {
     id: u64,
@@ -221,7 +221,7 @@ fn run(rx: Receiver<Job>, db_path: PathBuf, clock: Arc<dyn Clock>, shared: Arc<S
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) =
                     Some((id, db.connection().get_interrupt_handle()));
-                let (response, interrupted) = answer(db, query, clock.as_ref());
+                let (response, interrupted) = guarded(|| answer(db, query, clock.as_ref()));
                 *shared
                     .running
                     .lock()
@@ -239,6 +239,18 @@ fn run(rx: Receiver<Job>, db_path: PathBuf, clock: Arc<dyn Clock>, shared: Arc<S
         let _ = reply.send(response);
     }
     tracing::debug!("database reader stopped");
+}
+
+/// Run one query's answer; a panic (a bug in a query) is logged and answered
+/// with `internal` instead of ending the reader thread.
+fn guarded(f: impl FnOnce() -> (Response, bool)) -> (Response, bool) {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        tracing::error!("a data query panicked; the reader continues");
+        (
+            Response::error(ErrorCode::Internal, "the query failed; see the engine log"),
+            false,
+        )
+    })
 }
 
 /// Answer one query; the flag says whether it was interrupted.
@@ -259,6 +271,14 @@ fn answer(db: &ReadOnlyDatabase, query: DataQuery, clock: &dyn Clock) -> (Respon
                 .ok_or_else(|| StorageError::NotFound(format!("span {id} does not exist")))
         }),
         DataQuery::Totals(q) => queries::totals(conn, &q, clock.now_ms()).map(Response::Totals),
+        DataQuery::GameCandidates => game_queries::list_candidates(conn, clock.now_ms())
+            .map(|items| Response::GameCandidates { items }),
+        DataQuery::Games(q) => {
+            game_queries::list_games(conn, &q, clock.now_ms()).map(Response::Games)
+        }
+        DataQuery::GamesDaily(q) => {
+            game_queries::games_daily(conn, &q, clock.now_ms()).map(Response::GamesDaily)
+        }
     };
     match result {
         Ok(response) => (response, false),
@@ -330,6 +350,52 @@ mod tests {
             group_by: TotalsGroupBy::Subject,
             limit: 10,
         })
+    }
+
+    #[test]
+    fn a_panicking_query_is_answered_internal() {
+        let (response, interrupted) = guarded(|| panic!("bug"));
+        assert!(!interrupted);
+        assert!(
+            matches!(
+                response,
+                Response::Error {
+                    code: ErrorCode::Internal,
+                    ..
+                }
+            ),
+            "{response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn games_daily_with_extreme_times_is_a_bad_request() {
+        let (_tmp, path) = big_db(1);
+        let reader = Reader::start(path, Arc::new(UtcClock)).unwrap();
+        for (from_ms, to_ms) in [(i64::MIN, i64::MAX), (-5, 10), (0, i64::MAX)] {
+            let q = twologit_ipc::model::GamesDailyQuery {
+                from_ms,
+                to_ms,
+                subject_id: None,
+            };
+            let r = reader.query(DataQuery::GamesDaily(q)).await;
+            assert!(
+                matches!(
+                    r,
+                    Response::Error {
+                        code: ErrorCode::BadRequest,
+                        ..
+                    }
+                ),
+                "{r:?}"
+            );
+        }
+        // The reader is still alive.
+        assert!(matches!(
+            reader.query(DataQuery::Devices).await,
+            Response::Devices { .. }
+        ));
+        reader.stop();
     }
 
     #[tokio::test]

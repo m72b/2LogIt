@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-gamelobby-status"
+description = "Enables the gamelobby_status command without any pre-configured scope."
+commands.allow = ["gamelobby_status"]
+
+[[permission]]
+identifier = "deny-gamelobby-status"
+description = "Denies the gamelobby_status command without any pre-configured scope."
+commands.deny = ["gamelobby_status"]

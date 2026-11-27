@@ -6,9 +6,10 @@ pub mod cli;
 pub mod clock;
 mod engine;
 mod error;
+pub mod games;
 mod reader;
 pub mod session_end;
 pub mod single_instance;
 
-pub use engine::{Engine, EngineOptions, EngineSettings};
+pub use engine::{Engine, EngineOptions, EngineSettings, GameLobbyDb};
 pub use error::{EngineError, Result};

@@ -23,6 +23,17 @@ fn main() {
             "fix_autostart_path",
             "start_engine",
             "stop_engine",
+            "list_game_candidates",
+            "answer_game_candidate",
+            "mark_as_game",
+            "unmark_game",
+            "list_games",
+            "games_daily",
+            "get_games_settings",
+            "set_games_settings",
+            "gamelobby_status",
+            "gamelobby_sync_now",
+            "gamelobby_accept_changes",
         ]));
     tauri_build::try_build(attributes).expect("failed to run tauri-build");
 }

@@ -22,15 +22,26 @@
 //! * Identity: lowercase executable file name (`code.exe`); UWP apps hosted
 //!   by `ApplicationFrameHost.exe` use their AppUserModelID. Display names
 //!   come from the version resource. No paths, titles or command lines.
+//! * Games (Feature 6, ADR 0004): executables linked to a game (or a pending
+//!   candidate) also produce `game_session` spans on the game's subject,
+//!   from the first linked process's start to the last one's exit (all
+//!   executables of a game aggregate). Only while the game source is the
+//!   engine. Idle never applies while such an executable is in front. New
+//!   candidates are found on a strong signal (see [`super::games`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 
 use twologit_core::config::IDLE_THRESHOLD_RANGE_SECS;
+use twologit_core::query::GameSignal;
 use twologit_core::{
     ActivityKind, EndReason, MetaKey, ProviderEvent, ProviderMetadata, SharedSink, SourceId,
-    SourceKind, SpanKey, SpanStart, SubjectRef, TzOffsetMin, UtcMillis,
+    SourceKind, SpanKey, SpanStart, SubjectKind, SubjectRef, TzOffsetMin, UtcMillis,
 };
+pub use twologit_storage::games::GameRef;
+use twologit_storage::games::engine_game_key;
+
+use super::games::{GameDir, may_ask};
 
 /// Source id of this provider.
 pub const SOURCE_ID: &str = "windows.apps";
@@ -58,6 +69,9 @@ pub const SNAPSHOT_INTERVAL_MS: u64 = 60_000;
 /// and no new foreground event follows) or a UWP frame has no app window
 /// yet. A short-lived timer only in that transient state.
 pub const PENDING_RETRY_MS: u64 = 250;
+/// Exclusive full screen counts as a game signal only when a check this long
+/// after the first sighting still sees it with the same app in front.
+pub const FULLSCREEN_CONFIRM_MS: u64 = 5_000;
 /// Give up after this many re-checks (3 s).
 pub const PENDING_MAX_RETRIES: u32 = 12;
 /// At most this many processes are watched per application; the rest are
@@ -135,6 +149,9 @@ pub struct ProcInfo {
     pub product_name: Option<String>,
     pub publisher: Option<String>,
     pub product_version: Option<String>,
+    /// Whether the executable lives under a game library folder (decided
+    /// from the path in memory by the OS layer; the path is not kept).
+    pub game_dir: GameDir,
 }
 
 /// What the OS layer reports about a window.
@@ -194,9 +211,59 @@ pub enum Fullscreen {
     /// player). Suppresses idle only up to [`BUSY_IDLE_FACTOR`] times the
     /// idle threshold.
     Busy,
-    /// `QUNS_RUNNING_D3D_FULL_SCREEN` (exclusive full-screen game) or
-    /// `QUNS_PRESENTATION_MODE`: never idle.
+    /// `QUNS_RUNNING_D3D_FULL_SCREEN` (exclusive full-screen game): never
+    /// idle, and a game signal for the app in front.
     Exclusive,
+    /// `QUNS_PRESENTATION_MODE`: never idle (not a game signal).
+    Presentation,
+}
+
+/// The tracker's link to the rest of game tracking (engine side: writer
+/// jobs and the toast notifier). Calls must not block.
+pub trait GameHooks: Send {
+    /// A new candidate was found. Called before its first provisional
+    /// `game_session` span is emitted, so a writer job queued here runs
+    /// before that span is stored.
+    fn candidate_detected(&mut self, candidate: CandidateInfo);
+    /// A candidate's open provisional session was just ended after an
+    /// answer: bring its corrections up to date (queued after the end).
+    fn reconcile(&mut self, exe_key: &str);
+}
+
+/// A candidate as the tracker found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateInfo {
+    pub exe_key: String,
+    /// File name as on disk.
+    pub exe_name: String,
+    pub suggested_name: Option<String>,
+    pub signal: GameSignal,
+    /// Provisional game subject (`exe:<exe key>`).
+    pub game: GameRef,
+    pub at_ms: UtcMillis,
+}
+
+/// Game state loaded at start-up.
+#[derive(Debug, Clone, Default)]
+pub struct GamesInit {
+    /// `[games] source = "engine"`: record game sessions and look for
+    /// candidates.
+    pub enabled: bool,
+    pub links: Vec<(String, GameRef)>,
+    pub pending: Vec<(String, GameRef)>,
+    /// Executables never to ask about.
+    pub asked: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct GameLink {
+    game: GameRef,
+    pending: bool,
+}
+
+struct OpenGame {
+    since: UtcMillis,
+    exes: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +312,16 @@ pub enum Input {
         at_ms: UtcMillis,
     },
     Session(SessionChange),
+    /// The game source changed: `enabled` = the engine records games.
+    GameMode {
+        enabled: bool,
+    },
+    /// An executable's game link changed (answer, mark, unmark): `link` is
+    /// its game now, `None` for "not a game".
+    GameLink {
+        exe_key: String,
+        link: Option<GameRef>,
+    },
     /// End the provider thread (handled by the thread loop).
     Stop,
 }
@@ -259,6 +336,9 @@ pub struct AppsInit {
     /// Per key: end of the latest local `app_running` span.
     pub last_running_end: HashMap<String, UtcMillis>,
     pub idle_threshold_secs: u32,
+    pub games: GamesInit,
+    /// `[games] extra_game_folders` (used by the OS layer).
+    pub extra_game_folders: Vec<String>,
 }
 
 /// One application as resolved from a window or process.
@@ -304,6 +384,10 @@ struct App {
     procs: HashMap<ProcId, WatchId>,
     /// Start of the open `app_running` span, if one is open.
     running_since: Option<UtcMillis>,
+    /// For game candidates: file name, product name and game folder.
+    exe_name: String,
+    product_name: Option<String>,
+    game_dir: GameDir,
 }
 
 pub struct Tracker<O: AppOs> {
@@ -336,14 +420,55 @@ pub struct Tracker<O: AppOs> {
     /// of the last attempt (looked up again at most every
     /// [`SNAPSHOT_INTERVAL_MS`]).
     unwatchable: HashMap<String, u64>,
+    // ---- games
+    games_enabled: bool,
+    game_hooks: Option<Box<dyn GameHooks>>,
+    /// Executable -> its game (or pending candidate).
+    game_links: HashMap<String, GameLink>,
+    /// Executables never to ask about again.
+    game_asked: HashSet<String>,
+    /// Open `game_session` spans by game key.
+    games_open: HashMap<String, OpenGame>,
+    /// Executable -> the game key whose open session it counts for.
+    exe_in_game: HashMap<String, String>,
+    /// First sighting of exclusive full screen: (app in front, mono time).
+    /// The signal counts only if a later check still sees it with the same
+    /// app in front (the state is system-wide and lags an Alt+Tab).
+    fullscreen_probe: Option<(String, u64)>,
+    /// The confirming check.
+    fullscreen_check_at: Option<u64>,
 }
 
 impl<O: AppOs> Tracker<O> {
     pub fn new(os: O, sink: SharedSink, init: AppsInit) -> Self {
         let excluded: HashSet<String> = init.excluded.into_iter().collect();
+        let mut game_links = HashMap::new();
+        for (exe, game) in init.games.links {
+            game_links.insert(
+                exe,
+                GameLink {
+                    game,
+                    pending: false,
+                },
+            );
+        }
+        for (exe, game) in init.games.pending {
+            game_links.insert(
+                exe,
+                GameLink {
+                    game,
+                    pending: true,
+                },
+            );
+        }
+        let mut game_asked: HashSet<String> = init.games.asked.into_iter().collect();
+        game_asked.extend(game_links.keys().cloned());
+        // Game executables are known applications (found by the snapshot
+        // even when they start without a window in front).
         let known = init
             .known
             .into_iter()
+            .chain(game_links.keys().cloned())
             .filter(|k| !excluded.contains(k) && !is_ignored(k))
             .collect();
         Self {
@@ -370,7 +495,21 @@ impl<O: AppOs> Tracker<O> {
             pending_retry: None,
             deferred_end: None,
             unwatchable: HashMap::new(),
+            games_enabled: init.games.enabled,
+            game_hooks: None,
+            game_links,
+            game_asked,
+            games_open: HashMap::new(),
+            exe_in_game: HashMap::new(),
+            fullscreen_probe: None,
+            fullscreen_check_at: None,
         }
+    }
+
+    /// Where new game candidates go. Without hooks, known games are still
+    /// recorded but nothing new is detected.
+    pub fn set_game_hooks(&mut self, hooks: Box<dyn GameHooks>) {
+        self.game_hooks = Some(hooks);
     }
 
     /// Register the source, pick up running known applications and the
@@ -412,6 +551,8 @@ impl<O: AppOs> Tracker<O> {
             }
             Input::Resume { at_ms } => self.resume(at_ms),
             Input::Session(change) => self.session(change),
+            Input::GameMode { enabled } => self.set_games_enabled(enabled),
+            Input::GameLink { exe_key, link } => self.game_link_changed(&exe_key, link),
             Input::Stop => {}
         }
         self.reschedule_snapshot();
@@ -425,6 +566,7 @@ impl<O: AppOs> Tracker<O> {
             self.snapshot_at,
             self.pending_retry.map(|(_, _, at)| at),
             self.deferred_end.as_ref().map(|(_, _, at)| *at),
+            self.fullscreen_check_at,
         ]
         .into_iter()
         .flatten()
@@ -452,6 +594,10 @@ impl<O: AppOs> Tracker<O> {
         }
         if self.idle_check_at.is_some_and(|at| at <= now) {
             self.idle_check();
+        }
+        if self.fullscreen_check_at.is_some_and(|at| at <= now) {
+            self.fullscreen_check_at = None;
+            self.check_fullscreen_candidate();
         }
         if self.snapshot_at.is_some_and(|at| at <= now) {
             self.snapshot_at = None;
@@ -674,6 +820,7 @@ impl<O: AppOs> Tracker<O> {
             fg.open_since = Some(at);
         }
         self.idle_check_at = Some(self.os.mono_ms() + ACTIVE_IDLE_CHECK_MS);
+        self.check_fullscreen_candidate();
     }
 
     fn end_foreground(&mut self, at: UtcMillis, reason: EndReason) {
@@ -713,10 +860,19 @@ impl<O: AppOs> Tracker<O> {
         if idle_ms < self.idle_threshold_ms {
             return false;
         }
+        // A game (or pending candidate) in front is never idle: gamepad
+        // input does not count as input for Windows.
+        if self
+            .fg
+            .as_ref()
+            .is_some_and(|f| self.game_links.contains_key(&f.key))
+        {
+            return false;
+        }
         match self.os.fullscreen() {
             Fullscreen::No => true,
             Fullscreen::Busy => idle_ms >= self.idle_threshold_ms * BUSY_IDLE_FACTOR,
-            Fullscreen::Exclusive => false,
+            Fullscreen::Exclusive | Fullscreen::Presentation => false,
         }
     }
 
@@ -752,6 +908,8 @@ impl<O: AppOs> Tracker<O> {
                 self.idle_check_at = Some(self.os.mono_ms() + IDLE_RESUME_CHECK_MS);
             } else {
                 self.idle_check_at = Some(self.os.mono_ms() + ACTIVE_IDLE_CHECK_MS);
+                // Games often switch to exclusive full screen after start.
+                self.check_fullscreen_candidate();
             }
         } else if idle_ms < self.idle_threshold_ms {
             // Back: foreground time resumes at the first new input.
@@ -900,10 +1058,16 @@ impl<O: AppOs> Tracker<O> {
             exe_key: app.exe_key,
             procs: HashMap::new(),
             running_since: None,
+            exe_name: app.proc.exe_name.clone(),
+            product_name: app.proc.product_name.clone(),
+            game_dir: app.proc.game_dir.clone(),
         });
         // Keep the name current (e.g. after an update).
         entry.subject = app.subject.clone();
         entry.metadata = app.metadata.clone();
+        if app.proc.game_dir.in_game_folder {
+            entry.game_dir = app.proc.game_dir.clone();
+        }
         for proc in procs {
             if entry.procs.contains_key(&proc.id)
                 || entry.procs.len() >= MAX_WATCHED_PER_APP
@@ -932,6 +1096,13 @@ impl<O: AppOs> Tracker<O> {
         }
         self.unwatchable.remove(&app.key);
         self.start_running(&app.key);
+        if self
+            .apps
+            .get(&app.key)
+            .is_some_and(|a| a.game_dir.in_game_folder)
+        {
+            self.maybe_candidate(&app.key, GameSignal::GameFolder);
+        }
     }
 
     fn recently_unwatchable(&self, key: &str) -> bool {
@@ -987,6 +1158,7 @@ impl<O: AppOs> Tracker<O> {
         if let Some(app) = self.apps.get_mut(key) {
             app.running_since = Some(at);
         }
+        self.game_exe_started(key, at);
     }
 
     fn end_running(&mut self, key: &str, at: UtcMillis, reason: EndReason) {
@@ -1000,6 +1172,276 @@ impl<O: AppOs> Tracker<O> {
         self.emit_end(key, ActivityKind::AppRunning, at, reason);
         let end = self.last_running_end.entry(key.to_owned()).or_insert(at);
         *end = (*end).max(at);
+        self.game_exe_ended(key, at, reason);
+    }
+
+    // ------------------------------------------------------------ games
+
+    /// The span key of a game's `game_session` (stable per game and run;
+    /// a name no application key can have).
+    fn game_span_key(&mut self, game_key: &str) -> SpanKey {
+        self.span_key(&format!("\u{1}game:{game_key}"), ActivityKind::GameSession)
+    }
+
+    /// A linked executable's running span opened at `at`: open (or join)
+    /// its game's session.
+    fn game_exe_started(&mut self, exe: &str, at: UtcMillis) {
+        if !self.games_enabled || self.suspended || self.exe_in_game.contains_key(exe) {
+            return;
+        }
+        let Some(link) = self.game_links.get(exe) else {
+            return;
+        };
+        let game_key = link.game.canonical_key.clone();
+        let subject = link.game.subject_ref();
+        self.exe_in_game.insert(exe.to_owned(), game_key.clone());
+        if let Some(open) = self.games_open.get_mut(&game_key) {
+            open.exes.insert(exe.to_owned());
+            return;
+        }
+        let at = at.max(self.min_start_ms);
+        let start = SpanStart::observed(
+            self.game_span_key(&game_key),
+            subject,
+            ActivityKind::GameSession,
+            at,
+            self.os.tz_offset_min(),
+        );
+        self.sink.emit(ProviderEvent::SpanStarted(start));
+        self.games_open.insert(
+            game_key,
+            OpenGame {
+                since: at,
+                exes: HashSet::from([exe.to_owned()]),
+            },
+        );
+    }
+
+    /// A linked executable stopped running at `at`: its game's session ends
+    /// when no other executable of the game is running.
+    fn game_exe_ended(&mut self, exe: &str, at: UtcMillis, reason: EndReason) {
+        let Some(game_key) = self.exe_in_game.remove(exe) else {
+            return;
+        };
+        let Some(open) = self.games_open.get_mut(&game_key) else {
+            return;
+        };
+        open.exes.remove(exe);
+        if !open.exes.is_empty() {
+            return;
+        }
+        let since = open.since;
+        self.games_open.remove(&game_key);
+        let key = self.game_span_key(&game_key);
+        self.sink.emit(ProviderEvent::SpanEnded {
+            key,
+            at_ms: at.max(since),
+            tz_offset_min: self.os.tz_offset_min(),
+            reason,
+        });
+    }
+
+    /// Switch game recording on (engine is the game source) or off.
+    fn set_games_enabled(&mut self, enabled: bool) {
+        if enabled == self.games_enabled {
+            return;
+        }
+        let now = self.os.now_ms();
+        if !enabled {
+            let exes: Vec<String> = self.exe_in_game.keys().cloned().collect();
+            for exe in exes {
+                self.game_exe_ended(&exe, now, EndReason::UserEdit);
+            }
+            self.games_enabled = false;
+            return;
+        }
+        self.games_enabled = true;
+        // Running games start now (nothing is backfilled).
+        let running: Vec<String> = self
+            .apps
+            .iter()
+            .filter(|(_, a)| a.running_since.is_some())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for exe in running {
+            self.game_exe_started(&exe, now);
+            if self
+                .apps
+                .get(&exe)
+                .is_some_and(|a| a.game_dir.in_game_folder)
+            {
+                self.maybe_candidate(&exe, GameSignal::GameFolder);
+            }
+        }
+        self.check_fullscreen_candidate();
+    }
+
+    /// The user answered a candidate or (un)marked a game.
+    fn game_link_changed(&mut self, exe: &str, link: Option<GameRef>) {
+        let exe = exe.trim().to_lowercase();
+        self.game_asked.insert(exe.clone());
+        let old = self.game_links.get(&exe).cloned();
+        if let (Some(old), Some(new)) = (&old, &link) {
+            if old.game.canonical_key == new.canonical_key {
+                // Confirmed as itself ("yes, a game named ..."): the open
+                // session simply continues and now counts.
+                self.game_links.insert(
+                    exe,
+                    GameLink {
+                        game: new.clone(),
+                        pending: false,
+                    },
+                );
+                return;
+            }
+        }
+        let now = self.os.now_ms();
+        if self.exe_in_game.contains_key(&exe) {
+            self.game_exe_ended(&exe, now, EndReason::UserEdit);
+        }
+        match link {
+            Some(game) => {
+                self.game_links.insert(
+                    exe.clone(),
+                    GameLink {
+                        game,
+                        pending: false,
+                    },
+                );
+                if !self.excluded.contains(&exe) && !is_ignored(&exe) {
+                    self.known.insert(exe.clone());
+                }
+            }
+            None => {
+                self.game_links.remove(&exe);
+            }
+        }
+        if old.is_some_and(|o| o.pending) {
+            if let Some(hooks) = self.game_hooks.as_mut() {
+                hooks.reconcile(&exe);
+            }
+        }
+        if self
+            .apps
+            .get(&exe)
+            .is_some_and(|a| a.running_since.is_some())
+        {
+            self.game_exe_started(&exe, now);
+        }
+    }
+
+    /// The app in front runs in exclusive full screen: a game signal.
+    fn check_fullscreen_candidate(&mut self) {
+        if !self.games_enabled || self.game_hooks.is_none() {
+            return;
+        }
+        let Some(key) = self
+            .fg
+            .as_ref()
+            .filter(|f| f.open_since.is_some())
+            .map(|f| f.key.clone())
+        else {
+            return;
+        };
+        if self.game_asked.contains(&key) || self.game_links.contains_key(&key) {
+            self.fullscreen_probe = None;
+            return;
+        }
+        if self.os.fullscreen() != Fullscreen::Exclusive {
+            self.fullscreen_probe = None;
+            self.fullscreen_check_at = None;
+            return;
+        }
+        let now = self.os.mono_ms();
+        match &self.fullscreen_probe {
+            Some((probe, since)) if *probe == key && now >= since + FULLSCREEN_CONFIRM_MS => {
+                self.fullscreen_probe = None;
+                self.fullscreen_check_at = None;
+                self.maybe_candidate(&key, GameSignal::Fullscreen);
+            }
+            Some((probe, since)) if *probe == key => {
+                self.fullscreen_check_at = Some(since + FULLSCREEN_CONFIRM_MS);
+            }
+            _ => {
+                self.fullscreen_probe = Some((key, now));
+                self.fullscreen_check_at = Some(now + FULLSCREEN_CONFIRM_MS);
+            }
+        }
+    }
+
+    /// Ask about `exe` (once), and record its sessions provisionally.
+    fn maybe_candidate(&mut self, exe: &str, signal: GameSignal) {
+        if !self.games_enabled
+            || self.game_hooks.is_none()
+            || self.game_asked.contains(exe)
+            || self.game_links.contains_key(exe)
+            || self.excluded.contains(exe)
+            || !may_ask(exe)
+        {
+            return;
+        }
+        let Some(app) = self.apps.get(exe) else {
+            return;
+        };
+        let suggested = [app.product_name.clone(), app.game_dir.folder_name.clone()]
+            .into_iter()
+            .flatten()
+            .map(|n| n.trim().to_owned())
+            .find(|n| {
+                !n.is_empty()
+                    && SubjectRef::new(SubjectKind::Game, "x", n)
+                        .validate()
+                        .is_ok()
+            });
+        let stem = app
+            .exe_name
+            .rsplit_once('.')
+            .map_or(app.exe_name.as_str(), |(stem, _)| stem)
+            .to_owned();
+        let game_key = engine_game_key(exe);
+        let name = suggested
+            .clone()
+            .into_iter()
+            .chain([stem, exe.to_owned()])
+            .find(|n| {
+                SubjectRef::new(SubjectKind::Game, &game_key, n)
+                    .validate()
+                    .is_ok()
+            });
+        let Some(name) = name else {
+            return;
+        };
+        let game = GameRef {
+            canonical_key: game_key,
+            name,
+        };
+        if game.subject_ref().validate().is_err() {
+            return;
+        }
+        let candidate = CandidateInfo {
+            exe_key: exe.to_owned(),
+            exe_name: app.exe_name.clone(),
+            suggested_name: suggested,
+            signal,
+            game: game.clone(),
+            at_ms: self.os.now_ms(),
+        };
+        let since = app.running_since;
+        self.game_asked.insert(exe.to_owned());
+        if let Some(hooks) = self.game_hooks.as_mut() {
+            hooks.candidate_detected(candidate);
+        }
+        self.game_links.insert(
+            exe.to_owned(),
+            GameLink {
+                game,
+                pending: true,
+            },
+        );
+        // Provisional session from the process start (hidden until answered).
+        if let Some(since) = since {
+            self.game_exe_started(exe, since);
+        }
     }
 
     fn process_exited(&mut self, watch: WatchId, exit_ms: UtcMillis) {

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-answer-game-candidate"
+description = "Enables the answer_game_candidate command without any pre-configured scope."
+commands.allow = ["answer_game_candidate"]
+
+[[permission]]
+identifier = "deny-answer-game-candidate"
+description = "Denies the answer_game_candidate command without any pre-configured scope."
+commands.deny = ["answer_game_candidate"]

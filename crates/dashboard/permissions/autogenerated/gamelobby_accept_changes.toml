@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-gamelobby-accept-changes"
+description = "Enables the gamelobby_accept_changes command without any pre-configured scope."
+commands.allow = ["gamelobby_accept_changes"]
+
+[[permission]]
+identifier = "deny-gamelobby-accept-changes"
+description = "Denies the gamelobby_accept_changes command without any pre-configured scope."
+commands.deny = ["gamelobby_accept_changes"]

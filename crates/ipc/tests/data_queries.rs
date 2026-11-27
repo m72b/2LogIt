@@ -166,6 +166,19 @@ impl EngineApi for FakeData {
                 }],
                 truncated: false,
             }),
+            DataQuery::GameCandidates => Response::GameCandidates { items: vec![] },
+            DataQuery::Games(q) => Response::Games(twologit_ipc::model::Page {
+                items: vec![],
+                total: 0,
+                limit: q.limit,
+                offset: q.offset,
+            }),
+            DataQuery::GamesDaily(q) => Response::GamesDaily(twologit_ipc::model::GamesDaily {
+                from_ms: q.from_ms,
+                to_ms: q.to_ms,
+                rows: vec![],
+                truncated: false,
+            }),
         };
         Box::pin(async move { response })
     }

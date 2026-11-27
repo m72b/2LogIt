@@ -48,6 +48,13 @@ pub const MIGRATIONS: &[Migration] = &[
         // Only creates tables; nothing is rebuilt.
         disable_foreign_keys: false,
     },
+    Migration {
+        version: 3,
+        name: "games",
+        sql: include_str!("../migrations/0003_games.sql"),
+        // Only creates tables.
+        disable_foreign_keys: false,
+    },
 ];
 
 /// Highest schema version this build understands.

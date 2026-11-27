@@ -1,12 +1,14 @@
 import { api } from "./api.js";
 import { overview } from "./views/overview.js";
+import { games } from "./views/games.js";
+import { refreshGamesBadge } from "./nav-badge.js";
 import { totals } from "./views/totals.js";
 import { spans, spanSelection } from "./views/spans.js";
 import { subjects } from "./views/subjects.js";
 import { devices, sources, categories } from "./views/simple.js";
 import { settings } from "./views/settings.js";
 
-const views = { overview, totals, spans, subjects, devices, sources, categories, settings };
+const views = { overview, games, totals, spans, subjects, devices, sources, categories, settings };
 const container = document.getElementById("view");
 const buttons = [...document.querySelectorAll("#nav button")];
 
@@ -16,6 +18,7 @@ function show(name) {
   container.className = "";
   container.replaceChildren();
   views[name](container);
+  refreshGamesBadge();
 }
 
 for (const b of buttons) b.addEventListener("click", () => show(b.dataset.view));

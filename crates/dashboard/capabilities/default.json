@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Main window: no plugin or core permissions; only the app's own query commands and the autostart / engine start-stop commands are callable.",
+  "description": "Main window: no plugin or core permissions; only the app's own query commands the autostart / engine start-stop commands and the game-tracking commands are callable.",
   "windows": ["main"],
-  "permissions": ["allow-engine-status", "allow-db-info", "allow-list-devices", "allow-list-sources", "allow-list-categories", "allow-list-subjects", "allow-list-spans", "allow-get-span", "allow-get-totals", "allow-set-subject-excluded", "allow-get-settings", "allow-set-settings", "allow-initial-view", "allow-autostart-status", "allow-set-autostart", "allow-fix-autostart-path", "allow-start-engine", "allow-stop-engine"]
+  "permissions": ["allow-engine-status", "allow-db-info", "allow-list-devices", "allow-list-sources", "allow-list-categories", "allow-list-subjects", "allow-list-spans", "allow-get-span", "allow-get-totals", "allow-set-subject-excluded", "allow-get-settings", "allow-set-settings", "allow-initial-view", "allow-autostart-status", "allow-set-autostart", "allow-fix-autostart-path", "allow-start-engine", "allow-stop-engine", "allow-list-game-candidates", "allow-answer-game-candidate", "allow-mark-as-game", "allow-unmark-game", "allow-list-games", "allow-games-daily", "allow-get-games-settings", "allow-set-games-settings", "allow-gamelobby-status", "allow-gamelobby-sync-now", "allow-gamelobby-accept-changes"]
 }

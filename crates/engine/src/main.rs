@@ -213,8 +213,9 @@ fn run(
         }
 
         let settings = EngineSettings {
-            app_tracking: true,
             tracking: config.tracking.clone(),
+            games: config.games.clone(),
+            ..EngineSettings::default()
         };
         let engine = Engine::start_with_listener(paths.clone(), listener, settings)?;
         // Power and session notifications go to the engine while it runs.

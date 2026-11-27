@@ -179,12 +179,16 @@ mod tests {
                 "categories",
                 "correction_history",
                 "devices",
+                "game_candidates",
+                "game_executables",
+                "import_hidden",
                 "sources",
                 "span_corrections",
                 "span_tags",
                 "subject_links",
                 "subject_tags",
                 "subjects",
+                "sync_state",
                 "tags",
             ]
         );

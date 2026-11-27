@@ -4,11 +4,13 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use std::path::PathBuf;
+
 use tokio::sync::oneshot;
 use twologit_core::query::Settings;
 use twologit_core::{
-    AppPaths, Config, EndReason, ProviderContext, ProviderRegistry, SharedSink, SubjectKind,
-    TrackingConfig,
+    AppPaths, Config, EndReason, GameSource, GamesConfig, ProviderContext, ProviderRegistry,
+    SharedSink, SubjectKind, TrackingConfig,
 };
 use twologit_ipc::{
     Command, DataQuery, EngineApi, EngineStatus, ErrorCode, IpcError, IpcListener, IpcServer,
@@ -16,12 +18,15 @@ use twologit_ipc::{
 };
 use twologit_storage::{
     Clock, Database, Error as StorageError, WriterClient, WriterConfig, WriterHandle, WriterStats,
-    edits, queries,
+    edits, games as store, queries,
 };
 
-use crate::apps::{AppsControl, AppsInit, AppsProvider, SessionChange};
+use crate::apps::{AppsControl, AppsInit, AppsProvider, GamesInit, SessionChange};
 use crate::clock::SystemClock;
 use crate::error::{EngineError, Result};
+use crate::games::gamelobby::{self, GlConfig, GlControl, GlImporter};
+use crate::games::toast::Notifier;
+use crate::games::{EngineGameHooks, GamesService};
 use crate::reader::Reader;
 use crate::session_end::{SystemEvent, SystemEventHandler};
 
@@ -45,6 +50,24 @@ pub struct EngineSettings {
     pub app_tracking: bool,
     /// `[tracking]` from `config.toml`.
     pub tracking: TrackingConfig,
+    /// `[games]` from `config.toml`.
+    pub games: GamesConfig,
+    /// Which Game Lobby database the `gamelobby` import reads.
+    pub gamelobby_db: GameLobbyDb,
+    /// Show "new game detected" toasts (registers the per-user toast
+    /// identity and the `2logit:` URI on the first one).
+    pub notifications: bool,
+}
+
+/// The Game Lobby database of the import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GameLobbyDb {
+    /// `%APPDATA%\app.gamelobby.desktop\library.sqlite`.
+    Default,
+    /// Another file (tests).
+    Path(PathBuf),
+    /// No importer at all (tests that must not read the real file).
+    Disabled,
 }
 
 impl Default for EngineSettings {
@@ -52,16 +75,23 @@ impl Default for EngineSettings {
         Self {
             app_tracking: true,
             tracking: TrackingConfig::default(),
+            games: GamesConfig::default(),
+            gamelobby_db: GameLobbyDb::Default,
+            notifications: true,
         }
     }
 }
 
 impl EngineSettings {
-    /// No providers (for tests); default tracking settings.
+    /// No providers, no Game Lobby import, no toasts (for tests); default
+    /// tracking settings.
     pub fn without_tracking() -> Self {
         Self {
             app_tracking: false,
             tracking: TrackingConfig::default(),
+            games: GamesConfig::default(),
+            gamelobby_db: GameLobbyDb::Disabled,
+            notifications: false,
         }
     }
 }
@@ -80,6 +110,7 @@ struct EngineService {
     /// Current tracking settings (short lock; never held during file I/O).
     tracking: Arc<Mutex<TrackingConfig>>,
     settings_writer: SettingsWriter,
+    games: GamesService,
 }
 
 impl EngineApi for EngineService {
@@ -113,7 +144,26 @@ impl EngineApi for EngineService {
             }
             Command::SetSettings {
                 idle_threshold_secs,
-            } => self.set_settings(idle_threshold_secs),
+            } => self.set_settings(SettingsChange::IdleThreshold(idle_threshold_secs)),
+            Command::AnswerGameCandidate {
+                candidate_id,
+                answer,
+            } => self.games.answer(candidate_id, answer),
+            Command::MarkAsGame { subject_id, name } => self.games.mark(subject_id, name),
+            Command::UnmarkGame { subject_id } => self.games.unmark(subject_id),
+            Command::GetGamesSettings => {
+                let settings = self.games.settings();
+                Box::pin(async move { Response::GamesSettings(settings) })
+            }
+            Command::SetGamesSettings { source } => {
+                self.set_settings(SettingsChange::GameSource(source))
+            }
+            Command::GamelobbyStatus => {
+                let status = self.games.gamelobby_status();
+                Box::pin(async move { Response::GameLobbyStatus(status) })
+            }
+            Command::GamelobbySyncNow => self.games.gamelobby_sync(false),
+            Command::GamelobbyAcceptChanges => self.games.gamelobby_sync(true),
         }
     }
 }
@@ -175,13 +225,15 @@ impl EngineService {
 
     /// Validate, then hand the change to the settings writer (persist to
     /// config.toml atomically, then apply live).
-    fn set_settings(&self, idle_threshold_secs: u32) -> QueryFuture {
-        if let Err(e) = twologit_core::config::check_idle_threshold(idle_threshold_secs) {
-            let message = e.to_string();
-            return Box::pin(async move { Response::error(ErrorCode::BadRequest, message) });
+    fn set_settings(&self, change: SettingsChange) -> QueryFuture {
+        if let SettingsChange::IdleThreshold(secs) = change {
+            if let Err(e) = twologit_core::config::check_idle_threshold(secs) {
+                let message = e.to_string();
+                return Box::pin(async move { Response::error(ErrorCode::BadRequest, message) });
+            }
         }
         let (tx, rx) = oneshot::channel();
-        let queued = self.settings_writer.submit(idle_threshold_secs, tx);
+        let queued = self.settings_writer.submit(change, tx);
         Box::pin(async move {
             if !queued {
                 return unavailable();
@@ -191,32 +243,45 @@ impl EngineService {
     }
 }
 
-type SettingsJob = (u32, oneshot::Sender<Response>);
+/// One settings change requested over IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsChange {
+    IdleThreshold(u32),
+    GameSource(GameSource),
+}
+
+type SettingsJob = (SettingsChange, oneshot::Sender<Response>);
 
 /// One thread, started on the first settings change, that writes
 /// config.toml for every change in turn (so writes are serialised and never
 /// run on the IPC thread). The in-memory settings are updated under a short
 /// lock after the file was written; readers never wait for file I/O. The
 /// thread blocks in `recv()` between changes and ends with the engine.
-struct SettingsWriter {
-    tx: Mutex<Option<mpsc::Sender<SettingsJob>>>,
+#[derive(Clone)]
+struct LiveSettings {
     paths: AppPaths,
     tracking: Arc<Mutex<TrackingConfig>>,
+    games: Arc<Mutex<GamesConfig>>,
     apps: Option<AppsControl>,
+    gamelobby: Option<GlControl>,
+}
+
+struct SettingsWriter {
+    tx: Mutex<Option<mpsc::Sender<SettingsJob>>>,
+    live: LiveSettings,
 }
 
 impl SettingsWriter {
-    fn submit(&self, idle_threshold_secs: u32, reply: oneshot::Sender<Response>) -> bool {
+    fn submit(&self, change: SettingsChange, reply: oneshot::Sender<Response>) -> bool {
         let mut tx = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
         if tx.is_none() {
             let (job_tx, job_rx) = mpsc::channel::<SettingsJob>();
-            let (paths, tracking, apps) =
-                (self.paths.clone(), self.tracking.clone(), self.apps.clone());
+            let live = self.live.clone();
             let spawned = std::thread::Builder::new()
                 .name("2logit-settings".into())
                 .spawn(move || {
-                    for (secs, reply) in job_rx {
-                        let _ = reply.send(apply_settings(&paths, &tracking, apps.as_ref(), secs));
+                    for (change, reply) in job_rx {
+                        let _ = reply.send(apply_settings(&live, change));
                     }
                 });
             if spawned.is_err() {
@@ -225,7 +290,7 @@ impl SettingsWriter {
             *tx = Some(job_tx);
         }
         match tx.as_ref() {
-            Some(sender) if sender.send((idle_threshold_secs, reply)).is_ok() => true,
+            Some(sender) if sender.send((change, reply)).is_ok() => true,
             _ => {
                 *tx = None;
                 false
@@ -234,24 +299,33 @@ impl SettingsWriter {
     }
 }
 
-fn apply_settings(
-    paths: &AppPaths,
-    tracking: &Mutex<TrackingConfig>,
-    apps: Option<&AppsControl>,
-    idle_threshold_secs: u32,
-) -> Response {
-    let result = Config::update_file(paths, |c| {
-        c.tracking.idle_threshold_secs = idle_threshold_secs;
+fn apply_settings(live: &LiveSettings, change: SettingsChange) -> Response {
+    let result = Config::update_file(&live.paths, |c| match change {
+        SettingsChange::IdleThreshold(secs) => c.tracking.idle_threshold_secs = secs,
+        SettingsChange::GameSource(source) => c.games.source = source,
     });
     match result {
-        Ok(config) => {
-            *tracking.lock().unwrap_or_else(PoisonError::into_inner) = config.tracking.clone();
-            if let Some(apps) = apps {
-                apps.set_idle_threshold(config.tracking.idle_threshold_secs);
+        Ok(config) => match change {
+            SettingsChange::IdleThreshold(secs) => {
+                *live.tracking.lock().unwrap_or_else(PoisonError::into_inner) =
+                    config.tracking.clone();
+                if let Some(apps) = &live.apps {
+                    apps.set_idle_threshold(config.tracking.idle_threshold_secs);
+                }
+                tracing::info!(idle_threshold_secs = secs, "settings changed");
+                Response::Settings(Settings::from_config(&config))
             }
-            tracing::info!(idle_threshold_secs, "settings changed");
-            Response::Settings(Settings::from_config(&config))
-        }
+            SettingsChange::GameSource(source) => {
+                GamesService::apply_source(
+                    &live.games,
+                    live.apps.as_ref(),
+                    live.gamelobby.as_ref(),
+                    source,
+                );
+                tracing::info!(source = source.as_str(), "game source changed");
+                Response::GamesSettings(twologit_core::query::GamesSettings { source })
+            }
+        },
         Err(e) => {
             tracing::error!(error = %e, "could not save the settings");
             Response::error(
@@ -341,6 +415,8 @@ impl SystemEventHandler for SystemEvents {
 pub struct Engine {
     server: IpcServer,
     providers: ProviderRegistry,
+    /// The Game Lobby importer (stopped after the providers).
+    gamelobby: Option<GlImporter>,
     /// Single database writer; owns the read-write connection.
     writer: WriterHandle,
     /// Read-only connection for IPC queries.
@@ -376,21 +452,47 @@ impl Engine {
         let writer = WriterHandle::start(database, clock.clone(), WriterConfig::default())?;
         let reader = Reader::start(db_path, clock.clone()).map_err(EngineError::Thread)?;
 
+        // Game candidates answered while their session was still open (and
+        // closed by crash recovery since) get their corrections now.
+        let now = clock.now_ms();
+        match writer.exec_blocking(move |conn| store::reconcile_all(conn, now)) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(spans = n, "updated sessions of answered game candidates"),
+            Err(e) => tracing::warn!(error = %e, "could not update answered game candidates"),
+        }
+
+        let source = settings.games.source;
+        let scratch = paths.data_dir().join("tmp").join("gamelobby");
+        let gamelobby = start_gamelobby(&settings.gamelobby_db, source, &writer, &clock, &scratch);
+        let gamelobby_control = gamelobby.as_ref().map(GlImporter::control);
+
         let mut providers = ProviderRegistry::new();
         let mut apps = None;
         if settings.app_tracking {
-            let init = load_apps_init(&writer, &settings.tracking)?;
+            let init = load_apps_init(&writer, &settings.tracking, &settings.games)?;
             tracing::info!(
                 known = init.known.len(),
                 excluded = init.excluded.len(),
+                games = init.games.links.len(),
+                pending_candidates = init.games.pending.len(),
+                game_source = source.as_str(),
                 "application tracking enabled"
             );
-            let provider = AppsProvider::new(init);
+            let notifier = settings
+                .notifications
+                .then(|| Notifier::new(Notifier::dashboard_next_to_engine()));
+            let hooks = EngineGameHooks {
+                writer: writer.client(),
+                clock: clock.clone(),
+                notifier,
+            };
+            let provider = AppsProvider::new(init).with_game_hooks(Box::new(hooks));
             apps = Some(provider.control());
             providers.register(Box::new(provider))?;
         }
 
         let tracking = Arc::new(Mutex::new(settings.tracking.clone()));
+        let games_config = Arc::new(Mutex::new(settings.games.clone()));
         let api = Arc::new(EngineService {
             started,
             db_schema_version,
@@ -402,9 +504,21 @@ impl Engine {
             tracking: tracking.clone(),
             settings_writer: SettingsWriter {
                 tx: Mutex::new(None),
-                paths: paths.clone(),
-                tracking,
+                live: LiveSettings {
+                    paths: paths.clone(),
+                    tracking,
+                    games: games_config.clone(),
+                    apps: apps.clone(),
+                    gamelobby: gamelobby_control.clone(),
+                },
+            },
+            games: GamesService {
+                writer: writer.client(),
+                clock: clock.clone(),
                 apps: apps.clone(),
+                gamelobby: gamelobby_control,
+                config: games_config,
+                last_sync_now: Mutex::new(None),
             },
         });
         let server = IpcServer::serve(listener, api, ServerTimeouts::default());
@@ -425,6 +539,7 @@ impl Engine {
         Ok(Self {
             server,
             providers,
+            gamelobby,
             writer,
             reader,
             system_events,
@@ -468,12 +583,16 @@ impl Engine {
         let Engine {
             server,
             mut providers,
+            gamelobby,
             writer,
             reader,
             system_events,
         } = self;
         drop(system_events);
         providers.stop_all();
+        if let Some(mut gamelobby) = gamelobby {
+            gamelobby.stop();
+        }
         reader.stop();
         let stats = writer.shutdown();
         tracing::info!(
@@ -491,11 +610,23 @@ impl Engine {
 
 /// Known and excluded applications, read on the writer connection (crash
 /// recovery has already run, so every span is closed).
-fn load_apps_init(writer: &WriterHandle, tracking: &TrackingConfig) -> Result<AppsInit> {
+fn load_apps_init(
+    writer: &WriterHandle,
+    tracking: &TrackingConfig,
+    games: &GamesConfig,
+) -> Result<AppsInit> {
     let subjects = writer.exec_blocking(|conn| queries::application_subjects(conn))?;
+    let state = writer.exec_blocking(|conn| store::games_state(conn))?;
     let mut init = AppsInit {
         idle_threshold_secs: tracking.idle_threshold_secs,
         last_running_end: HashMap::new(),
+        games: GamesInit {
+            enabled: games.source == GameSource::Engine,
+            links: state.links,
+            pending: state.pending,
+            asked: state.asked,
+        },
+        extra_game_folders: games.extra_game_folders.clone(),
         ..AppsInit::default()
     };
     for subject in subjects {
@@ -510,6 +641,46 @@ fn load_apps_init(writer: &WriterHandle, tracking: &TrackingConfig) -> Result<Ap
         }
     }
     Ok(init)
+}
+
+/// Start the Game Lobby importer (its thread blocks while the import is off).
+/// A failure is logged; the engine runs without the import.
+fn start_gamelobby(
+    db: &GameLobbyDb,
+    source: GameSource,
+    writer: &WriterHandle,
+    clock: &Arc<dyn Clock>,
+    scratch_dir: &std::path::Path,
+) -> Option<GlImporter> {
+    let db_path = match db {
+        GameLobbyDb::Disabled => return None,
+        GameLobbyDb::Path(p) => p.clone(),
+        GameLobbyDb::Default => gamelobby::default_db_path()?,
+    };
+    let initial = writer
+        .exec_blocking(|conn| store::load_sync_state(conn, gamelobby::SOURCE_ID))
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not read the Game Lobby sync state");
+            None
+        });
+    let config = GlConfig {
+        db_path,
+        active: source == GameSource::Gamelobby,
+        writer: writer.client(),
+        clock: clock.clone(),
+        tz_at: crate::clock::tz_offset_at,
+        initial,
+        debounce: gamelobby::DEBOUNCE,
+        scratch_dir: scratch_dir.to_path_buf(),
+        gamelobby_running: gamelobby::gamelobby_process_running,
+    };
+    match GlImporter::start(config) {
+        Ok(importer) => Some(importer),
+        Err(e) => {
+            tracing::error!(error = %e, "could not start the Game Lobby importer");
+            None
+        }
+    }
 }
 
 /// Claim the engine pipe, logging clearly if another process owns it.

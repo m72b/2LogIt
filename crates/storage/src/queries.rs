@@ -45,7 +45,10 @@ fn parse_json(column: &'static str, value: Option<String>) -> Result<Option<Valu
 
 /// Run `f` inside one read transaction (one WAL snapshot), unless the
 /// caller already has a transaction open.
-fn snapshot<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+pub(crate) fn snapshot<T>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
     if !conn.is_autocommit() {
         return f(conn);
     }
@@ -58,7 +61,7 @@ fn snapshot<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> R
     Ok(value)
 }
 
-fn offset_param(offset: u64) -> Result<i64> {
+pub(crate) fn offset_param(offset: u64) -> Result<i64> {
     i64::try_from(offset).map_err(|_| ValidationError::new("offset", "too large").into())
 }
 
@@ -238,7 +241,7 @@ fn subject_record(raw: RawSubject) -> Result<SubjectRecord> {
 }
 
 /// Escape `%`, `_` and `\` for `LIKE ... ESCAPE '\'`.
-fn like_pattern(search: &str) -> String {
+pub(crate) fn like_pattern(search: &str) -> String {
     let mut p = String::with_capacity(search.len() + 2);
     p.push('%');
     for c in search.chars() {
@@ -815,7 +818,7 @@ fn finish_group(
 }
 
 /// Merge overlapping or touching intervals; result is sorted and disjoint.
-fn union(mut v: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+pub(crate) fn union(mut v: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
     v.sort_unstable();
     let mut out: Vec<(i64, i64)> = Vec::with_capacity(v.len());
     for (s, e) in v {
@@ -827,12 +830,12 @@ fn union(mut v: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
     out
 }
 
-fn length(v: &[(i64, i64)]) -> i64 {
+pub(crate) fn length(v: &[(i64, i64)]) -> i64 {
     v.iter().map(|(s, e)| e - s).sum()
 }
 
 /// Total overlap of two sorted, disjoint interval lists.
-fn intersection_length(a: &[(i64, i64)], b: &[(i64, i64)]) -> i64 {
+pub(crate) fn intersection_length(a: &[(i64, i64)], b: &[(i64, i64)]) -> i64 {
     let (mut i, mut j, mut total) = (0, 0, 0);
     while i < a.len() && j < b.len() {
         let start = a[i].0.max(b[j].0);

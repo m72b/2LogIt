@@ -137,3 +137,25 @@ pre.json { margin: 0.2rem 0 0; padding: 0.5rem; background: var(--bg); border-ra
 .confirm-box .empty-title { color: var(--warn); }
 button.danger { background: #8a2f2a; border-color: #b4403a; color: #fff; }
 .error-box .toolbar { margin-top: 0.6rem; }
+
+/* Games */
+nav button .count { display: inline-block; min-width: 1.3rem; padding: 0 0.35rem; margin-left: 0.2rem; border-radius: 999px; background: var(--accent); color: #fff; font-size: 0.72rem; line-height: 1.4; text-align: center; }
+nav button .count[hidden] { display: none; }
+.view-head h1 + .muted { margin-left: 0.6rem; }
+.panel { margin: 0 0 1.2rem; padding: 0.8rem 1rem 1rem; border: 1px solid #2f4a7d; background: #18202f; border-radius: 10px; }
+.panel h2 { margin-top: 0.1rem; }
+.cand { display: grid; gap: 0.5rem; padding: 0.7rem 0.9rem; margin-top: 0.6rem; border: 1px solid var(--line); background: var(--panel); border-radius: 8px; }
+.cand-head { display: flex; flex-wrap: wrap; gap: 0.3rem 0.9rem; align-items: baseline; }
+.cand-head .exe { font-weight: 600; }
+.cand-facts { display: flex; flex-wrap: wrap; gap: 0.2rem 1.4rem; color: var(--muted); font-size: 0.85rem; }
+.cand-actions { display: flex; flex-wrap: wrap; gap: 0.5rem 0.7rem; align-items: flex-end; }
+.cand-actions input[type="text"] { min-width: 14rem; }
+.cand-actions select { max-width: 16rem; }
+.confirm-box .toolbar { margin-top: 0.6rem; }
+.section-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.3rem 1rem; }
+.section-head h2 { margin-right: 0.4rem; }
+.good-text { color: var(--ok); }
+.radio-row { display: flex; gap: 0.6rem; align-items: flex-start; padding: 0.5rem 0.7rem; margin: 0.4rem 0; max-width: 40rem; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); cursor: pointer; }
+.radio-row.chosen { border-color: var(--accent); }
+.radio-row input { margin-top: 0.2rem; }
+.radio-row p { margin: 0.1rem 0 0; }

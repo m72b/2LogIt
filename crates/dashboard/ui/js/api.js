@@ -21,6 +21,17 @@ export const api = {
   fixAutostartPath: () => invoke("fix_autostart_path"),
   startEngine: () => invoke("start_engine"),
   stopEngine: () => invoke("stop_engine"),
+  gameCandidates: () => invoke("list_game_candidates"),
+  answerGameCandidate: (candidateId, answer) => invoke("answer_game_candidate", { candidateId, answer }),
+  markAsGame: (subjectId, name) => invoke("mark_as_game", { subjectId, name: name || null }),
+  unmarkGame: (subjectId) => invoke("unmark_game", { subjectId }),
+  games: (query) => invoke("list_games", { query }),
+  gamesDaily: (query) => invoke("games_daily", { query }),
+  gamesSettings: () => invoke("get_games_settings"),
+  setGamesSource: (source) => invoke("set_games_settings", { settings: { source } }),
+  gamelobbyStatus: () => invoke("gamelobby_status"),
+  gamelobbySyncNow: () => invoke("gamelobby_sync_now"),
+  gamelobbyAcceptChanges: () => invoke("gamelobby_accept_changes"),
 };
 
 /** Human-readable explanation for a command error `{code, message}`. */
@@ -62,6 +73,10 @@ export function describeError(err) {
       return { title: "Result too large", text: "Narrow the filters and try again. " + message };
     case "not_found":
       return { title: "Not found", text: message };
+    case "conflict":
+      return { title: "Already answered", text: "This was already changed or answered elsewhere. The list has been refreshed. " + message };
+    case "bad_request":
+      return { title: "Not accepted", text: message };
     case "timeout":
       return { title: "Engine did not answer", text: message };
     default:
