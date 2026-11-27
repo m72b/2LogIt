@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-plex-pin-poll"
+description = "Enables the plex_pin_poll command without any pre-configured scope."
+commands.allow = ["plex_pin_poll"]
+
+[[permission]]
+identifier = "deny-plex-pin-poll"
+description = "Denies the plex_pin_poll command without any pre-configured scope."
+commands.deny = ["plex_pin_poll"]

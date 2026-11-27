@@ -166,3 +166,16 @@ tr.detail-row .table-wrap { margin-bottom: 0.2rem; }
 .inline[hidden] { display: none; }
 .settings-block { margin: 0.4rem 0; max-width: 40rem; }
 .field-error { color: var(--err); margin: 0.2rem 0; }
+
+/* Media servers and Stremio (Settings) */
+.settings-block.wide { max-width: 56rem; }
+.server-card { margin: 0.6rem 0; padding: 0.7rem 0.9rem; border: 1px solid var(--line); background: var(--panel); border-radius: 8px; }
+.server-card .toolbar { margin-top: 0.6rem; }
+.form-box { margin: 0.6rem 0; padding: 0.6rem 0.9rem; border: 1px solid var(--line); border-radius: 8px; }
+.form-box .toolbar { margin: 0.4rem 0; }
+.field.grow { flex: 1 1 16rem; }
+.field.grow input { width: 100%; }
+.pin-code { font-size: 1.6rem; letter-spacing: 0.15em; margin: 0.3rem 0; }
+.addon-url { align-items: center; }
+.addon-url code { padding: 0.3rem 0.6rem; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; user-select: all; }
+ol.steps { margin: 0.4rem 0; padding-left: 1.4rem; }

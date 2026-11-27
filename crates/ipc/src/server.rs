@@ -277,6 +277,11 @@ async fn dispatch(api: &dyn EngineApi, request: Request) -> (Response, bool) {
             false,
         ),
         other => {
+            let limit = if other.is_network() {
+                crate::protocol::NETWORK_REQUEST_TIMEOUT
+            } else {
+                QUERY_TIMEOUT
+            };
             let future = if let Some(query) = DataQuery::from_request(&other) {
                 api.query(query)
             } else if let Some(command) = Command::from_request(&other) {
@@ -287,7 +292,7 @@ async fn dispatch(api: &dyn EngineApi, request: Request) -> (Response, bool) {
                     false,
                 );
             };
-            match timeout(QUERY_TIMEOUT, future).await {
+            match timeout(limit, future).await {
                 Ok(response) => (response, false),
                 Err(_) => (
                     error_response(ErrorCode::Unavailable, "the request timed out"),

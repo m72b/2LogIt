@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use rusqlite::{Connection, params};
 use twologit_core::query::{
     MAX_MEDIA_DAY_ROWS, MediaDaily, MediaDailyQuery, MediaDayRow, MediaSessionRecord,
-    MediaSessionsQuery, MediaType, Page, check_limit,
+    MediaSessionsQuery, MediaType, Page, check_limit, service_of,
 };
 use twologit_core::{Confidence, EndReason, SubjectKind, UtcMillis, ValidationError};
 
@@ -60,6 +60,7 @@ struct MediaSpan {
     group_kind: SubjectKind,
     group_name: String,
     app: Option<String>,
+    device: Option<String>,
     meta: Option<String>,
     confidence: String,
     end_reason: Option<String>,
@@ -88,7 +89,8 @@ fn media_spans(
                 s.id, s.kind, coalesce(s.user_name, s.detected_name),
                 p.id, p.kind, coalesce(p.user_name, p.detected_name),
                 json_extract(a.provider_metadata, '$.media_app'),
-                a.provider_metadata, e.confidence, e.end_reason
+                a.provider_metadata, e.confidence, e.end_reason,
+                json_extract(a.provider_metadata, '$.media_device')
          FROM activity_effective AS e
          JOIN activity_spans AS a ON a.id = e.id
          JOIN subjects AS s ON s.id = e.subject_id
@@ -124,6 +126,7 @@ fn media_spans(
                 r.get::<_, Option<String>>(13)?,
                 r.get::<_, String>(14)?,
                 r.get::<_, Option<String>>(15)?,
+                r.get::<_, Option<String>>(16)?,
             ),
         ))
     })?;
@@ -132,7 +135,7 @@ fn media_spans(
         let (
             (span_id, source, start, end, tz_min, open),
             (item_id, item_kind, item_name, group_id, group_kind, group_name),
-            (app, meta, confidence, end_reason),
+            (app, meta, confidence, end_reason, device),
         ) = row?;
         if end <= start {
             continue;
@@ -156,6 +159,7 @@ fn media_spans(
             group_kind,
             group_name,
             app,
+            device,
             meta,
             confidence,
             end_reason,
@@ -201,6 +205,7 @@ struct Cell {
     items: BTreeSet<i64>,
     sources: BTreeSet<String>,
     apps: BTreeSet<String>,
+    devices: BTreeSet<String>,
 }
 
 fn media_daily_in(conn: &Connection, q: &MediaDailyQuery, now: UtcMillis) -> Result<MediaDaily> {
@@ -235,6 +240,9 @@ fn media_daily_in(conn: &Connection, q: &MediaDailyQuery, now: UtcMillis) -> Res
             if let Some(app) = &span.app {
                 cell.apps.insert(app.clone());
             }
+            if let Some(device) = &span.device {
+                cell.devices.insert(device.clone());
+            }
         }
     }
     let mut rows = Vec::with_capacity(cells.len());
@@ -250,8 +258,16 @@ fn media_daily_in(conn: &Connection, q: &MediaDailyQuery, now: UtcMillis) -> Res
             total_ms: length(&merged),
             session_count: merged.len() as u64,
             item_count: cell.items.len() as u64,
+            services: cell
+                .sources
+                .iter()
+                .map(|s| service_of(s).to_owned())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
             sources: cell.sources.into_iter().collect(),
             apps: cell.apps.into_iter().collect(),
+            devices: cell.devices.into_iter().collect(),
         });
     }
     rows.sort_by(|a, b| {
@@ -301,7 +317,7 @@ fn media_sessions_in(
             let num = |key: &str| meta.as_ref().and_then(|m| m.get(key)?.as_u64());
             Ok(MediaSessionRecord {
                 span_id: s.span_id,
-                source_id: s.source,
+                source_id: s.source.clone(),
                 item_subject_id: s.item_id,
                 item_kind: s.item_kind,
                 item_name: s.item_name,
@@ -314,6 +330,8 @@ fn media_sessions_in(
                 year: num("release_year"),
                 track_number: num("track_number"),
                 media_app: s.app,
+                service: service_of(&s.source).to_owned(),
+                device: s.device,
                 start_utc_ms: s.start,
                 end_utc_ms: (!s.open).then_some(s.end),
                 start_tz_offset_min: i16::try_from(s.tz_min).map_err(|_| {

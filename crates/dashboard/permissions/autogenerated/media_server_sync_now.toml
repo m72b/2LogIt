@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-media-server-sync-now"
+description = "Enables the media_server_sync_now command without any pre-configured scope."
+commands.allow = ["media_server_sync_now"]
+
+[[permission]]
+identifier = "deny-media-server-sync-now"
+description = "Denies the media_server_sync_now command without any pre-configured scope."
+commands.deny = ["media_server_sync_now"]

@@ -11,6 +11,7 @@ pub mod metadata;
 pub mod paths;
 pub mod provider;
 pub mod query;
+pub mod secret;
 
 pub use activity::{
     ActivityKind, Confidence, DeviceHint, DeviceKind, EndReason, SourceId, SourceKind, SpanKey,

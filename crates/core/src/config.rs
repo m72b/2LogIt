@@ -37,6 +37,48 @@ pub struct Config {
     pub tracking: TrackingConfig,
     pub games: GamesConfig,
     pub media: MediaConfig,
+    pub stremio: StremioConfig,
+}
+
+/// Default port of the Stremio addon listener (127.0.0.1 only).
+pub const DEFAULT_STREMIO_PORT: u16 = 47710;
+
+/// `[stremio]`: the local Stremio addon (Feature 7b). Changes apply live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StremioConfig {
+    /// Run the addon listener on `127.0.0.1:<port>` while the engine runs.
+    /// Off until the user turns it on.
+    pub enabled: bool,
+    /// 1024..=65535.
+    pub port: u16,
+    /// Look titles up through Stremio's Cinemeta service (sends only the
+    /// IMDb id). Off until the user turns it on.
+    pub cinemeta: bool,
+}
+
+impl Default for StremioConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_STREMIO_PORT,
+            cinemeta: false,
+        }
+    }
+}
+
+impl StremioConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !MPC_WEB_PORT_RANGE.contains(&self.port) {
+            return Err(Error::InvalidConfig(format!(
+                "stremio.port must be between {} and {}, got {}",
+                MPC_WEB_PORT_RANGE.start(),
+                MPC_WEB_PORT_RANGE.end(),
+                self.port
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Default port of MPC-HC's / MPC-BE's local web interface.
@@ -226,6 +268,7 @@ impl Config {
         self.tracking.validate()?;
         self.games.validate()?;
         self.media.validate()?;
+        self.stremio.validate()?;
         Ok(())
     }
 

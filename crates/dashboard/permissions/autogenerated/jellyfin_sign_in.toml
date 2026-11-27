@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-jellyfin-sign-in"
+description = "Enables the jellyfin_sign_in command without any pre-configured scope."
+commands.allow = ["jellyfin_sign_in"]
+
+[[permission]]
+identifier = "deny-jellyfin-sign-in"
+description = "Denies the jellyfin_sign_in command without any pre-configured scope."
+commands.deny = ["jellyfin_sign_in"]

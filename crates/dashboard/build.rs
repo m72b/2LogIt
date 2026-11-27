@@ -39,6 +39,21 @@ fn main() {
             "get_media_settings",
             "set_media_settings",
             "media_status",
+            "list_media_servers",
+            "add_media_server",
+            "remove_media_server",
+            "set_media_server_enabled",
+            "test_media_server",
+            "jellyfin_sign_in",
+            "plex_pin_start",
+            "plex_pin_poll",
+            "plex_set_token",
+            "media_server_sync_now",
+            "media_server_accept_changes",
+            "media_server_status",
+            "get_stremio_settings",
+            "set_stremio_settings",
+            "stremio_status",
         ]));
     tauri_build::try_build(attributes).expect("failed to run tauri-build");
 }

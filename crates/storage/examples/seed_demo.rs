@@ -267,6 +267,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             metadata: None,
         }));
     }
+    // Playback reported by media servers (service = first part of the source id).
+    for (id, kind, name) in [
+        ("plex.1", SourceKind::LocalObserver, "Demo Plex (live)"),
+        (
+            "jellyfin.2.history",
+            SourceKind::ExternalImport,
+            "Demo Jellyfin (history)",
+        ),
+    ] {
+        sink.emit(ProviderEvent::RegisterSource {
+            id: SourceId::new(id)?,
+            kind,
+            display_name: name.into(),
+        });
+    }
+    let server_meta = |device: &str| {
+        ProviderMetadata::new()
+            .with(MetaKey::MediaDevice, device)
+            .ok()
+    };
+    {
+        let key = SpanKey::new(SourceId::new("plex.1")?, 1);
+        let mut s = SpanStart::observed(
+            key.clone(),
+            episode(2, 3),
+            ActivityKind::MediaPlayback,
+            base - 90 * MIN,
+            0,
+        );
+        s.metadata = server_meta("Living room TV");
+        sink.emit(ProviderEvent::SpanStarted(s));
+        sink.emit(ProviderEvent::SpanEnded {
+            key,
+            at_ms: base - 48 * MIN,
+            tz_offset_min: 0,
+            reason: EndReason::Exited,
+        });
+    }
+    sink.emit(ProviderEvent::SpanImported(ImportedSpan {
+        source: SourceId::new("jellyfin.2.history")?,
+        external_id: "jf-play-1".into(),
+        subject: SubjectRef::new(SubjectKind::Movie, "demo movie|1999", "The Demo Movie"),
+        kind: ActivityKind::MediaPlayback,
+        start_ms: base - 2 * 24 * 60 * MIN,
+        end_ms: base - 2 * 24 * 60 * MIN + 110 * MIN,
+        start_tz_offset_min: 0,
+        end_tz_offset_min: 0,
+        tracking: TrackingMethod::ImportedExact,
+        confidence: Confidence::Exact,
+        device: DeviceHint::Local,
+        metadata: server_meta("Bedroom projector"),
+    }));
     writer.flush_blocking()?;
 
     // A user correction, a tag and an excluded subject.

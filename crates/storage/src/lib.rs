@@ -13,6 +13,7 @@ pub mod game_queries;
 pub mod games;
 pub mod imports;
 pub mod media_queries;
+pub mod media_servers;
 pub mod meta;
 pub mod migrations;
 pub mod queries;

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-add-media-server"
+description = "Enables the add_media_server command without any pre-configured scope."
+commands.allow = ["add_media_server"]
+
+[[permission]]
+identifier = "deny-add-media-server"
+description = "Denies the add_media_server command without any pre-configured scope."
+commands.deny = ["add_media_server"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-media-server-status"
+description = "Enables the media_server_status command without any pre-configured scope."
+commands.allow = ["media_server_status"]
+
+[[permission]]
+identifier = "deny-media-server-status"
+description = "Denies the media_server_status command without any pre-configured scope."
+commands.deny = ["media_server_status"]

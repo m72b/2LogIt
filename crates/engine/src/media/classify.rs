@@ -214,7 +214,7 @@ fn put(meta: &mut ProviderMetadata, key: MetaKey, value: Option<u64>) {
     }
 }
 
-fn video_item(title: &str, length_ms: Option<u64>) -> Option<MediaItem> {
+pub(crate) fn video_item(title: &str, length_ms: Option<u64>) -> Option<MediaItem> {
     let name = clean(title);
     if name.is_empty() {
         return None;
@@ -230,7 +230,7 @@ fn video_item(title: &str, length_ms: Option<u64>) -> Option<MediaItem> {
     })
 }
 
-fn episode_item(
+pub(crate) fn episode_item(
     show: &str,
     season: Option<u32>,
     episode: u32,
@@ -283,7 +283,11 @@ fn episode_item(
     })
 }
 
-fn movie_item(title: &str, year: Option<u16>, length_ms: Option<u64>) -> Option<MediaItem> {
+pub(crate) fn movie_item(
+    title: &str,
+    year: Option<u16>,
+    length_ms: Option<u64>,
+) -> Option<MediaItem> {
     let title = clean(title);
     if title.is_empty() {
         return None;
@@ -304,7 +308,7 @@ fn movie_item(title: &str, year: Option<u16>, length_ms: Option<u64>) -> Option<
     })
 }
 
-fn music_item(
+pub(crate) fn music_item(
     title: &str,
     artist: &str,
     track_number: Option<u32>,

@@ -615,7 +615,7 @@ pub fn snapshot_items(
         .iter()
         .map(|s| MirrorItem {
             external_id: format!("{}:{}:{}", s.id, s.started, s.ended),
-            subject: game_subject(&s.game_id, s.title.as_deref()),
+            subject: std::sync::Arc::new(game_subject(&s.game_id, s.title.as_deref())),
             kind: ActivityKind::GameSession,
             start_ms: s.started,
             end_ms: s.ended,
@@ -627,6 +627,7 @@ pub fn snapshot_items(
             } else {
                 Confidence::Exact
             },
+            metadata: None,
         })
         .collect()
 }

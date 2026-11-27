@@ -17,6 +17,10 @@ use twologit_ipc::model::{
     Settings, SourceRecord, SpanDetail, SpanQuery, SpanRecord, SubjectQuery, SubjectRecord, Totals,
     TotalsQuery,
 };
+use twologit_ipc::model::{
+    MediaServerKind, MediaServerRecord, MediaServerTest, PlexPin, PlexPinStatus, SecretString,
+    StremioSettings, StremioStatus,
+};
 use twologit_ipc::{Client, EngineStatus, ErrorCode, IpcError};
 
 /// Error shape returned to the page: a stable `code` to branch on and a
@@ -248,6 +252,153 @@ async fn media_status() -> CmdResult<MediaStatus> {
     Ok(client.media_status().await?)
 }
 
+// ---- media servers (protocol 6) ----
+
+#[tauri::command]
+async fn list_media_servers() -> CmdResult<Vec<MediaServerRecord>> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.media_servers().await?)
+}
+
+/// Add a Jellyfin or Plex server by address (`https` anywhere, `http` only
+/// on this PC / the local network; checked by the engine).
+#[tauri::command]
+async fn add_media_server(
+    kind: MediaServerKind,
+    base_url: String,
+    display_name: Option<String>,
+) -> CmdResult<MediaServerRecord> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client
+        .add_media_server(kind, base_url, display_name)
+        .await?)
+}
+
+/// Remove a server (its recorded playback stays); returns the remaining list.
+#[tauri::command]
+async fn remove_media_server(server_id: i64) -> CmdResult<Vec<MediaServerRecord>> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.remove_media_server(server_id).await?)
+}
+
+#[tauri::command]
+async fn set_media_server_enabled(server_id: i64, enabled: bool) -> CmdResult<MediaServerRecord> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.set_media_server_enabled(server_id, enabled).await?)
+}
+
+#[tauri::command]
+async fn test_media_server(server_id: i64) -> CmdResult<MediaServerTest> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.test_media_server(server_id).await?)
+}
+
+/// The password goes to the engine once (zeroed after use) and is never stored.
+#[tauri::command]
+async fn jellyfin_sign_in(
+    server_id: i64,
+    username: String,
+    password: SecretString,
+) -> CmdResult<MediaServerRecord> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client
+        .jellyfin_sign_in(server_id, username, password)
+        .await?)
+}
+
+/// The only page the dashboard opens for Plex: its PIN confirmation page.
+const PLEX_AUTH_PREFIX: &str = "https://app.plex.tv/auth#?";
+
+/// Whether `url` is a Plex PIN page we may hand to the browser: the fixed
+/// prefix, then only query characters (no spaces, quotes or controls).
+fn is_plex_auth_url(url: &str) -> bool {
+    url.len() <= 512
+        && url.starts_with(PLEX_AUTH_PREFIX)
+        && url[PLEX_AUTH_PREFIX.len()..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~%&=".contains(&b))
+}
+
+fn open_in_browser(url: &str) -> bool {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{HSTRING, w};
+    let url = HSTRING::from(url);
+    // SAFETY: valid, NUL-terminated wide strings for the duration of the call.
+    let result = unsafe { ShellExecuteW(None, w!("open"), &url, None, None, SW_SHOWNORMAL) };
+    // ShellExecuteW returns a value > 32 on success.
+    result.0 as usize > 32
+}
+
+/// Plex sign-in, step 1: create a PIN (engine, plex.tv) and open plex.tv's
+/// confirmation page in the default browser. The page then polls
+/// `plex_pin_poll` every 2 s. The URL comes from the engine and is checked
+/// against the fixed Plex prefix; nothing from the page is opened.
+#[tauri::command]
+async fn plex_pin_start(server_id: i64) -> CmdResult<PlexPin> {
+    let mut client = Client::connect_current_user().await?;
+    let pin = client.plex_pin_start(server_id).await?;
+    if !is_plex_auth_url(&pin.auth_url) || !open_in_browser(&pin.auth_url) {
+        return Err(CommandError {
+            code: "browser_error",
+            message: "the Plex sign-in page could not be opened in the browser".into(),
+        });
+    }
+    Ok(pin)
+}
+
+#[tauri::command]
+async fn plex_pin_poll(server_id: i64, pin_id: i64) -> CmdResult<PlexPinStatus> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.plex_pin_poll(server_id, pin_id).await?)
+}
+
+/// Fallback sign-in with a pasted Plex token (sent once, stored encrypted by
+/// the engine).
+#[tauri::command]
+async fn plex_set_token(server_id: i64, token: SecretString) -> CmdResult<MediaServerRecord> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.plex_set_token(server_id, token).await?)
+}
+
+#[tauri::command]
+async fn media_server_sync_now(server_id: i64) -> CmdResult<MediaServerRecord> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.media_server_sync_now(server_id).await?)
+}
+
+/// Apply a history sync the mass-change guard held back.
+#[tauri::command]
+async fn media_server_accept_changes(server_id: i64) -> CmdResult<MediaServerRecord> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.media_server_accept_changes(server_id).await?)
+}
+
+#[tauri::command]
+async fn media_server_status(server_id: i64) -> CmdResult<MediaServerRecord> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.media_server_status(server_id).await?)
+}
+
+#[tauri::command]
+async fn get_stremio_settings() -> CmdResult<StremioSettings> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.stremio_settings().await?)
+}
+
+/// All three fields; a port outside 1024..=65535 is `bad_request`.
+#[tauri::command]
+async fn set_stremio_settings(settings: StremioSettings) -> CmdResult<StremioSettings> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.set_stremio_settings(settings).await?)
+}
+
+#[tauri::command]
+async fn stremio_status() -> CmdResult<StremioStatus> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.stremio_status().await?)
+}
+
 impl From<AutostartError> for CommandError {
     fn from(e: AutostartError) -> Self {
         Self {
@@ -410,6 +561,21 @@ fn main() {
             get_media_settings,
             set_media_settings,
             media_status,
+            list_media_servers,
+            add_media_server,
+            remove_media_server,
+            set_media_server_enabled,
+            test_media_server,
+            jellyfin_sign_in,
+            plex_pin_start,
+            plex_pin_poll,
+            plex_set_token,
+            media_server_sync_now,
+            media_server_accept_changes,
+            media_server_status,
+            get_stremio_settings,
+            set_stremio_settings,
+            stremio_status,
             initial_view
         ])
         .run(tauri::generate_context!())
@@ -418,7 +584,24 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_view, uri_view};
+    use super::{is_plex_auth_url, parse_view, uri_view};
+
+    #[test]
+    fn only_plex_pin_pages_are_opened() {
+        assert!(is_plex_auth_url(
+            "https://app.plex.tv/auth#?clientID=2logit-ab12&code=XYZ9&context%5Bdevice%5D%5Bproduct%5D=2LogIt"
+        ));
+        for bad in [
+            "https://app.plex.tv.evil.example/auth#?code=1",
+            "http://app.plex.tv/auth#?code=1",
+            "https://app.plex.tv/auth#?code=1 calc.exe",
+            "https://app.plex.tv/auth#?code=\"x\"",
+            "file:///C:/Windows/System32/calc.exe",
+            "https://app.plex.tv/other",
+        ] {
+            assert!(!is_plex_auth_url(bad), "{bad}");
+        }
+    }
 
     fn from_arg(a: &str) -> Option<String> {
         uri_view(a).and_then(|v| parse_view(&v))

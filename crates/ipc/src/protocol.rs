@@ -110,20 +110,78 @@
 //!     error), sessions / player processes seen, MPC web reachability and
 //!     what plays now (`now_playing`: detection, app, media_type, name,
 //!     playing, counted, played_ms).
+//! * 6: media servers (Feature 7b, ADR 0006). Records (`MediaServerKind`,
+//!   `MediaServerRecord`, `ServerConnection`, `HistoryAvailability`,
+//!   `MediaServerSyncCounts`, `MediaServerTest`, `PlexPin`,
+//!   `PlexPinState`, `PlexPinStatus`, `StremioSettings`,
+//!   `StremioStatus`) are in `twologit_core::query` with field docs.
+//!   Changed records: `MediaDayRow` gained `services` (`windows` |
+//!   `jellyfin` | `plex` | `stremio`) and `devices`;
+//!   `MediaSessionRecord` gained `service` and `device`;
+//!   `MediaNowPlaying` gained `device` (detection can now also be
+//!   `jellyfin` / `plex` / `stremio`). New sources: `jellyfin.<id>` /
+//!   `plex.<id>` (live), `jellyfin.<id>.history` / `plex.<id>.history`
+//!   (imported), `stremio`. No response ever contains a token or password.
+//!   All are engine commands (30 s timeout for network requests; errors:
+//!   `not_found` unknown server, `bad_request` invalid input / address
+//!   not allowed / credentials refused, `conflict` (another account on
+//!   that server, too many servers), `unavailable` (server unreachable),
+//!   `internal`).
+//!
+//!   - `{"type":"list_media_servers"}` -> `{"type":"media_servers",
+//!     "items":[MediaServerRecord...]}`.
+//!   - `{"type":"add_media_server","kind":"jellyfin"|"plex",
+//!     "base_url":"192.168.1.5:8096","display_name":"Living room"}`
+//!     (name optional) -> `{"type":"media_server", ...MediaServerRecord}`.
+//!     The address is checked (`https` anywhere, `http` only on this PC /
+//!     the local network) and normalised; nothing is contacted.
+//!   - `{"type":"remove_media_server","server_id":1}` -> `media_servers`
+//!     (the remaining list). Recorded playback stays.
+//!   - `{"type":"set_media_server_enabled","server_id":1,"enabled":false}`
+//!     -> `media_server`.
+//!   - `{"type":"test_media_server","server_id":1}` -> `{"type":
+//!     "media_server_test","reachable":true,"server_name":..,"version":..,
+//!     "tls":false,"error":null}` (unauthenticated identity request).
+//!   - `{"type":"jellyfin_sign_in","server_id":1,"username":"me",
+//!     "password":"..."}` -> `media_server` (signed in, connecting). The
+//!     password is used for this one request and never stored.
+//!   - Plex sign-in, driven by the UI: (1) `{"type":"plex_pin_start",
+//!     "server_id":2}` -> `{"type":"plex_pin","server_id":2,"pin_id":..,
+//!     "code":"ABCD","auth_url":"https://app.plex.tv/auth#?...",
+//!     "expires_utc_ms":..}`; (2) the dashboard opens `auth_url` in the
+//!     browser (its `plex_pin_start` command does that itself); (3) poll
+//!     `{"type":"plex_pin_poll","server_id":2,"pin_id":..}` every 2 s ->
+//!     `{"type":"plex_pin_status","state":"waiting"|"granted"|"expired"|
+//!     "failed","message":..,"server":MediaServerRecord|null}` until it is
+//!     not `waiting`. Fallback: `{"type":"plex_set_token","server_id":2,
+//!     "token":"..."}` -> `media_server`.
+//!   - `{"type":"media_server_sync_now","server_id":1}` and
+//!     `{"type":"media_server_accept_changes","server_id":1}` ->
+//!     `media_server` after at most 3 s (`syncing` true if still running).
+//!   - `{"type":"media_server_status","server_id":1}` -> `media_server`.
+//!   - `{"type":"get_stremio_settings"}` / `{"type":"set_stremio_settings",
+//!     "enabled":true,"port":47710,"cinemeta":false}` -> `{"type":
+//!     "stremio_settings", ...StremioSettings}` (`[stremio]` in config.toml,
+//!     applied live; `bad_request` for a port outside 1024..=65535).
+//!   - `{"type":"stremio_status"}` -> `{"type":"stremio_status",
+//!     ...StremioStatus}` (listening, addon_url to install in Stremio, error,
+//!     event counters).
 
 use serde::{Deserialize, Serialize};
 use twologit_core::GameSource;
 use twologit_core::query::{
     CandidateAnswer, CategoryRecord, DbInfo, DeviceRecord, GameCandidateRecord, GameLobbyStatus,
     GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, MediaDaily,
-    MediaDailyQuery, MediaSessionRecord, MediaSessionsQuery, MediaSettings, MediaStatus, Page,
-    Settings, SourceRecord, SpanDetail, SpanQuery, SpanRecord, SubjectQuery, SubjectRecord, Totals,
-    TotalsQuery,
+    MediaDailyQuery, MediaServerKind, MediaServerRecord, MediaServerTest, MediaSessionRecord,
+    MediaSessionsQuery, MediaSettings, MediaStatus, Page, PlexPin, PlexPinStatus, Settings,
+    SourceRecord, SpanDetail, SpanQuery, SpanRecord, StremioSettings, StremioStatus, SubjectQuery,
+    SubjectRecord, Totals, TotalsQuery,
 };
+use twologit_core::secret::SecretString;
 
 /// Bump on any incompatible change to the messages below or to the records
 /// in `twologit_core::query`.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -219,6 +277,136 @@ pub enum Request {
     SetMediaSettings(MediaSettings),
     /// -> [`Response::MediaStatus`]
     MediaStatus,
+
+    // ---- media servers (protocol 6) ----
+    /// -> [`Response::MediaServers`]
+    ListMediaServers,
+    /// -> [`Response::MediaServer`]
+    AddMediaServer {
+        kind: MediaServerKind,
+        base_url: String,
+        #[serde(default)]
+        display_name: Option<String>,
+    },
+    /// -> [`Response::MediaServers`]
+    RemoveMediaServer {
+        server_id: i64,
+    },
+    /// -> [`Response::MediaServer`]
+    SetMediaServerEnabled {
+        server_id: i64,
+        enabled: bool,
+    },
+    /// -> [`Response::MediaServerTest`]
+    TestMediaServer {
+        server_id: i64,
+    },
+    /// -> [`Response::MediaServer`]
+    JellyfinSignIn {
+        server_id: i64,
+        username: String,
+        password: SecretString,
+    },
+    /// -> [`Response::PlexPin`]
+    PlexPinStart {
+        server_id: i64,
+    },
+    /// -> [`Response::PlexPinStatus`]
+    PlexPinPoll {
+        server_id: i64,
+        pin_id: i64,
+    },
+    /// -> [`Response::MediaServer`]
+    PlexSetToken {
+        server_id: i64,
+        token: SecretString,
+    },
+    /// -> [`Response::MediaServer`]
+    MediaServerSyncNow {
+        server_id: i64,
+    },
+    /// -> [`Response::MediaServer`]
+    MediaServerAcceptChanges {
+        server_id: i64,
+    },
+    /// -> [`Response::MediaServer`]
+    MediaServerStatus {
+        server_id: i64,
+    },
+    /// -> [`Response::StremioSettings`]
+    GetStremioSettings,
+    /// -> [`Response::StremioSettings`]. Fields of [`StremioSettings`] are inline.
+    SetStremioSettings(StremioSettings),
+    /// -> [`Response::StremioStatus`]
+    StremioStatus,
+}
+
+impl Request {
+    /// Requests that contact a media server or plex.tv (protocol 6): they
+    /// get [`NETWORK_REQUEST_TIMEOUT`] instead of the usual 10 s.
+    pub fn is_network(&self) -> bool {
+        matches!(
+            self,
+            Request::TestMediaServer { .. }
+                | Request::JellyfinSignIn { .. }
+                | Request::PlexPinStart { .. }
+                | Request::PlexPinPoll { .. }
+                | Request::PlexSetToken { .. }
+                | Request::MediaServerSyncNow { .. }
+                | Request::MediaServerAcceptChanges { .. }
+        )
+    }
+}
+
+/// Timeout of [`Request::is_network`] requests (server and client side).
+pub const NETWORK_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
+
+/// The media-server requests (protocol 6), as handed to the engine's media
+/// server service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaServerCommand {
+    List,
+    Add {
+        kind: MediaServerKind,
+        base_url: String,
+        display_name: Option<String>,
+    },
+    Remove {
+        server_id: i64,
+    },
+    SetEnabled {
+        server_id: i64,
+        enabled: bool,
+    },
+    Test {
+        server_id: i64,
+    },
+    JellyfinSignIn {
+        server_id: i64,
+        username: String,
+        password: SecretString,
+    },
+    PlexPinStart {
+        server_id: i64,
+    },
+    PlexPinPoll {
+        server_id: i64,
+        pin_id: i64,
+    },
+    PlexSetToken {
+        server_id: i64,
+        token: SecretString,
+    },
+    SyncNow {
+        server_id: i64,
+    },
+    AcceptChanges {
+        server_id: i64,
+    },
+    Status {
+        server_id: i64,
+    },
+    StremioStatus,
 }
 
 /// The write / settings requests, as handed to [`crate::EngineApi::command`].
@@ -253,6 +441,9 @@ pub enum Command {
     GetMediaSettings,
     SetMediaSettings(MediaSettings),
     MediaStatus,
+    MediaServer(MediaServerCommand),
+    GetStremioSettings,
+    SetStremioSettings(StremioSettings),
 }
 
 impl Command {
@@ -294,6 +485,76 @@ impl Command {
             Request::GetMediaSettings => Command::GetMediaSettings,
             Request::SetMediaSettings(s) => Command::SetMediaSettings(s.clone()),
             Request::MediaStatus => Command::MediaStatus,
+            Request::ListMediaServers => Command::MediaServer(MediaServerCommand::List),
+            Request::AddMediaServer {
+                kind,
+                base_url,
+                display_name,
+            } => Command::MediaServer(MediaServerCommand::Add {
+                kind: *kind,
+                base_url: base_url.clone(),
+                display_name: display_name.clone(),
+            }),
+            Request::RemoveMediaServer { server_id } => {
+                Command::MediaServer(MediaServerCommand::Remove {
+                    server_id: *server_id,
+                })
+            }
+            Request::SetMediaServerEnabled { server_id, enabled } => {
+                Command::MediaServer(MediaServerCommand::SetEnabled {
+                    server_id: *server_id,
+                    enabled: *enabled,
+                })
+            }
+            Request::TestMediaServer { server_id } => {
+                Command::MediaServer(MediaServerCommand::Test {
+                    server_id: *server_id,
+                })
+            }
+            Request::JellyfinSignIn {
+                server_id,
+                username,
+                password,
+            } => Command::MediaServer(MediaServerCommand::JellyfinSignIn {
+                server_id: *server_id,
+                username: username.clone(),
+                password: password.clone(),
+            }),
+            Request::PlexPinStart { server_id } => {
+                Command::MediaServer(MediaServerCommand::PlexPinStart {
+                    server_id: *server_id,
+                })
+            }
+            Request::PlexPinPoll { server_id, pin_id } => {
+                Command::MediaServer(MediaServerCommand::PlexPinPoll {
+                    server_id: *server_id,
+                    pin_id: *pin_id,
+                })
+            }
+            Request::PlexSetToken { server_id, token } => {
+                Command::MediaServer(MediaServerCommand::PlexSetToken {
+                    server_id: *server_id,
+                    token: token.clone(),
+                })
+            }
+            Request::MediaServerSyncNow { server_id } => {
+                Command::MediaServer(MediaServerCommand::SyncNow {
+                    server_id: *server_id,
+                })
+            }
+            Request::MediaServerAcceptChanges { server_id } => {
+                Command::MediaServer(MediaServerCommand::AcceptChanges {
+                    server_id: *server_id,
+                })
+            }
+            Request::MediaServerStatus { server_id } => {
+                Command::MediaServer(MediaServerCommand::Status {
+                    server_id: *server_id,
+                })
+            }
+            Request::StremioStatus => Command::MediaServer(MediaServerCommand::StremioStatus),
+            Request::GetStremioSettings => Command::GetStremioSettings,
+            Request::SetStremioSettings(s) => Command::SetStremioSettings(*s),
             _ => return None,
         })
     }
@@ -351,7 +612,22 @@ impl DataQuery {
             | Request::GamelobbyAcceptChanges
             | Request::GetMediaSettings
             | Request::SetMediaSettings(_)
-            | Request::MediaStatus => {
+            | Request::MediaStatus
+            | Request::ListMediaServers
+            | Request::AddMediaServer { .. }
+            | Request::RemoveMediaServer { .. }
+            | Request::SetMediaServerEnabled { .. }
+            | Request::TestMediaServer { .. }
+            | Request::JellyfinSignIn { .. }
+            | Request::PlexPinStart { .. }
+            | Request::PlexPinPoll { .. }
+            | Request::PlexSetToken { .. }
+            | Request::MediaServerSyncNow { .. }
+            | Request::MediaServerAcceptChanges { .. }
+            | Request::MediaServerStatus { .. }
+            | Request::GetStremioSettings
+            | Request::SetStremioSettings(_)
+            | Request::StremioStatus => {
                 return None;
             }
         })
@@ -400,6 +676,15 @@ pub enum Response {
     MediaSessions(Page<MediaSessionRecord>),
     MediaSettings(MediaSettings),
     MediaStatus(MediaStatus),
+    MediaServers {
+        items: Vec<MediaServerRecord>,
+    },
+    MediaServer(Box<MediaServerRecord>),
+    MediaServerTest(MediaServerTest),
+    PlexPin(PlexPin),
+    PlexPinStatus(Box<PlexPinStatus>),
+    StremioSettings(StremioSettings),
+    StremioStatus(StremioStatus),
     Error {
         code: ErrorCode,
         message: String,
@@ -666,6 +951,66 @@ mod tests {
         let json = serde_json::to_string(&status).unwrap();
         assert!(json.starts_with(r#"{"type":"media_status""#), "{json}");
         assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), status);
+    }
+
+    #[test]
+    fn media_server_requests_wire_format() {
+        let r: Request = serde_json::from_str(
+            r#"{"type":"jellyfin_sign_in","server_id":1,"username":"me","password":"pw"}"#,
+        )
+        .unwrap();
+        assert!(
+            !format!("{r:?}").contains("\"pw\""),
+            "the password is never printed"
+        );
+        let Some(Command::MediaServer(MediaServerCommand::JellyfinSignIn { password, .. })) =
+            Command::from_request(&r)
+        else {
+            panic!("{r:?}")
+        };
+        assert_eq!(password.expose(), "pw");
+        let r: Request = serde_json::from_str(
+            r#"{"type":"add_media_server","kind":"plex","base_url":"10.0.0.2:32400"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            Command::from_request(&r),
+            Some(Command::MediaServer(MediaServerCommand::Add {
+                kind: MediaServerKind::Plex,
+                display_name: None,
+                ..
+            }))
+        ));
+        assert!(
+            serde_json::from_str::<Request>(
+                r#"{"type":"add_media_server","kind":"stremio","base_url":"x"}"#
+            )
+            .is_err()
+        );
+        for t in [
+            "list_media_servers",
+            "get_stremio_settings",
+            "stremio_status",
+        ] {
+            let r: Request = serde_json::from_str(&format!(r#"{{"type":"{t}"}}"#)).unwrap();
+            assert!(Command::from_request(&r).is_some(), "{t}");
+            assert!(DataQuery::from_request(&r).is_none(), "{t}");
+        }
+        let r: Request = serde_json::from_str(
+            r#"{"type":"set_stremio_settings","enabled":true,"port":47710,"cinemeta":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Command::from_request(&r),
+            Some(Command::SetStremioSettings(StremioSettings {
+                enabled: true,
+                port: 47710,
+                cinemeta: false
+            }))
+        );
+        let status = Response::StremioStatus(StremioStatus::default());
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(json.starts_with(r#"{"type":"stremio_status""#), "{json}");
     }
 
     #[test]

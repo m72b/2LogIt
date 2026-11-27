@@ -216,6 +216,10 @@ fn run(
             tracking: config.tracking.clone(),
             games: config.games.clone(),
             media: config.media,
+            servers: Some(twologit_engine::ServersConfig {
+                stremio: config.stremio,
+                ..twologit_engine::ServersConfig::default()
+            }),
             ..EngineSettings::default()
         };
         let engine = Engine::start_with_listener(paths.clone(), listener, settings)?;

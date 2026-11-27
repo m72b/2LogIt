@@ -3,6 +3,7 @@ import { badge, el, keyValues } from "../dom.js";
 import { startEngineButton } from "../engine-controls.js";
 import { formatTime, formatUptime } from "../format.js";
 import { mountView } from "../view.js";
+import { mediaServersBlock, stremioBlock } from "./media-servers.js";
 
 const AUTOSTART_TEXT = {
   on: "On: the engine starts in the background when you sign in to Windows.",
@@ -336,7 +337,7 @@ export function settings(container) {
         "p",
         { class: "muted" },
         "2LogIt records what you watch and listen to: shows, movies, videos and music. Changes apply right away, " +
-          "without restarting the engine. Nothing is sent anywhere.",
+          "without restarting the engine. Your playback data stays on this PC.",
       ),
     ];
     if (!status) {
@@ -585,11 +586,29 @@ export function settings(container) {
           mediaError = err;
         }
       }
+      let servers = null;
+      let serversError = null;
+      let stremio = null;
+      let stremioStatus = null;
+      let stremioError = null;
+      if (status) {
+        try {
+          servers = await api.mediaServers();
+        } catch (err) {
+          serversError = err;
+        }
+        try {
+          stremio = await api.stremioSettings();
+          stremioStatus = await api.stremioStatus().catch(() => null);
+        } catch (err) {
+          stremioError = err;
+        }
+      }
       if (notice) {
         out.append(el("p", { class: notice.kind === "ok" ? "notice ok" : "notice err", role: "status" }, notice.text));
         notice = null;
       }
-      out.append(...autostartSection(info), ...idleSection(status, current, currentError), ...gamesSection(status, games, lobby, gamesError), ...mediaSection(status, media, mediaStatus, mediaError), ...engineSection(status, statusError));
+      out.append(...autostartSection(info), ...idleSection(status, current, currentError), ...gamesSection(status, games, lobby, gamesError), ...mediaSection(status, media, mediaStatus, mediaError), ...(status ? [mediaServersBlock(servers, serversError), stremioBlock(stremio, stremioStatus, stremioError)] : []), ...engineSection(status, statusError));
     },
   });
 }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-plex-pin-start"
+description = "Enables the plex_pin_start command without any pre-configured scope."
+commands.allow = ["plex_pin_start"]
+
+[[permission]]
+identifier = "deny-plex-pin-start"
+description = "Denies the plex_pin_start command without any pre-configured scope."
+commands.deny = ["plex_pin_start"]

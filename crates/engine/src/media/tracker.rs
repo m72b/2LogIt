@@ -118,6 +118,27 @@ pub const ESTIMATED_RESUME_CHECK_MS: i64 = 5_000;
 enum TrackId {
     Session(u64),
     Player(ProcId),
+    /// A media server session (Feature 7b), interned id.
+    Remote(u64),
+}
+
+/// One playback session reported by a media server (Jellyfin, Plex) or the
+/// Stremio addon (Feature 7b): already filtered to the signed-in account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSession {
+    /// The server's session key (unique per server while it plays).
+    pub key: String,
+    pub item: MediaItem,
+    pub playing: bool,
+    /// Playback device label (`Living Room TV (Jellyfin Android TV)`).
+    pub device: Option<String>,
+}
+
+struct RemoteTrack {
+    source: SourceId,
+    source_name: String,
+    detection: &'static str,
+    session: RemoteSession,
 }
 
 struct SessionTrack {
@@ -138,7 +159,9 @@ struct Desired {
     item: MediaItem,
     playing: bool,
     source: SourceId,
+    source_name: String,
     app: Option<String>,
+    device: Option<String>,
     confidence: Confidence,
     detection: &'static str,
 }
@@ -146,7 +169,9 @@ struct Desired {
 struct Watch {
     item: MediaItem,
     source: SourceId,
+    source_name: String,
     app: Option<String>,
+    device: Option<String>,
     confidence: Confidence,
     detection: &'static str,
     /// Playing time of closed stretches.
@@ -199,11 +224,15 @@ pub struct MediaTracker<O: MediaOs> {
     sessions: HashMap<u64, SessionTrack>,
     players: HashMap<ProcId, PlayerTrack>,
     watches: HashMap<TrackId, Watch>,
+    remotes: HashMap<u64, RemoteTrack>,
+    remote_ids: HashMap<(String, String), u64>,
+    next_remote: u64,
     next_span: u64,
     suspended: bool,
-    /// (source, kind, key) of open spans: one open span per subject and
-    /// source (the database allows no more).
-    open_subjects: HashSet<(String, SubjectKind, String)>,
+    /// (kind, key) of open spans: one open span per item at a time, across
+    /// sources (the same playback seen by a media server and by Windows'
+    /// media controls is recorded once; the database allows one per source).
+    open_subjects: HashSet<(SubjectKind, String)>,
     video_apps: Vec<String>,
     video_hook: Option<VideoHook>,
     mpc_poll_at: Option<UtcMillis>,
@@ -238,6 +267,9 @@ impl<O: MediaOs> MediaTracker<O> {
             sessions: HashMap::new(),
             players: HashMap::new(),
             watches: HashMap::new(),
+            remotes: HashMap::new(),
+            remote_ids: HashMap::new(),
+            next_remote: 0,
             next_span: 0,
             suspended: false,
             open_subjects: HashSet::new(),
@@ -331,6 +363,54 @@ impl<O: MediaOs> MediaTracker<O> {
         self.reconcile(now, EndReason::Stopped);
     }
 
+    /// The full current list of sessions of one media server (live source
+    /// `source`, e.g. `jellyfin.3`); an empty list ends them all.
+    pub fn remote_changed(
+        &mut self,
+        source: &str,
+        source_name: &str,
+        detection: &'static str,
+        sessions: Vec<RemoteSession>,
+    ) {
+        let Ok(source_id) = SourceId::new(source) else {
+            return;
+        };
+        let keys: HashSet<String> = sessions.iter().map(|s| s.key.clone()).collect();
+        let gone: Vec<(String, String)> = self
+            .remote_ids
+            .keys()
+            .filter(|(src, key)| src == source && !keys.contains(key))
+            .cloned()
+            .collect();
+        for k in gone {
+            if let Some(id) = self.remote_ids.remove(&k) {
+                self.remotes.remove(&id);
+            }
+        }
+        for session in sessions {
+            let slot = (source.to_owned(), session.key.clone());
+            let id = match self.remote_ids.get(&slot) {
+                Some(id) => *id,
+                None => {
+                    self.next_remote += 1;
+                    self.remote_ids.insert(slot, self.next_remote);
+                    self.next_remote
+                }
+            };
+            self.remotes.insert(
+                id,
+                RemoteTrack {
+                    source: source_id.clone(),
+                    source_name: source_name.to_owned(),
+                    detection,
+                    session,
+                },
+            );
+        }
+        let now = self.os.now_ms();
+        self.reconcile(now, EndReason::Stopped);
+    }
+
     pub fn player_started(&mut self, exe_key: &str, proc: ProcId) {
         if self.players.contains_key(&proc) {
             return;
@@ -403,6 +483,9 @@ impl<O: MediaOs> MediaTracker<O> {
             self.finish(id, at_ms, EndReason::Sleep);
         }
         self.suspended = true;
+        // Server sessions are re-sent after the resume (reconnect / refresh).
+        self.remotes.clear();
+        self.remote_ids.clear();
         self.mpc_poll_at = None;
         self.publish();
     }
@@ -445,6 +528,7 @@ impl<O: MediaOs> MediaTracker<O> {
             self.idle_check(now);
         }
         self.count_due(now);
+        self.retry_blocked(now);
         self.schedule_idle_check(now);
         self.publish();
     }
@@ -631,7 +715,9 @@ impl<O: MediaOs> MediaTracker<O> {
                         item: item.clone(),
                         playing,
                         source: self.controls.clone(),
+                        source_name: SOURCE_CONTROLS_NAME.into(),
                         app: s.app.clone(),
+                        device: None,
                         confidence: Confidence::Exact,
                         detection: "media_controls",
                     },
@@ -666,12 +752,29 @@ impl<O: MediaOs> MediaTracker<O> {
                         item,
                         playing,
                         source: self.players_source.clone(),
+                        source_name: SOURCE_PLAYERS_NAME.into(),
                         app: Some(p.exe_key.clone()),
+                        device: None,
                         confidence,
                         detection,
                     },
                 );
             }
+        }
+        for (id, r) in &self.remotes {
+            out.insert(
+                TrackId::Remote(*id),
+                Desired {
+                    item: r.session.item.clone(),
+                    playing: r.session.playing,
+                    source: r.source.clone(),
+                    source_name: r.source_name.clone(),
+                    app: None,
+                    device: r.session.device.clone(),
+                    confidence: Confidence::Exact,
+                    detection: r.detection,
+                },
+            );
         }
         out
     }
@@ -698,7 +801,9 @@ impl<O: MediaOs> MediaTracker<O> {
             let mut w = self.watches.remove(&id).unwrap_or_else(|| Watch {
                 item: d.item.clone(),
                 source: d.source.clone(),
+                source_name: d.source_name.clone(),
                 app: d.app.clone(),
+                device: d.device.clone(),
                 confidence: d.confidence,
                 detection: d.detection,
                 played_ms: 0,
@@ -712,6 +817,7 @@ impl<O: MediaOs> MediaTracker<O> {
             });
             w.detection = d.detection;
             w.confidence = d.confidence;
+            w.device = d.device.clone();
             if !w.estimated() {
                 w.idle_paused = false;
                 w.capped = false;
@@ -728,7 +834,28 @@ impl<O: MediaOs> MediaTracker<O> {
             self.watches.insert(id, w);
         }
         self.count_due(now);
+        self.retry_blocked(now);
         self.publish();
+    }
+
+    /// Counted watches playing without a span because the same item was
+    /// already playing elsewhere: open their span once it is free.
+    fn retry_blocked(&mut self, now: UtcMillis) {
+        let ids: Vec<TrackId> = self
+            .watches
+            .iter()
+            .filter(|(_, w)| w.counted && w.seg_start.is_some() && w.span.is_none())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some(mut w) = self.watches.remove(&id) {
+                if !self.open_subjects.contains(&Self::subject_slot(&w)) {
+                    let at = now.max(w.seg_start.unwrap_or(now));
+                    self.open_span(&mut w, at);
+                }
+                self.watches.insert(id, w);
+            }
+        }
     }
 
     /// End a watch at `at` (counting it first if it reached 30 s).
@@ -793,29 +920,25 @@ impl<O: MediaOs> MediaTracker<O> {
         }
     }
 
-    fn subject_slot(w: &Watch) -> (String, SubjectKind, String) {
+    fn subject_slot(w: &Watch) -> (SubjectKind, String) {
         let (kind, key) = w.item.id();
-        (w.source.as_str().to_owned(), kind, key.to_owned())
+        (kind, key.to_owned())
     }
 
     fn start_span(&mut self, w: &Watch, at: UtcMillis) -> Option<u64> {
         let slot = Self::subject_slot(w);
         if self.open_subjects.contains(&slot) {
-            // The same item plays on another track of this source right now
-            // (e.g. two browser tabs): one span covers it.
+            // The same item plays on another track right now (two browser
+            // tabs, or a media server and Windows' media controls seeing the
+            // same playback): one span covers it.
             tracing::debug!("media item already playing on another track; not doubled");
             return None;
         }
         if self.registered.insert(w.source.as_str().to_owned()) {
-            let name = if w.source == self.controls {
-                SOURCE_CONTROLS_NAME
-            } else {
-                SOURCE_PLAYERS_NAME
-            };
             self.sink.emit(ProviderEvent::RegisterSource {
                 id: w.source.clone(),
                 kind: SourceKind::LocalObserver,
-                display_name: name.into(),
+                display_name: w.source_name.clone(),
             });
         }
         self.next_span += 1;
@@ -823,6 +946,9 @@ impl<O: MediaOs> MediaTracker<O> {
         let mut metadata = w.item.metadata.clone();
         if let Some(app) = &w.app {
             let _ = metadata.insert(MetaKey::MediaApp, app.as_str());
+        }
+        if let Some(device) = &w.device {
+            let _ = metadata.insert(MetaKey::MediaDevice, device.as_str());
         }
         self.sink.emit(ProviderEvent::SpanStarted(SpanStart {
             key: SpanKey::new(w.source.clone(), local),
@@ -875,6 +1001,7 @@ impl<O: MediaOs> MediaTracker<O> {
             .map(|w| MediaNowPlaying {
                 detection: w.detection.to_owned(),
                 app: w.app.clone(),
+                device: w.device.clone(),
                 media_type: w.item.media_type,
                 name: w.item.display_name().to_owned(),
                 playing: w.seg_start.is_some(),

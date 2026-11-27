@@ -82,6 +82,8 @@ fn src(s: &str) -> &'static str {
     match s {
         SOURCE_CONTROLS => "controls",
         SOURCE_PLAYERS => "players",
+        "jellyfin.1" => "jellyfin",
+        "plex.2" => "plex",
         other => panic!("unknown source {other}"),
     }
 }
@@ -765,4 +767,103 @@ fn excluded_apps_record_no_media() {
     h.t.set_app_excluded("chrome.exe", false);
     h.at(71);
     assert_eq!(h.spans()[2], open("controls", "clip", 40));
+}
+
+// ---------------------------------------------------------------- media servers (Feature 7b)
+
+fn remote(key: &str, show: &str, episode: u32, playing: bool) -> RemoteSession {
+    RemoteSession {
+        key: key.into(),
+        item: crate::media::classify::episode_item(show, Some(1), episode, None, None, None)
+            .unwrap(),
+        playing,
+        device: Some("Living Room (Jellyfin Android TV)".into()),
+    }
+}
+
+#[test]
+fn server_sessions_follow_the_30_second_rule_and_pause() {
+    let mut h = H::default();
+    h.t.remote_changed(
+        "jellyfin.1",
+        "Jellyfin",
+        "jellyfin",
+        vec![remote("s1", "Show", 2, true)],
+    );
+    h.at(29);
+    assert_eq!(h.spans(), [], "not 30 s yet");
+    h.at(40);
+    assert_eq!(h.spans(), [open("jellyfin", "show|s01e02", 0)]);
+    let start = h.starts.last().unwrap();
+    assert_eq!(
+        start.metadata.as_ref().unwrap().get(MetaKey::MediaDevice),
+        Some(&MetaValue::Text("Living Room (Jellyfin Android TV)".into()))
+    );
+    assert_eq!(start.confidence, Confidence::Exact);
+    let status = h.status.lock().unwrap().clone();
+    assert_eq!(status.now_playing[0].detection, "jellyfin");
+    assert_eq!(
+        status.now_playing[0].device.as_deref(),
+        Some("Living Room (Jellyfin Android TV)")
+    );
+    // Paused on the TV, then resumed, then the next episode.
+    h.t.remote_changed(
+        "jellyfin.1",
+        "Jellyfin",
+        "jellyfin",
+        vec![remote("s1", "Show", 2, false)],
+    );
+    h.at(50);
+    h.t.remote_changed(
+        "jellyfin.1",
+        "Jellyfin",
+        "jellyfin",
+        vec![remote("s1", "Show", 2, true)],
+    );
+    h.at(60);
+    h.t.remote_changed(
+        "jellyfin.1",
+        "Jellyfin",
+        "jellyfin",
+        vec![remote("s1", "Show", 3, true)],
+    );
+    h.at(70);
+    // The server disconnects for good: an empty list ends everything.
+    h.t.remote_changed("jellyfin.1", "Jellyfin", "jellyfin", vec![]);
+    assert_eq!(
+        h.spans(),
+        [
+            closed("jellyfin", "show|s01e02", 0, 40, EndReason::Paused),
+            closed("jellyfin", "show|s01e02", 50, 60, EndReason::Superseded),
+        ],
+        "the next episode played only 10 s"
+    );
+}
+
+#[test]
+fn the_same_playback_seen_by_a_server_and_the_media_controls_is_one_span() {
+    let mut h = H::default();
+    // The Plex app on this PC reports to the media controls ...
+    h.sessions(vec![session(1, "Plex.exe", Playing, "Show S01E02")]);
+    // ... and the Plex server reports the same playback a moment later.
+    h.at(5);
+    h.t.remote_changed("plex.2", "Plex", "plex", vec![remote("7", "Show", 2, true)]);
+    h.at(45);
+    assert_eq!(h.spans(), [open("controls", "show|s01e02", 0)], "one span");
+    // The app closes; the server still says it plays: its span takes over.
+    h.sessions(vec![]);
+    h.at(60);
+    assert_eq!(
+        h.spans(),
+        [
+            closed("controls", "show|s01e02", 0, 45, EndReason::Stopped),
+            open("plex", "show|s01e02", 45),
+        ]
+    );
+    // Sleep ends server sessions too; they are re-sent after the resume.
+    h.t.suspend(s(70));
+    h.t.resume(s(80));
+    h.at(200);
+    assert_eq!(h.spans().len(), 2);
+    assert!(h.spans()[1].3.is_some(), "ended at the suspend");
 }

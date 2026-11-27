@@ -11,6 +11,11 @@ use twologit_core::query::{
     Settings, SourceRecord, SpanDetail, SpanQuery, SpanRecord, SubjectQuery, SubjectRecord, Totals,
     TotalsQuery,
 };
+use twologit_core::query::{
+    MediaServerKind, MediaServerRecord, MediaServerTest, PlexPin, PlexPinStatus, StremioSettings,
+    StremioStatus,
+};
+use twologit_core::secret::SecretString;
 use windows::Win32::Foundation::HANDLE;
 
 use crate::error::{IpcError, Result};
@@ -322,6 +327,141 @@ impl Client {
             other => Err(unexpected(other)),
         }
     }
+
+    // ---- media servers (protocol 6) ----
+
+    async fn server_record(&mut self, request: Request) -> Result<MediaServerRecord> {
+        match roundtrip(&mut self.pipe, &request).await? {
+            Response::MediaServer(r) => Ok(*r),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    async fn server_list(&mut self, request: Request) -> Result<Vec<MediaServerRecord>> {
+        match roundtrip(&mut self.pipe, &request).await? {
+            Response::MediaServers { items } => Ok(items),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn media_servers(&mut self) -> Result<Vec<MediaServerRecord>> {
+        self.server_list(Request::ListMediaServers).await
+    }
+
+    pub async fn add_media_server(
+        &mut self,
+        kind: MediaServerKind,
+        base_url: String,
+        display_name: Option<String>,
+    ) -> Result<MediaServerRecord> {
+        self.server_record(Request::AddMediaServer {
+            kind,
+            base_url,
+            display_name,
+        })
+        .await
+    }
+
+    pub async fn remove_media_server(&mut self, server_id: i64) -> Result<Vec<MediaServerRecord>> {
+        self.server_list(Request::RemoveMediaServer { server_id })
+            .await
+    }
+
+    pub async fn set_media_server_enabled(
+        &mut self,
+        server_id: i64,
+        enabled: bool,
+    ) -> Result<MediaServerRecord> {
+        self.server_record(Request::SetMediaServerEnabled { server_id, enabled })
+            .await
+    }
+
+    pub async fn test_media_server(&mut self, server_id: i64) -> Result<MediaServerTest> {
+        match roundtrip(&mut self.pipe, &Request::TestMediaServer { server_id }).await? {
+            Response::MediaServerTest(t) => Ok(t),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// The password is sent once; the engine never stores it.
+    pub async fn jellyfin_sign_in(
+        &mut self,
+        server_id: i64,
+        username: String,
+        password: SecretString,
+    ) -> Result<MediaServerRecord> {
+        self.server_record(Request::JellyfinSignIn {
+            server_id,
+            username,
+            password,
+        })
+        .await
+    }
+
+    pub async fn plex_pin_start(&mut self, server_id: i64) -> Result<PlexPin> {
+        match roundtrip(&mut self.pipe, &Request::PlexPinStart { server_id }).await? {
+            Response::PlexPin(p) => Ok(p),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn plex_pin_poll(&mut self, server_id: i64, pin_id: i64) -> Result<PlexPinStatus> {
+        match roundtrip(&mut self.pipe, &Request::PlexPinPoll { server_id, pin_id }).await? {
+            Response::PlexPinStatus(s) => Ok(*s),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn plex_set_token(
+        &mut self,
+        server_id: i64,
+        token: SecretString,
+    ) -> Result<MediaServerRecord> {
+        self.server_record(Request::PlexSetToken { server_id, token })
+            .await
+    }
+
+    pub async fn media_server_sync_now(&mut self, server_id: i64) -> Result<MediaServerRecord> {
+        self.server_record(Request::MediaServerSyncNow { server_id })
+            .await
+    }
+
+    pub async fn media_server_accept_changes(
+        &mut self,
+        server_id: i64,
+    ) -> Result<MediaServerRecord> {
+        self.server_record(Request::MediaServerAcceptChanges { server_id })
+            .await
+    }
+
+    pub async fn media_server_status(&mut self, server_id: i64) -> Result<MediaServerRecord> {
+        self.server_record(Request::MediaServerStatus { server_id })
+            .await
+    }
+
+    pub async fn stremio_settings(&mut self) -> Result<StremioSettings> {
+        match roundtrip(&mut self.pipe, &Request::GetStremioSettings).await? {
+            Response::StremioSettings(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn set_stremio_settings(
+        &mut self,
+        settings: StremioSettings,
+    ) -> Result<StremioSettings> {
+        match roundtrip(&mut self.pipe, &Request::SetStremioSettings(settings)).await? {
+            Response::StremioSettings(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn stremio_status(&mut self) -> Result<StremioStatus> {
+        match roundtrip(&mut self.pipe, &Request::StremioStatus).await? {
+            Response::StremioStatus(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
 }
 
 async fn open_pipe(name: &str) -> Result<NamedPipeClient> {
@@ -355,7 +495,13 @@ async fn roundtrip(pipe: &mut NamedPipeClient, request: &Request) -> Result<Resp
             .await?
             .ok_or_else(|| IpcError::Unexpected("engine closed the connection".into()))
     };
-    match timeout(REQUEST_TIMEOUT, exchange).await {
+    let limit = if request.is_network() {
+        // A little longer than the engine's own limit, so its answer wins.
+        crate::protocol::NETWORK_REQUEST_TIMEOUT + Duration::from_secs(3)
+    } else {
+        REQUEST_TIMEOUT
+    };
+    match timeout(limit, exchange).await {
         Ok(Ok(Response::Error {
             code: ErrorCode::ProtocolMismatch,
             supported_version,

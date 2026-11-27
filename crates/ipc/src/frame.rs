@@ -49,8 +49,10 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let frame = encode(msg)?;
-    write_frame(writer, &frame).await
+    let mut frame = encode(msg)?;
+    let written = write_frame(writer, &frame).await;
+    twologit_core::secret::zero_bytes(&mut frame);
+    written
 }
 
 /// Write an already [`encode`]d frame.
@@ -75,8 +77,12 @@ where
     if reader.read(&mut header[..1]).await? == 0 {
         return Ok(None);
     }
-    let payload = read_rest(reader, header).await?;
-    decode(&payload).map(Some)
+    let mut payload = read_rest(reader, header).await?;
+    let message = decode(&payload).map(Some);
+    // Requests may carry a password or token (protocol 6): never leave it
+    // in a freed buffer.
+    twologit_core::secret::zero_bytes(&mut payload);
+    message
 }
 
 /// Like [`read_message`], with two deadlines: the first byte of the next

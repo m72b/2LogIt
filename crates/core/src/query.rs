@@ -712,6 +712,18 @@ pub struct MediaDayRow {
     pub sources: Vec<String>,
     /// Apps that played it (`chrome.exe`, `vlc.exe`, an AUMID), when known.
     pub apps: Vec<String>,
+    /// Services the time came from (protocol 6): `windows` (media controls,
+    /// local players), `jellyfin`, `plex`, `stremio` (see [`service_of`]).
+    pub services: Vec<String>,
+    /// Playback devices reported by a media server (protocol 6).
+    pub devices: Vec<String>,
+}
+
+/// The service of a source id: `jellyfin.3` / `jellyfin.3.history` ->
+/// `jellyfin`, `plex.*` -> `plex`, `stremio` -> `stremio`, `windows.*` ->
+/// `windows`; anything else is its first dotted part.
+pub fn service_of(source_id: &str) -> &str {
+    source_id.split('.').next().unwrap_or(source_id)
 }
 
 /// Result of `media_daily`: newest day first, then largest total.
@@ -761,6 +773,10 @@ pub struct MediaSessionRecord {
     pub track_number: Option<u64>,
     /// App that played it, when known.
     pub media_app: Option<String>,
+    /// `windows`, `jellyfin`, `plex` or `stremio` (protocol 6).
+    pub service: String,
+    /// Playback device reported by a media server (protocol 6).
+    pub device: Option<String>,
     /// Effective (corrected) times; `end_utc_ms` is `None` while playing.
     pub start_utc_ms: UtcMillis,
     pub end_utc_ms: Option<UtcMillis>,
@@ -809,10 +825,13 @@ impl MediaSettings {
 /// Something playing (or paused) right now (`media_status`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaNowPlaying {
-    /// `media_controls`, `command_line` or `player_web`.
+    /// `media_controls`, `command_line`, `player_web`, or (protocol 6) the
+    /// media server's service: `jellyfin`, `plex`, `stremio`.
     pub detection: String,
     /// The app (`chrome.exe`, `vlc.exe`, ...), when known.
     pub app: Option<String>,
+    /// Playback device reported by a media server (protocol 6).
+    pub device: Option<String>,
     pub media_type: MediaType,
     /// Display name of the item (episode, movie, video, track).
     pub name: String,
@@ -845,6 +864,216 @@ pub struct MediaStatus {
     /// off or no MPC process runs).
     pub mpc_web_reachable: Option<bool>,
     pub now_playing: Vec<MediaNowPlaying>,
+}
+
+// ---------------------------------------------------------------- media servers (protocol 6)
+
+/// A media server kind the user can add (`add_media_server`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaServerKind {
+    Jellyfin,
+    Plex,
+}
+
+impl MediaServerKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MediaServerKind::Jellyfin => "jellyfin",
+            MediaServerKind::Plex => "plex",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "jellyfin" => Some(MediaServerKind::Jellyfin),
+            "plex" => Some(MediaServerKind::Plex),
+            _ => None,
+        }
+    }
+}
+
+/// Live connection state of a media server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerConnection {
+    /// The server is switched off (`enabled` false).
+    Off,
+    /// No access token yet: sign in first.
+    #[default]
+    SignedOut,
+    /// Connecting (or waiting before the next reconnect attempt).
+    Connecting,
+    /// Live updates are being received.
+    Connected,
+    /// The server refused the access token: sign in again.
+    AuthFailed,
+    /// The last attempt failed (`last_error`); retrying with backoff.
+    Error,
+}
+
+/// Whether the server's play history can be imported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryAvailability {
+    /// Not checked yet.
+    #[default]
+    Unknown,
+    /// Imported (Plex: always; Jellyfin: the Playback Reporting plugin).
+    Available,
+    /// Not available (`history_message` says why); only live playback from
+    /// now on is recorded.
+    Unavailable,
+}
+
+/// Figures of a server's history import.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaServerSyncCounts {
+    /// Imported plays currently shown / hidden because the server no longer
+    /// has them.
+    pub imported: u64,
+    pub hidden: u64,
+    /// Last sync: plays added, hidden, shown again, skipped because live
+    /// tracking already recorded them, skipped as invalid / unknown length.
+    pub last_inserted: u64,
+    pub last_hidden: u64,
+    pub last_unhidden: u64,
+    pub last_skipped_live: u64,
+    pub last_skipped_invalid: u64,
+}
+
+/// One media server (`list_media_servers`, and the answer to most server
+/// requests). Never contains a token or password.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaServerRecord {
+    pub id: i64,
+    pub kind: MediaServerKind,
+    pub display_name: String,
+    /// The address the user entered (normalised: scheme, host, port, path
+    /// prefix; no query, no user info).
+    pub base_url: String,
+    /// The signed-in account (Jellyfin user name, Plex user name).
+    pub user_name: Option<String>,
+    /// An access token is stored (encrypted for this Windows user).
+    pub signed_in: bool,
+    pub enabled: bool,
+    pub connection: ServerConnection,
+    /// Last connection error (no addresses or tokens in it).
+    pub last_error: Option<String>,
+    /// Sessions of the signed-in account playing right now.
+    pub playing_now: u32,
+    /// Live spans go to `live_source_id`, imported history to
+    /// `history_source_id`.
+    pub live_source_id: String,
+    pub history_source_id: String,
+    pub history: HistoryAvailability,
+    pub history_message: Option<String>,
+    /// History sync: `never`, `ok`, `error` or `guard`.
+    pub sync_status: String,
+    pub syncing: bool,
+    pub last_sync_attempt_utc_ms: Option<UtcMillis>,
+    pub last_sync_success_utc_ms: Option<UtcMillis>,
+    pub last_sync_error: Option<String>,
+    /// Set when a sync was held back (the server looks replaced, or it would
+    /// hide many imported plays): nothing changed until
+    /// `media_server_accept_changes`.
+    pub pending_guard_warning: Option<String>,
+    pub counts: MediaServerSyncCounts,
+}
+
+/// Result of `test_media_server` (an unauthenticated identity request).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaServerTest {
+    pub reachable: bool,
+    /// The server's own name / version, when it answered.
+    pub server_name: Option<String>,
+    pub version: Option<String>,
+    /// The connection used TLS (https).
+    pub tls: bool,
+    pub error: Option<String>,
+}
+
+/// Answer to `plex_pin_start`: open `auth_url` in the browser (the
+/// dashboard does it), then poll with `plex_pin_poll`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlexPin {
+    pub server_id: i64,
+    pub pin_id: i64,
+    /// The code shown on plex.tv's page.
+    pub code: String,
+    /// `https://app.plex.tv/auth#?...` (only this prefix is ever returned).
+    pub auth_url: String,
+    pub expires_utc_ms: UtcMillis,
+}
+
+/// State of a Plex PIN (`plex_pin_poll`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlexPinState {
+    /// Not granted yet: poll again (at most once per second).
+    Waiting,
+    /// Signed in: the token is stored; `server` is the updated record.
+    Granted,
+    /// The PIN expired or is unknown: start again.
+    Expired,
+    /// plex.tv or the account check failed (`message`).
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlexPinStatus {
+    pub state: PlexPinState,
+    pub message: Option<String>,
+    pub server: Option<MediaServerRecord>,
+}
+
+/// `get_stremio_settings` / `set_stremio_settings` (`[stremio]` in
+/// `config.toml`). Applied live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StremioSettings {
+    /// Run the local addon listener (127.0.0.1 only).
+    pub enabled: bool,
+    /// 1024..=65535 (default 47710).
+    pub port: u16,
+    /// Look titles up on Stremio's Cinemeta service (only the IMDb id is
+    /// sent). Without it items are named by their IMDb id.
+    pub cinemeta: bool,
+}
+
+impl StremioSettings {
+    pub fn from_config(c: &crate::config::StremioConfig) -> Self {
+        Self {
+            enabled: c.enabled,
+            port: c.port,
+            cinemeta: c.cinemeta,
+        }
+    }
+
+    pub fn to_config(self) -> crate::config::StremioConfig {
+        crate::config::StremioConfig {
+            enabled: self.enabled,
+            port: self.port,
+            cinemeta: self.cinemeta,
+        }
+    }
+}
+
+/// `stremio_status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StremioStatus {
+    pub enabled: bool,
+    /// The listener is bound.
+    pub listening: bool,
+    /// `http://127.0.0.1:<port>/manifest.json`, to install in Stremio
+    /// (when enabled).
+    pub addon_url: Option<String>,
+    /// Why the listener could not start (port in use, ...).
+    pub error: Option<String>,
+    pub cinemeta: bool,
+    /// Player events accepted / rejected since the engine started.
+    pub events_received: u64,
+    pub events_rejected: u64,
+    pub last_event_utc_ms: Option<UtcMillis>,
 }
 
 #[cfg(test)]

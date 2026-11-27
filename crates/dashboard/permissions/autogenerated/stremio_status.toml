@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-stremio-status"
+description = "Enables the stremio_status command without any pre-configured scope."
+commands.allow = ["stremio_status"]
+
+[[permission]]
+identifier = "deny-stremio-status"
+description = "Denies the stremio_status command without any pre-configured scope."
+commands.deny = ["stremio_status"]

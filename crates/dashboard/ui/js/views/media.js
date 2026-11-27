@@ -6,7 +6,7 @@ import { mountView } from "../view.js";
 const MAX_DAYS = 400; // the engine's limit for one media_daily request
 const SESSION_PAGE = 100;
 const STATUS_REFRESH_MS = 5000;
-const state = { type: "", range: "7d", from: "", to: "" };
+const state = { type: "", source: "", range: "7d", from: "", to: "" };
 
 const TYPE_NAMES = { show: "Show", movie: "Movie", video: "Video", music: "Music" };
 const ITEM_NAMES = { show: ["episode", "episodes"], music: ["track", "tracks"] };
@@ -14,6 +14,16 @@ const DETECTION = {
   media_controls: "Windows media controls",
   command_line: "The file the player was opened with",
   player_web: "Player web interface",
+  jellyfin: "Jellyfin",
+  plex: "Plex",
+  stremio: "Stremio",
+};
+const SERVICE_NAMES = { windows: "This PC", jellyfin: "Jellyfin", plex: "Plex", stremio: "Stremio" };
+const serviceName = (s) => SERVICE_NAMES[s] || s;
+/** "Plex · Living room TV" for a server-sourced session, else the app name. */
+const sourceText = (service, device, app) => {
+  if (service && service !== "windows") return [serviceName(service), device].filter(Boolean).join(" · ");
+  return app || "";
 };
 const ESTIMATED_HELP =
   "Estimated: this player does not report when you pause, so the time counted runs until the player closes, except while you are away from the PC (and nothing is full screen).";
@@ -86,7 +96,7 @@ function sessionBadges(s) {
 
 const SESSION_COLUMNS = [
   { label: "What", render: sessionTitle },
-  { label: "App", render: (s) => s.media_app || "" },
+  { label: "App", render: (s) => sourceText(s.service, s.device, s.media_app) },
   { label: "Time", class: "nowrap", render: sessionTimes },
   { label: "Duration", class: "num", render: (s) => formatDuration(s.duration_ms) },
   { label: "", render: sessionBadges },
@@ -146,6 +156,7 @@ function nowPlayingCard(first) {
             { class: "cand-facts" },
             el("span", {}, `Played so far ${formatDuration(playedMs(p))}`),
             p.app ? el("span", {}, p.app) : null,
+            p.device ? el("span", {}, `Device: ${p.device}`) : null,
             el("span", {}, `Seen through ${DETECTION[p.detection] || p.detection}`),
           ),
         ),
@@ -188,6 +199,10 @@ export function media(container) {
     [["", "All"], ["show", "Shows"], ["movie", "Movies"], ["video", "Videos"], ["music", "Music"]],
     state.type,
   );
+  const source = select(
+    [["", "All"], ["windows", "This PC"], ["jellyfin", "Jellyfin"], ["plex", "Plex"], ["stremio", "Stremio"]],
+    state.source,
+  );
   const range = select(
     [["today", "Today"], ["7d", "Last 7 days"], ["30d", "Last 30 days"], ["custom", "Custom"]],
     state.range,
@@ -200,13 +215,14 @@ export function media(container) {
   let view;
   const apply = () => {
     state.type = type.value;
+    state.source = source.value;
     state.range = range.value;
     state.from = from.value;
     state.to = to.value;
     custom.hidden = state.range !== "custom";
     view.reload();
   };
-  for (const c of [type, range, from, to]) c.addEventListener("change", apply);
+  for (const c of [type, source, range, from, to]) c.addEventListener("change", apply);
 
   // ---- sessions under one day row ----
 
@@ -227,7 +243,7 @@ export function media(container) {
           limit: SESSION_PAGE,
           offset,
         });
-        shown = shown.concat(page.items);
+        shown = shown.concat(state.source ? page.items.filter((s) => s.service === state.source) : page.items);
         offset += page.items.length;
         const parts = [];
         if (shown.length === 0) parts.push(el("p", { class: "muted" }, "No sessions found for this day."));
@@ -264,7 +280,17 @@ export function media(container) {
       { label: "Time", class: "num", render: (row) => formatDuration(row.total_ms) },
       { label: "Sessions", class: "num", render: (row) => row.session_count },
       { label: "Played", render: (row) => itemText(row.media_type, row.item_count) },
-      { label: "Apps", render: (row) => row.apps.join(", ") },
+      {
+        label: "Apps",
+        render: (row) => {
+          const servers = (row.services || []).filter((s) => s !== "windows");
+          const devices = row.devices || [];
+          const parts = [...row.apps];
+          if (servers.length) parts.push(servers.map(serviceName).join(", ") + (devices.length ? ` · ${devices.join(", ")}` : ""));
+          else if (devices.length) parts.push(devices.join(", "));
+          return parts.join(", ");
+        },
+      },
     ];
     return table(columns, daily.rows, {
       onRowClick(row, tr) {
@@ -295,12 +321,12 @@ export function media(container) {
         "p",
         { class: "muted" },
         "2LogIt records shows, movies, videos and music from players that report to Windows (Spotify, the Media Player app, " +
-          "browsers such as YouTube and Netflix tabs) and from video files you open in VLC, MPC-HC / MPC-BE, PotPlayer or mpv.",
+          "browsers such as YouTube and Netflix tabs) and from video files you open in VLC, MPC-HC / MPC-BE, PotPlayer or mpv. It can also follow your Jellyfin and Plex servers and Stremio (set them up in Settings > Media).",
       ),
       el(
         "p",
         { class: "muted" },
-        "Everything stays on this PC; nothing is sent anywhere. Pick a longer range or another type, and check Settings > Media " +
+        "Your playback data stays on this PC. Pick a longer range or another type, and check Settings > Media " +
           "if you expected something here.",
       ),
     );
@@ -308,7 +334,7 @@ export function media(container) {
 
   view = mountView(container, {
     title: "Media",
-    toolbar: [labeled("Type", type), labeled("Days", range), custom],
+    toolbar: [labeled("Type", type), labeled("Source", source), labeled("Days", range), custom],
     async load(out) {
       let r;
       try {
@@ -321,6 +347,8 @@ export function media(container) {
         api.mediaDaily({ from_ms: r.from, to_ms: r.to, media_types: state.type ? [state.type] : [] }),
         api.mediaStatus().catch(() => null),
       ]);
+      // The source filter is applied here: the query has no source parameter.
+      if (state.source) daily.rows = daily.rows.filter((row) => (row.services || ["windows"]).includes(state.source));
       if (status) out.append(nowPlayingCard(status));
       const head = el("div", { class: "section-head" }, el("h2", {}, "Watched and listened to, by day"));
       out.append(head);

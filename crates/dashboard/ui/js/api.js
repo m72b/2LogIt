@@ -38,6 +38,26 @@ export const api = {
   mediaSettings: () => invoke("get_media_settings"),
   setMediaSettings: (settings) => invoke("set_media_settings", { settings }),
   mediaStatus: () => invoke("media_status"),
+  // media servers (protocol 6). Records never contain tokens or passwords.
+  mediaServers: () => invoke("list_media_servers"),
+  addMediaServer: (kind, baseUrl, displayName) =>
+    invoke("add_media_server", { kind, baseUrl, displayName: displayName || null }),
+  removeMediaServer: (serverId) => invoke("remove_media_server", { serverId }),
+  setMediaServerEnabled: (serverId, enabled) => invoke("set_media_server_enabled", { serverId, enabled }),
+  testMediaServer: (serverId) => invoke("test_media_server", { serverId }),
+  // Clear the password field right after calling this; it is sent once.
+  jellyfinSignIn: (serverId, username, password) => invoke("jellyfin_sign_in", { serverId, username, password }),
+  // Creates a PIN and opens plex.tv's confirmation page in the browser; then
+  // poll plexPinPoll every 2 s until state is not "waiting".
+  plexPinStart: (serverId) => invoke("plex_pin_start", { serverId }),
+  plexPinPoll: (serverId, pinId) => invoke("plex_pin_poll", { serverId, pinId }),
+  plexSetToken: (serverId, token) => invoke("plex_set_token", { serverId, token }),
+  mediaServerSyncNow: (serverId) => invoke("media_server_sync_now", { serverId }),
+  mediaServerAcceptChanges: (serverId) => invoke("media_server_accept_changes", { serverId }),
+  mediaServerStatus: (serverId) => invoke("media_server_status", { serverId }),
+  stremioSettings: () => invoke("get_stremio_settings"),
+  setStremioSettings: (settings) => invoke("set_stremio_settings", { settings }),
+  stremioStatus: () => invoke("stremio_status"),
 };
 
 /** Human-readable explanation for a command error `{code, message}`. */
@@ -85,6 +105,8 @@ export function describeError(err) {
       return { title: "Not accepted", text: message };
     case "timeout":
       return { title: "Engine did not answer", text: message };
+    case "browser_error":
+      return { title: "Could not open the browser", text: message };
     default:
       return { title: "Request failed", text: message };
   }

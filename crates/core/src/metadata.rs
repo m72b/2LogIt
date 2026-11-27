@@ -81,6 +81,10 @@ meta_keys! {
     /// Last episode of a multi-episode file (`S01E01-E02` -> 2).
     EpisodeEndNumber => "episode_end_number": MetaType::Count,
     ReleaseYear => "release_year": MetaType::Count,
+    /// Device that played media on a media server (Jellyfin / Plex client
+    /// name, e.g. "Living Room TV (Jellyfin Android TV)"); a label, never an
+    /// address.
+    MediaDevice => "media_device": MetaType::Text(100),
     /// Whether the window/app ran elevated.
     Elevated => "elevated": MetaType::Bool,
 }

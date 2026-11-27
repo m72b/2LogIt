@@ -20,11 +20,12 @@
 //! and runs plan and apply inside one transaction.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use twologit_core::{
-    ActivityKind, Confidence, DeviceHint, ImportedSpan, SourceId, SubjectRef, TrackingMethod,
-    TzOffsetMin, UtcMillis,
+    ActivityKind, Confidence, DeviceHint, ImportedSpan, ProviderMetadata, SourceId, SubjectRef,
+    TrackingMethod, TzOffsetMin, UtcMillis,
 };
 
 use crate::edits;
@@ -35,7 +36,9 @@ use crate::spans;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirrorItem {
     pub external_id: String,
-    pub subject: SubjectRef,
+    /// Shared between the plays of one item (large histories repeat a few
+    /// thousand items tens of thousands of times).
+    pub subject: Arc<SubjectRef>,
     pub kind: ActivityKind,
     pub start_ms: UtcMillis,
     pub end_ms: UtcMillis,
@@ -43,6 +46,8 @@ pub struct MirrorItem {
     pub end_tz_offset_min: TzOffsetMin,
     pub tracking: TrackingMethod,
     pub confidence: Confidence,
+    /// Allow-listed span metadata (validated again on insert).
+    pub metadata: Option<Arc<ProviderMetadata>>,
 }
 
 /// What a sync would change.
@@ -75,10 +80,11 @@ pub struct MirrorCounts {
     pub unhidden: u64,
 }
 
-/// Existing spans of `source`: external id -> (span id, hidden by the mirror).
-fn existing(conn: &Connection, source: &SourceId) -> Result<HashMap<String, (i64, bool)>> {
+/// Existing spans of `source`: external id -> (span id, hidden by the
+/// mirror, start).
+fn existing(conn: &Connection, source: &SourceId) -> Result<HashMap<String, (i64, bool, i64)>> {
     let mut stmt = conn.prepare(
-        "SELECT s.id, s.external_id, h.span_id IS NOT NULL
+        "SELECT s.id, s.external_id, h.span_id IS NOT NULL, s.start_utc_ms
          FROM activity_spans AS s LEFT JOIN import_hidden AS h ON h.span_id = s.id
          WHERE s.source_id = ?1 AND s.external_id IS NOT NULL",
     )?;
@@ -87,12 +93,13 @@ fn existing(conn: &Connection, source: &SourceId) -> Result<HashMap<String, (i64
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, bool>(2)?,
+            r.get::<_, i64>(3)?,
         ))
     })?;
     let mut out = HashMap::new();
     for row in rows {
-        let (id, ext, hidden) = row?;
-        out.insert(ext, (id, hidden));
+        let (id, ext, hidden, start) = row?;
+        out.insert(ext, (id, hidden, start));
     }
     Ok(out)
 }
@@ -103,9 +110,22 @@ pub fn plan_mirror(
     source: &SourceId,
     items: &[MirrorItem],
 ) -> Result<MirrorPlan> {
+    plan_mirror_since(conn, source, items, None)
+}
+
+/// [`plan_mirror`] for data sets that drop their oldest entries on their own
+/// (a media server pruning old play history): with `hide_from` set, only
+/// stored spans starting at or after it can be hidden; older ones are kept as
+/// they are (the server no longer covers that time, it did not delete them).
+pub fn plan_mirror_since(
+    conn: &Connection,
+    source: &SourceId,
+    items: &[MirrorItem],
+    hide_from: Option<UtcMillis>,
+) -> Result<MirrorPlan> {
     let existing = existing(conn, source)?;
     let mut plan = MirrorPlan::default();
-    for (_, hidden) in existing.values() {
+    for (_, hidden, _) in existing.values() {
         if *hidden {
             plan.hidden_before += 1;
         } else {
@@ -119,14 +139,16 @@ pub fn plan_mirror(
         }
         match existing.get(&item.external_id) {
             None => plan.insert.push(i),
-            Some((id, true)) => plan.unhide.push(*id),
-            Some((_, false)) => {}
+            Some((id, true, _)) => plan.unhide.push(*id),
+            Some((_, false, _)) => {}
         }
     }
     let mut hide: Vec<i64> = existing
         .iter()
-        .filter(|(ext, (_, hidden))| !hidden && !seen.contains(ext.as_str()))
-        .map(|(_, (id, _))| *id)
+        .filter(|(ext, (_, hidden, start))| {
+            !hidden && !seen.contains(ext.as_str()) && hide_from.is_none_or(|from| *start >= from)
+        })
+        .map(|(_, (id, _, _))| *id)
         .collect();
     hide.sort_unstable();
     plan.hide = hide;
@@ -151,7 +173,7 @@ pub fn apply_mirror(
         let span = ImportedSpan {
             source: source.clone(),
             external_id: item.external_id.clone(),
-            subject: item.subject.clone(),
+            subject: (*item.subject).clone(),
             kind: item.kind,
             start_ms: item.start_ms,
             end_ms: item.end_ms,
@@ -160,7 +182,7 @@ pub fn apply_mirror(
             tracking: item.tracking,
             confidence: item.confidence,
             device: DeviceHint::Local,
-            metadata: None,
+            metadata: item.metadata.as_deref().cloned(),
         };
         if spans::insert_imported_span(tx, &span, subject_id, local_device_id, now)? {
             counts.inserted += 1;

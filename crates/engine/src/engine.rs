@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use std::path::PathBuf;
 
 use tokio::sync::oneshot;
-use twologit_core::config::MediaConfig;
-use twologit_core::query::{MediaSettings, Settings};
+use twologit_core::config::{MediaConfig, StremioConfig};
+use twologit_core::query::{MediaSettings, Settings, StremioSettings};
 use twologit_core::{
     AppPaths, Config, EndReason, GameSource, GamesConfig, ProviderContext, ProviderRegistry,
     SharedSink, SubjectKind, TrackingConfig,
@@ -30,6 +30,7 @@ use crate::games::toast::Notifier;
 use crate::games::{EngineGameHooks, GamesService};
 use crate::media::{MediaBackend, MediaControl, MediaInit, MediaProvider};
 use crate::reader::Reader;
+use crate::servers::{Servers, ServersConfig, ServersControl};
 use crate::session_end::{SystemEvent, SystemEventHandler};
 
 /// How long a suspend notification waits for the writer to close spans.
@@ -64,6 +65,9 @@ pub struct EngineSettings {
     /// Where media-controls sessions come from; `None`: no media provider
     /// (tests that must not record the machine's real media).
     pub media_backend: Option<MediaBackend>,
+    /// Media servers (Jellyfin, Plex) and the Stremio addon (`[stremio]`
+    /// in `servers.stremio`); `None`: none at all (tests).
+    pub servers: Option<ServersConfig>,
 }
 
 /// The Game Lobby database of the import.
@@ -87,6 +91,7 @@ impl Default for EngineSettings {
             notifications: true,
             media: MediaConfig::default(),
             media_backend: Some(MediaBackend::System),
+            servers: Some(ServersConfig::default()),
         }
     }
 }
@@ -103,6 +108,7 @@ impl EngineSettings {
             notifications: false,
             media: MediaConfig::default(),
             media_backend: None,
+            servers: None,
         }
     }
 }
@@ -124,6 +130,8 @@ struct EngineService {
     games: GamesService,
     media: Option<MediaControl>,
     media_config: Arc<Mutex<MediaConfig>>,
+    servers: Option<ServersControl>,
+    stremio_config: Arc<Mutex<StremioConfig>>,
 }
 
 impl EngineApi for EngineService {
@@ -203,6 +211,31 @@ impl EngineApi for EngineService {
                     .map(MediaControl::status)
                     .unwrap_or_default();
                 Box::pin(async move { Response::MediaStatus(status) })
+            }
+            Command::MediaServer(command) => match &self.servers {
+                Some(servers) => servers.request(command),
+                None => Box::pin(async {
+                    Response::error(ErrorCode::Unavailable, "media servers are not available")
+                }),
+            },
+            Command::GetStremioSettings => {
+                let config = *self
+                    .stremio_config
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                Box::pin(
+                    async move { Response::StremioSettings(StremioSettings::from_config(&config)) },
+                )
+            }
+            Command::SetStremioSettings(settings) => {
+                let config = settings.to_config();
+                if let Err(e) = config.validate() {
+                    let message = e.to_string();
+                    return Box::pin(
+                        async move { Response::error(ErrorCode::BadRequest, message) },
+                    );
+                }
+                self.set_settings(SettingsChange::Stremio(config))
             }
         }
     }
@@ -296,6 +329,7 @@ enum SettingsChange {
     IdleThreshold(u32),
     GameSource(GameSource),
     Media(MediaConfig),
+    Stremio(StremioConfig),
 }
 
 type SettingsJob = (SettingsChange, oneshot::Sender<Response>);
@@ -314,6 +348,8 @@ struct LiveSettings {
     gamelobby: Option<GlControl>,
     media: Arc<Mutex<MediaConfig>>,
     media_control: Option<MediaControl>,
+    stremio: Arc<Mutex<StremioConfig>>,
+    servers: Option<ServersControl>,
 }
 
 struct SettingsWriter {
@@ -354,6 +390,7 @@ fn apply_settings(live: &LiveSettings, change: SettingsChange) -> Response {
         SettingsChange::IdleThreshold(secs) => c.tracking.idle_threshold_secs = secs,
         SettingsChange::GameSource(source) => c.games.source = source,
         SettingsChange::Media(media) => c.media = media,
+        SettingsChange::Stremio(stremio) => c.stremio = stremio,
     });
     match result {
         Ok(config) => match change {
@@ -392,6 +429,19 @@ fn apply_settings(live: &LiveSettings, change: SettingsChange) -> Response {
                 );
                 Response::MediaSettings(MediaSettings::from_config(&config.media))
             }
+            SettingsChange::Stremio(_) => {
+                *live.stremio.lock().unwrap_or_else(PoisonError::into_inner) = config.stremio;
+                if let Some(servers) = &live.servers {
+                    servers.set_stremio(config.stremio);
+                }
+                tracing::info!(
+                    enabled = config.stremio.enabled,
+                    port = config.stremio.port,
+                    cinemeta = config.stremio.cinemeta,
+                    "Stremio settings changed"
+                );
+                Response::StremioSettings(StremioSettings::from_config(&config.stremio))
+            }
         },
         Err(e) => {
             tracing::error!(error = %e, "could not save the settings");
@@ -413,6 +463,7 @@ fn unavailable() -> Response {
 struct SystemEvents {
     apps: Option<AppsControl>,
     media: Option<MediaControl>,
+    servers: Option<ServersControl>,
     writer: WriterClient,
     clock: Arc<dyn Clock>,
     /// Suspend and resume each run once per sleep, although Windows may
@@ -470,6 +521,9 @@ impl SystemEventHandler for SystemEvents {
                 if let Some(media) = &self.media {
                     media.resume(now);
                 }
+                if let Some(servers) = &self.servers {
+                    servers.resume();
+                }
             }
             other => {
                 let change = match other {
@@ -493,6 +547,8 @@ pub struct Engine {
     providers: ProviderRegistry,
     /// The Game Lobby importer (stopped after the providers).
     gamelobby: Option<GlImporter>,
+    /// Media servers (stopped first: they feed the media provider).
+    servers: Option<Servers>,
     /// Single database writer; owns the read-write connection.
     writer: WriterHandle,
     /// Read-only connection for IPC queries.
@@ -603,6 +659,34 @@ impl Engine {
             providers.register(Box::new(media_provider))?;
         }
         let media_config = Arc::new(Mutex::new(settings.media));
+        let stremio_config = Arc::new(Mutex::new(
+            settings
+                .servers
+                .as_ref()
+                .map(|s| s.stremio)
+                .unwrap_or_default(),
+        ));
+        let servers = match settings.servers.clone() {
+            Some(config) => {
+                let client_id = writer
+                    .exec_blocking(|conn| twologit_storage::media_servers::client_id(conn))?;
+                match Servers::start(
+                    config,
+                    writer.client(),
+                    media.clone(),
+                    clock.clone(),
+                    client_id,
+                ) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        tracing::error!(error = %e, "could not start the media servers");
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let servers_control = servers.as_ref().map(Servers::control);
 
         let tracking = Arc::new(Mutex::new(settings.tracking.clone()));
         let games_config = Arc::new(Mutex::new(settings.games.clone()));
@@ -625,6 +709,8 @@ impl Engine {
                     gamelobby: gamelobby_control.clone(),
                     media: media_config.clone(),
                     media_control: media.clone(),
+                    stremio: stremio_config.clone(),
+                    servers: servers_control.clone(),
                 },
             },
             games: GamesService {
@@ -637,6 +723,8 @@ impl Engine {
             },
             media: media.clone(),
             media_config,
+            servers: servers_control.clone(),
+            stremio_config,
         });
         let server = IpcServer::serve(listener, api, ServerTimeouts::default());
 
@@ -650,6 +738,7 @@ impl Engine {
         let system_events = Arc::new(SystemEvents {
             apps,
             media,
+            servers: servers_control,
             writer: writer.client(),
             clock,
             suspended: AtomicBool::new(false),
@@ -658,6 +747,7 @@ impl Engine {
             server,
             providers,
             gamelobby,
+            servers,
             writer,
             reader,
             system_events,
@@ -702,11 +792,15 @@ impl Engine {
             server,
             mut providers,
             gamelobby,
+            servers,
             writer,
             reader,
             system_events,
         } = self;
         drop(system_events);
+        if let Some(mut servers) = servers {
+            servers.stop();
+        }
         providers.stop_all();
         if let Some(mut gamelobby) = gamelobby {
             gamelobby.stop();

@@ -40,6 +40,8 @@ use windows::Win32::UI::Shell::{
 use crate::apps::{PlayerHooks, ProcId};
 use tracker::{MediaOs, MediaTracker, SessionInfo, WebStatus};
 
+pub use tracker::RemoteSession;
+
 pub use classify::OpenedFile;
 
 /// Provider id (also the source id of media-controls spans).
@@ -216,6 +218,13 @@ enum MediaInput {
     Resume {
         at_ms: UtcMillis,
     },
+    /// All sessions of one media server (Feature 7b).
+    Remote {
+        source: String,
+        source_name: String,
+        detection: &'static str,
+        sessions: Vec<RemoteSession>,
+    },
     Stop,
 }
 
@@ -256,6 +265,23 @@ impl MediaControl {
     /// The user excluded (or re-included) the application `key`.
     pub fn set_app_excluded(&self, key: String, excluded: bool) {
         let _ = self.tx.send(MediaInput::AppExcluded { key, excluded });
+    }
+
+    /// The full current session list of one media server (live source
+    /// `source`); an empty list ends its sessions.
+    pub fn remote_sessions(
+        &self,
+        source: &str,
+        source_name: &str,
+        detection: &'static str,
+        sessions: Vec<RemoteSession>,
+    ) {
+        let _ = self.tx.send(MediaInput::Remote {
+            source: source.to_owned(),
+            source_name: source_name.to_owned(),
+            detection,
+            sessions,
+        });
     }
 
     /// What the provider sees right now.
@@ -524,6 +550,12 @@ fn run(
                 tracker.resume(at_ms);
                 refresh_at = Some(Instant::now());
             }
+            Ok(MediaInput::Remote {
+                source,
+                source_name,
+                detection,
+                sessions,
+            }) => tracker.remote_changed(&source, &source_name, detection, sessions),
             Ok(MediaInput::Stop) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }

@@ -1,6 +1,6 @@
 # ADR 0005: Windows media tracking (media controls and local players)
 
-Status: accepted (Feature 7a, backend). Feature 7b (Jellyfin, Plex, Stremio servers) is separate and not built.
+Status: accepted (Feature 7a, backend). Feature 7b (Jellyfin, Plex, Stremio) is [ADR 0006](0006-media-servers.md); it changed the tracker's open-span slot from per source to per item (one span for the same playback across sources).
 
 ## Context
 
