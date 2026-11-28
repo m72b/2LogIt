@@ -582,9 +582,11 @@ impl Job {
             .and_then(|mut s| precheck(&mut s).map(|()| s))
         {
             Ok(s) => s,
+            // `finished` is set before replying, so a request sent right
+            // after this answer never sees a stale "running" import.
             Err(message) => {
-                let _ = reply.send(Response::error(ErrorCode::BadRequest, message));
                 self.finished.store(true, Ordering::SeqCst);
+                let _ = reply.send(Response::error(ErrorCode::BadRequest, message));
                 return;
             }
         };
@@ -596,13 +598,13 @@ impl Job {
         let rec = match created {
             Ok(Some(rec)) => rec,
             Ok(None) => {
-                let _ = reply.send(Response::error(ErrorCode::Internal, "the import was lost"));
                 self.finished.store(true, Ordering::SeqCst);
+                let _ = reply.send(Response::error(ErrorCode::Internal, "the import was lost"));
                 return;
             }
             Err(e) => {
-                let _ = reply.send(error_response(&e));
                 self.finished.store(true, Ordering::SeqCst);
+                let _ = reply.send(error_response(&e));
                 return;
             }
         };
