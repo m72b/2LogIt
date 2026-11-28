@@ -173,6 +173,14 @@ impl EngineApi for FakeData {
                 rows: vec![],
                 truncated: false,
             }),
+            DataQuery::MediaViewsDaily(q) => {
+                Response::MediaViewsDaily(twologit_ipc::model::MediaViewsDaily {
+                    from_ms: q.from_ms,
+                    to_ms: q.to_ms,
+                    rows: vec![],
+                    truncated: false,
+                })
+            }
             DataQuery::MediaSessions(q) => Response::MediaSessions(twologit_ipc::model::Page {
                 items: vec![],
                 total: 0,

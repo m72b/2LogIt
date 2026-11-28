@@ -3,6 +3,7 @@ import { badge, el, keyValues } from "../dom.js";
 import { startEngineButton } from "../engine-controls.js";
 import { formatTime, formatUptime } from "../format.js";
 import { mountView } from "../view.js";
+import { importsBlock } from "./imports.js";
 import { mediaServersBlock, stremioBlock } from "./media-servers.js";
 
 const AUTOSTART_TEXT = {
@@ -608,7 +609,7 @@ export function settings(container) {
         out.append(el("p", { class: notice.kind === "ok" ? "notice ok" : "notice err", role: "status" }, notice.text));
         notice = null;
       }
-      out.append(...autostartSection(info), ...idleSection(status, current, currentError), ...gamesSection(status, games, lobby, gamesError), ...mediaSection(status, media, mediaStatus, mediaError), ...(status ? [mediaServersBlock(servers, serversError), stremioBlock(stremio, stremioStatus, stremioError)] : []), ...engineSection(status, statusError));
+      out.append(...autostartSection(info), ...idleSection(status, current, currentError), ...gamesSection(status, games, lobby, gamesError), ...mediaSection(status, media, mediaStatus, mediaError), ...(status ? [mediaServersBlock(servers, serversError), stremioBlock(stremio, stremioStatus, stremioError), importsBlock()] : []), ...engineSection(status, statusError));
     },
   });
 }

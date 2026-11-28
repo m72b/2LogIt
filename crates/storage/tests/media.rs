@@ -355,7 +355,7 @@ fn ranges_are_validated() {
             from_ms: D0,
             to_ms: D0 + DAY,
             subject_id: None,
-            media_types: vec![MediaType::Show; 5],
+            media_types: vec![MediaType::Show; 7],
         },
         NOW,
     );

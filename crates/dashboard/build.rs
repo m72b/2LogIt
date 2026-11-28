@@ -54,6 +54,13 @@ fn main() {
             "get_stremio_settings",
             "set_stremio_settings",
             "stremio_status",
+            "import_pick_file",
+            "import_status",
+            "list_imports",
+            "cancel_import",
+            "remove_import",
+            "import_accept_changes",
+            "media_views_daily",
         ]));
     tauri_build::try_build(attributes).expect("failed to run tauri-build");
 }

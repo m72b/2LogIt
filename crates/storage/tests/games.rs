@@ -754,7 +754,7 @@ fn a_populated_v2_database_upgrades_to_v3() {
         .unwrap();
     }
     let mut db = Database::open(&path).unwrap();
-    assert_eq!(db.schema_version(), 4);
+    assert_eq!(db.schema_version(), 5);
     let count = |db: &Database, sql: &str| -> i64 {
         db.connection().query_row(sql, [], |r| r.get(0)).unwrap()
     };

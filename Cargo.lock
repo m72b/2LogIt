@@ -4032,6 +4032,8 @@ dependencies = [
 name = "twologit-engine"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
+ "flate2",
  "futures-util",
  "httparse",
  "rusqlite",
@@ -4039,6 +4041,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

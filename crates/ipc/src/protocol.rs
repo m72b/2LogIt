@@ -166,22 +166,74 @@
 //!   - `{"type":"stremio_status"}` -> `{"type":"stremio_status",
 //!     ...StremioStatus}` (listening, addon_url to install in Stremio, error,
 //!     event counters).
+//! * 7: file imports (Feature 8a, ADR 0007): Spotify streaming history and
+//!   YouTube watch history from files the user picked. Records
+//!   (`ImportKind`, `ImportHint`, `ImportState`, `ImportCounts`,
+//!   `ImportPhase`, `ImportProgress`, `ImportRecord`, `MediaViewsDailyQuery`,
+//!   `MediaViewDayRow`, `MediaViewsDaily`) are in `twologit_core::query`.
+//!   Changed records: `MediaType` gained `podcast` and `audiobook` (podcast
+//!   episodes are grouped by podcast in `media_daily`); `MediaSessionRecord`
+//!   gained `album` and `chapter`; `media_types` accepts at most 6 entries.
+//!   New sources: `spotify.import` (plays, `media_playback` spans, service
+//!   `spotify`) and `youtube.import` (views, service `youtube`). Nothing is
+//!   sent anywhere; the file's path and name are never stored, logged or
+//!   returned.
+//!
+//!   Engine commands (10 s timeout; `remove_import` and
+//!   `import_accept_changes` 35 s):
+//!
+//!   - `{"type":"import_file","path":"C:\\...\\my_spotify_data.zip",
+//!     "kind":"auto"|"spotify"|"youtube"}` (`kind` optional, default `auto`)
+//!     -> `{"type":"import", ...ImportRecord}` with `state: "running"` at
+//!     once; the work runs on its own thread (poll `import_status`). The
+//!     path must be a regular local `.zip` (<= 2 GiB) or `.json` (<= 256
+//!     MiB) file: `bad_request` otherwise (directory, device, UNC / `\\?\`
+//!     path, link, other extension, too large). `conflict` while another
+//!     import runs. The dashboard's `import_pick_file` command opens the
+//!     Windows file dialog and sends this itself; the page never sees the
+//!     path.
+//!   - `{"type":"import_status","id":3}` -> `import` (with `progress` while
+//!     running). `not_found` for an unknown id.
+//!   - `{"type":"list_imports"}` -> `{"type":"imports","items":[ImportRecord
+//!     ...]}`, newest first (at most 200).
+//!   - `{"type":"cancel_import","id":3}` -> `import` (`cancelled` once the
+//!     current batch is written; plays written so far stay until removed).
+//!     `conflict` if it is not running.
+//!   - `{"type":"remove_import","id":3}` -> `imports` (remaining). Deletes
+//!     the plays / views that no other import contains (with their
+//!     corrections and tags) and shows again what this import had hidden.
+//!     Irreversible except by importing the file again: the UI must
+//!     confirm. `conflict` while it runs.
+//!   - `{"type":"import_accept_changes","id":3}` -> `import`: applies the
+//!     hiding the mass-change guard held back (`state: "guard"`).
+//!     `conflict` if nothing waits or a newer import of that kind exists.
+//!
+//!   Reads (reader thread):
+//!
+//!   - `{"type":"media_views_daily","from_ms":..,"to_ms":..,"subject_id":
+//!     null,"media_types":["video"]}` -> `{"type":"media_views_daily",
+//!     "from_ms":..,"to_ms":..,"rows":[MediaViewDayRow{local_date,
+//!     media_type,subject_id,subject_kind,name,view_count,item_count,
+//!     services,channels}],"truncated":false}`: YouTube views per video /
+//!     artist per local day. Views have no duration and are in no time
+//!     total (`get_totals`, `media_daily`, games). At most 400 days.
 
 use serde::{Deserialize, Serialize};
 use twologit_core::GameSource;
 use twologit_core::query::{
     CandidateAnswer, CategoryRecord, DbInfo, DeviceRecord, GameCandidateRecord, GameLobbyStatus,
-    GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, MediaDaily,
-    MediaDailyQuery, MediaServerKind, MediaServerRecord, MediaServerTest, MediaSessionRecord,
-    MediaSessionsQuery, MediaSettings, MediaStatus, Page, PlexPin, PlexPinStatus, Settings,
-    SourceRecord, SpanDetail, SpanQuery, SpanRecord, StremioSettings, StremioStatus, SubjectQuery,
-    SubjectRecord, Totals, TotalsQuery,
+    GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, ImportHint, ImportRecord,
+    MediaDaily, MediaDailyQuery, MediaServerKind, MediaServerRecord, MediaServerTest,
+    MediaSessionRecord, MediaSessionsQuery, MediaSettings, MediaStatus, MediaViewsDaily,
+    MediaViewsDailyQuery, Page, PlexPin, PlexPinStatus, Settings, SourceRecord, SpanDetail,
+    SpanQuery, SpanRecord, StremioSettings, StremioStatus, SubjectQuery, SubjectRecord, Totals,
+    TotalsQuery,
 };
 use twologit_core::secret::SecretString;
 
 /// Bump on any incompatible change to the messages below or to the records
 /// in `twologit_core::query`.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -339,6 +391,35 @@ pub enum Request {
     SetStremioSettings(StremioSettings),
     /// -> [`Response::StremioStatus`]
     StremioStatus,
+
+    // ---- file imports (protocol 7) ----
+    /// -> [`Response::Import`]. The path is redacted in `Debug` and never
+    /// stored or logged.
+    ImportFile {
+        path: SecretString,
+        #[serde(default)]
+        kind: ImportHint,
+    },
+    /// -> [`Response::Import`]
+    ImportStatus {
+        id: i64,
+    },
+    /// -> [`Response::Imports`]
+    ListImports,
+    /// -> [`Response::Import`]
+    CancelImport {
+        id: i64,
+    },
+    /// -> [`Response::Imports`] (the remaining list)
+    RemoveImport {
+        id: i64,
+    },
+    /// -> [`Response::Import`]
+    ImportAcceptChanges {
+        id: i64,
+    },
+    /// -> [`Response::MediaViewsDaily`]. Fields of [`MediaViewsDailyQuery`] are inline.
+    MediaViewsDaily(MediaViewsDailyQuery),
 }
 
 impl Request {
@@ -354,6 +435,10 @@ impl Request {
                 | Request::PlexSetToken { .. }
                 | Request::MediaServerSyncNow { .. }
                 | Request::MediaServerAcceptChanges { .. }
+                // Slow database work (protocol 7): removing or accepting an
+                // import of a few hundred thousand plays.
+                | Request::RemoveImport { .. }
+                | Request::ImportAcceptChanges { .. }
         )
     }
 }
@@ -409,6 +494,29 @@ pub enum MediaServerCommand {
     StremioStatus,
 }
 
+/// The file-import requests (protocol 7), as handed to the engine's import
+/// service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportCommand {
+    Start {
+        path: SecretString,
+        kind: ImportHint,
+    },
+    Status {
+        id: i64,
+    },
+    List,
+    Cancel {
+        id: i64,
+    },
+    Remove {
+        id: i64,
+    },
+    AcceptChanges {
+        id: i64,
+    },
+}
+
 /// The write / settings requests, as handed to [`crate::EngineApi::command`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -444,6 +552,7 @@ pub enum Command {
     MediaServer(MediaServerCommand),
     GetStremioSettings,
     SetStremioSettings(StremioSettings),
+    Import(ImportCommand),
 }
 
 impl Command {
@@ -555,6 +664,17 @@ impl Command {
             Request::StremioStatus => Command::MediaServer(MediaServerCommand::StremioStatus),
             Request::GetStremioSettings => Command::GetStremioSettings,
             Request::SetStremioSettings(s) => Command::SetStremioSettings(*s),
+            Request::ImportFile { path, kind } => Command::Import(ImportCommand::Start {
+                path: path.clone(),
+                kind: *kind,
+            }),
+            Request::ImportStatus { id } => Command::Import(ImportCommand::Status { id: *id }),
+            Request::ListImports => Command::Import(ImportCommand::List),
+            Request::CancelImport { id } => Command::Import(ImportCommand::Cancel { id: *id }),
+            Request::RemoveImport { id } => Command::Import(ImportCommand::Remove { id: *id }),
+            Request::ImportAcceptChanges { id } => {
+                Command::Import(ImportCommand::AcceptChanges { id: *id })
+            }
             _ => return None,
         })
     }
@@ -576,6 +696,7 @@ pub enum DataQuery {
     GamesDaily(GamesDailyQuery),
     MediaDaily(MediaDailyQuery),
     MediaSessions(MediaSessionsQuery),
+    MediaViewsDaily(MediaViewsDailyQuery),
 }
 
 impl DataQuery {
@@ -595,6 +716,7 @@ impl DataQuery {
             Request::GamesDaily(q) => DataQuery::GamesDaily(q.clone()),
             Request::MediaDaily(q) => DataQuery::MediaDaily(q.clone()),
             Request::MediaSessions(q) => DataQuery::MediaSessions(q.clone()),
+            Request::MediaViewsDaily(q) => DataQuery::MediaViewsDaily(q.clone()),
             Request::Hello { .. }
             | Request::Ping
             | Request::GetStatus
@@ -627,7 +749,13 @@ impl DataQuery {
             | Request::MediaServerStatus { .. }
             | Request::GetStremioSettings
             | Request::SetStremioSettings(_)
-            | Request::StremioStatus => {
+            | Request::StremioStatus
+            | Request::ImportFile { .. }
+            | Request::ImportStatus { .. }
+            | Request::ListImports
+            | Request::CancelImport { .. }
+            | Request::RemoveImport { .. }
+            | Request::ImportAcceptChanges { .. } => {
                 return None;
             }
         })
@@ -685,6 +813,14 @@ pub enum Response {
     PlexPinStatus(Box<PlexPinStatus>),
     StremioSettings(StremioSettings),
     StremioStatus(StremioStatus),
+    /// Answer to `import_file`, `import_status`, `cancel_import`,
+    /// `import_accept_changes`.
+    Import(Box<ImportRecord>),
+    /// Answer to `list_imports` / `remove_import`: newest first.
+    Imports {
+        items: Vec<ImportRecord>,
+    },
+    MediaViewsDaily(MediaViewsDaily),
     Error {
         code: ErrorCode,
         message: String,
@@ -1011,6 +1147,55 @@ mod tests {
         let status = Response::StremioStatus(StremioStatus::default());
         let json = serde_json::to_string(&status).unwrap();
         assert!(json.starts_with(r#"{"type":"stremio_status""#), "{json}");
+    }
+
+    #[test]
+    fn import_requests_wire_format() {
+        let r: Request =
+            serde_json::from_str(r#"{"type":"import_file","path":"C:\\Users\\me\\data.zip"}"#)
+                .unwrap();
+        assert!(
+            !format!("{r:?}").contains("data.zip"),
+            "the path is redacted"
+        );
+        let Some(Command::Import(ImportCommand::Start { path, kind })) = Command::from_request(&r)
+        else {
+            panic!("{r:?}")
+        };
+        assert_eq!(
+            (path.expose(), kind),
+            (r"C:\Users\me\data.zip", ImportHint::Auto)
+        );
+        let r: Request =
+            serde_json::from_str(r#"{"type":"import_file","path":"x","kind":"youtube"}"#).unwrap();
+        assert!(matches!(
+            r,
+            Request::ImportFile {
+                kind: ImportHint::Youtube,
+                ..
+            }
+        ));
+        for (t, slow) in [
+            (r#"{"type":"import_status","id":1}"#, false),
+            (r#"{"type":"list_imports"}"#, false),
+            (r#"{"type":"cancel_import","id":1}"#, false),
+            (r#"{"type":"remove_import","id":1}"#, true),
+            (r#"{"type":"import_accept_changes","id":1}"#, true),
+        ] {
+            let r: Request = serde_json::from_str(t).unwrap();
+            assert!(Command::from_request(&r).is_some(), "{t}");
+            assert!(DataQuery::from_request(&r).is_none(), "{t}");
+            assert_eq!(r.is_network(), slow, "{t}");
+        }
+        let r: Request =
+            serde_json::from_str(r#"{"type":"media_views_daily","from_ms":0,"to_ms":1}"#).unwrap();
+        assert!(matches!(
+            DataQuery::from_request(&r),
+            Some(DataQuery::MediaViewsDaily(_))
+        ));
+        let json = serde_json::to_string(&Response::Imports { items: vec![] }).unwrap();
+        assert_eq!(json, r#"{"type":"imports","items":[]}"#);
+        assert_eq!(PROTOCOL_VERSION, 7);
     }
 
     #[test]

@@ -350,6 +350,62 @@ pub(crate) fn music_item(
     })
 }
 
+/// A podcast episode (Feature 8a): `podcast_episode` `<show>|<episode>`
+/// under its `podcast` `<show>`. The key equals the `music_track` key Windows'
+/// media controls give the same episode playing in Spotify (artist = show),
+/// so the import can recognise a live recording of it.
+pub(crate) fn podcast_episode_item(show: &str, episode: &str) -> Option<MediaItem> {
+    let episode = clean(episode);
+    if episode.is_empty() {
+        return None;
+    }
+    let show = clean(show);
+    let mut subject = SubjectRef::new(
+        SubjectKind::PodcastEpisode,
+        format!("{}|{}", norm(&show), norm(&episode)),
+        episode.clone(),
+    )
+    .with_category_hint("music");
+    if !show.is_empty() {
+        subject = subject.with_parent(
+            SubjectRef::new(SubjectKind::Podcast, norm(&show), show.clone())
+                .with_category_hint("music"),
+        );
+    }
+    Some(MediaItem {
+        subject: valid(subject)?,
+        media_type: MediaType::Podcast,
+        metadata: ProviderMetadata::new(),
+    })
+}
+
+/// An audiobook (Feature 8a), keyed by its normalised title; the chapter
+/// goes into the span's `chapter_title` metadata.
+pub(crate) fn audiobook_item(title: &str, chapter: Option<&str>) -> Option<MediaItem> {
+    let title = clean(title);
+    if title.is_empty() {
+        return None;
+    }
+    let subject = valid(
+        SubjectRef::new(SubjectKind::Audiobook, norm(&title), title).with_category_hint("music"),
+    )?;
+    let mut metadata = ProviderMetadata::new();
+    if let Some(chapter) = chapter.map(clean).filter(|c| !c.is_empty()) {
+        let _ = metadata.insert(MetaKey::ChapterTitle, chapter);
+    }
+    Some(MediaItem {
+        subject,
+        media_type: MediaType::Audiobook,
+        metadata,
+    })
+}
+
+/// Trimmed, whitespace-collapsed, at most 200 characters (for metadata
+/// values such as an album name).
+pub(crate) fn clean_text(s: &str) -> String {
+    clean(s)
+}
+
 /// A parsed video name; `allow_movie` = the name is a file name (local
 /// players), where "title + year" really means a movie.
 fn from_parsed(

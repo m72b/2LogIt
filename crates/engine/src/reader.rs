@@ -287,6 +287,9 @@ fn answer(db: &ReadOnlyDatabase, query: DataQuery, clock: &dyn Clock) -> (Respon
         DataQuery::MediaSessions(q) => {
             media_queries::media_sessions(conn, &q, clock.now_ms()).map(Response::MediaSessions)
         }
+        DataQuery::MediaViewsDaily(q) => {
+            media_queries::media_views_daily(conn, &q).map(Response::MediaViewsDaily)
+        }
     };
     match result {
         Ok(response) => (response, false),

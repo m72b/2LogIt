@@ -62,6 +62,13 @@ pub const MIGRATIONS: &[Migration] = &[
         // Only creates tables.
         disable_foreign_keys: false,
     },
+    Migration {
+        version: 5,
+        name: "file_imports",
+        sql: include_str!("../migrations/0005_file_imports.sql"),
+        // Only creates tables.
+        disable_foreign_keys: false,
+    },
 ];
 
 /// Highest schema version this build understands.

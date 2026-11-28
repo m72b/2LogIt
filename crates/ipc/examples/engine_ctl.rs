@@ -24,6 +24,9 @@
 //!   set-media controls|players|mpc-web on|off | set-media-port <port>
 //!   media-daily [days] [show|movie|video|music ...]   one row per group per day
 //!   media-sessions <subject id> [days]     playback spans of a show/movie/...
+//!   import <path> [auto|spotify|youtube]   import a history file (Feature 8a)
+//!   imports | import-status <id> | cancel-import <id> | remove-import <id>
+//!   import-accept <id> | views-daily [days]
 //!
 //! Data commands print the engine's JSON response.
 
@@ -32,8 +35,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use twologit_core::GameSource;
 use twologit_ipc::model::{
-    CandidateAnswer, GameQuery, GamesDailyQuery, MediaDailyQuery, MediaSessionsQuery, MediaType,
-    SpanQuery, SubjectQuery, TotalsGroupBy, TotalsQuery,
+    CandidateAnswer, GameQuery, GamesDailyQuery, ImportHint, MediaDailyQuery, MediaSessionsQuery,
+    MediaType, MediaViewsDailyQuery, SecretString, SpanQuery, SubjectQuery, TotalsGroupBy,
+    TotalsQuery,
 };
 use twologit_ipc::{Client, IpcError};
 
@@ -68,7 +72,8 @@ fn usage(problem: &str) -> ! {
          unmark-game <id>|games [limit] [search]|games-daily [days] [game id]|games-settings|\
          set-game-source engine|gamelobby|gl-status|gl-sync|gl-accept|media-status|\
          media-settings|set-media controls|players|mpc-web on|off|set-media-port <port>|\
-         media-daily [days] [types]|media-sessions <id> [days]"
+         media-daily [days] [types]|media-sessions <id> [days]|import <path> [kind]|imports|\
+         import-status <id>|cancel-import <id>|remove-import <id>|import-accept <id>|views-daily [days]"
     );
     std::process::exit(64);
 }
@@ -91,6 +96,46 @@ async fn run(command: &str, args: &[String]) -> Result<(), IpcError> {
         "shutdown" => {
             client.shutdown().await?;
             println!("engine acknowledged shutdown");
+        }
+        "import" => {
+            let path = args.first().unwrap_or_else(|| usage("import needs a path"));
+            let kind = match args.get(1).map(String::as_str) {
+                None | Some("auto") => ImportHint::Auto,
+                Some("spotify") => ImportHint::Spotify,
+                Some("youtube") => ImportHint::Youtube,
+                Some(other) => usage(&format!("unknown kind '{other}'")),
+            };
+            print_json(
+                &client
+                    .import_file(SecretString::new(path.clone()), kind)
+                    .await?,
+            );
+        }
+        "imports" => print_json(&client.list_imports().await?),
+        "import-status" | "cancel-import" | "remove-import" | "import-accept" => {
+            let id: i64 = args
+                .first()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(|| usage("needs an import id"));
+            match command {
+                "import-status" => print_json(&client.import_status(id).await?),
+                "cancel-import" => print_json(&client.cancel_import(id).await?),
+                "remove-import" => print_json(&client.remove_import(id).await?),
+                _ => print_json(&client.import_accept_changes(id).await?),
+            }
+        }
+        "views-daily" => {
+            let days: i64 = arg(args, 0, 30);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64);
+            let q = MediaViewsDailyQuery {
+                from_ms: now - days * 86_400_000,
+                to_ms: now,
+                subject_id: None,
+                media_types: vec![],
+            };
+            print_json(&client.media_views_daily(&q).await?);
         }
         "db-info" => print_json(&client.db_info().await?),
         "devices" => print_json(&client.devices().await?),

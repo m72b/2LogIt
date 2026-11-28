@@ -651,6 +651,10 @@ pub enum MediaType {
     Movie,
     Video,
     Music,
+    /// Podcast episodes grouped by podcast (protocol 7).
+    Podcast,
+    /// Audiobooks (protocol 7).
+    Audiobook,
 }
 
 impl MediaType {
@@ -659,6 +663,8 @@ impl MediaType {
         MediaType::Movie,
         MediaType::Video,
         MediaType::Music,
+        MediaType::Podcast,
+        MediaType::Audiobook,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -667,6 +673,8 @@ impl MediaType {
             MediaType::Movie => "movie",
             MediaType::Video => "video",
             MediaType::Music => "music",
+            MediaType::Podcast => "podcast",
+            MediaType::Audiobook => "audiobook",
         }
     }
 }
@@ -771,6 +779,10 @@ pub struct MediaSessionRecord {
     pub episode_end: Option<u64>,
     pub year: Option<u64>,
     pub track_number: Option<u64>,
+    /// Album of a track (Spotify imports, protocol 7).
+    pub album: Option<String>,
+    /// Chapter of an audiobook (Spotify imports, protocol 7).
+    pub chapter: Option<String>,
     /// App that played it, when known.
     pub media_app: Option<String>,
     /// `windows`, `jellyfin`, `plex` or `stremio` (protocol 6).
@@ -1076,9 +1088,243 @@ pub struct StremioStatus {
     pub last_event_utc_ms: Option<UtcMillis>,
 }
 
+// ---------------------------------------------------------------- file imports (protocol 7)
+
+/// What an imported file is (detected from its content, ADR 0007).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportKind {
+    /// Spotify "Extended streaming history" (`Streaming_History_Audio_*.json`,
+    /// `Streaming_History_Video_*.json`): every play since the account began,
+    /// times to the second.
+    SpotifyExtended,
+    /// Spotify "Account data" streaming history of the past year
+    /// (`StreamingHistory_music_*.json`, `StreamingHistory_podcast_*.json`):
+    /// end times to the minute.
+    SpotifyAccount,
+    /// Google Takeout YouTube / YouTube Music watch history
+    /// (`watch-history.json`): views without durations.
+    Youtube,
+}
+
+impl ImportKind {
+    pub const ALL: &'static [ImportKind] = &[
+        ImportKind::SpotifyExtended,
+        ImportKind::SpotifyAccount,
+        ImportKind::Youtube,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ImportKind::SpotifyExtended => "spotify_extended",
+            ImportKind::SpotifyAccount => "spotify_account",
+            ImportKind::Youtube => "youtube",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|k| k.as_str() == s)
+    }
+}
+
+/// What the user says the file is (`import_file.kind`); `auto` detects it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportHint {
+    #[default]
+    Auto,
+    Spotify,
+    Youtube,
+}
+
+/// Lifecycle of an import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportState {
+    /// Reading / writing now (see `progress`).
+    Running,
+    /// Finished.
+    Done,
+    /// Finished, but hiding earlier imported plays that are missing from this
+    /// file was held back by the mass-change guard (`message`); apply with
+    /// `import_accept_changes`.
+    Guard,
+    /// The file was refused or reading it failed (`message`). Plays written
+    /// before a failure in the write phase stay until the import is removed.
+    Failed,
+    /// Cancelled by the user or by the engine stopping; as `failed`.
+    Cancelled,
+}
+
+impl ImportState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ImportState::Running => "running",
+            ImportState::Done => "done",
+            ImportState::Guard => "guard",
+            ImportState::Failed => "failed",
+            ImportState::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [
+            ImportState::Running,
+            ImportState::Done,
+            ImportState::Guard,
+            ImportState::Failed,
+            ImportState::Cancelled,
+        ]
+        .into_iter()
+        .find(|k| k.as_str() == s)
+    }
+}
+
+/// Figures of one import (plays for Spotify, views for YouTube).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportCounts {
+    /// Entries read from the file.
+    pub entries: u64,
+    /// Plays / views of this file now in the database (`inserted` +
+    /// `already_present`).
+    pub imported: u64,
+    /// New plays / views stored by this import.
+    pub inserted: u64,
+    /// Already stored by an earlier import (same play, or the same play in
+    /// the other Spotify format).
+    pub already_present: u64,
+    /// Played less than 30 s (Spotify; same rule as live media tracking).
+    pub skipped_short: u64,
+    /// Played in a Spotify private session (`incognito_mode`).
+    pub skipped_private: u64,
+    /// Already recorded live on this PC (Windows media controls).
+    pub skipped_live: u64,
+    /// YouTube ads ("From Google Ads").
+    pub skipped_ads: u64,
+    /// Removed / private videos, entries without a title.
+    pub skipped_removed: u64,
+    /// Anything else not imported: other entry types (searches, the other
+    /// format), bad times, names failing the privacy checks.
+    pub skipped_other: u64,
+    /// Plays of earlier imports of the same kind hidden because this (newer)
+    /// file covers their time but no longer contains them.
+    pub hidden: u64,
+    /// Hidden plays shown again because this file contains them.
+    pub unhidden: u64,
+    /// Plays that would be hidden, held back by the guard (`state: guard`).
+    pub pending_hide: u64,
+}
+
+/// Phase of a running import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportPhase {
+    /// Reading the whole file once to validate it (nothing written yet).
+    Checking,
+    /// Reading it again and writing plays in batches.
+    Writing,
+    /// Mirror step (hiding plays missing from a newer file).
+    Finishing,
+}
+
+/// Progress of a running import (`bytes_*` of the decompressed JSON).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportProgress {
+    pub phase: ImportPhase,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub entries_done: u64,
+}
+
+/// One file import (`import_file`, `import_status`, `list_imports`). The
+/// file's path and name are never stored or returned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportRecord {
+    pub id: i64,
+    /// `None` until the file's content was recognised.
+    pub kind: Option<ImportKind>,
+    pub state: ImportState,
+    pub started_utc_ms: UtcMillis,
+    pub finished_utc_ms: Option<UtcMillis>,
+    /// Time span of the file's plays / views (first start .. last end).
+    pub window_from_utc_ms: Option<UtcMillis>,
+    pub window_to_utc_ms: Option<UtcMillis>,
+    pub counts: ImportCounts,
+    /// Why it failed, the guard's warning, or a note.
+    pub message: Option<String>,
+    /// A complete export (a ZIP with all history files of its kind): only such
+    /// imports hide earlier plays missing from them. A single JSON file only
+    /// adds (alse).
+    pub mirror: bool,
+    /// While `running`.
+    pub progress: Option<ImportProgress>,
+}
+
+/// Parameters of `media_views_daily` (protocol 7): YouTube views per local
+/// day for days overlapping `[from_ms, to_ms)` (at most 400 days).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaViewsDailyQuery {
+    pub from_ms: UtcMillis,
+    pub to_ms: UtcMillis,
+    /// Only this group (video, artist) or item.
+    #[serde(default)]
+    pub subject_id: Option<i64>,
+    /// Only these media types (`video`, `music`); empty = all.
+    #[serde(default)]
+    pub media_types: Vec<MediaType>,
+}
+
+/// Views of one video / artist on one local day (`media_views_daily`).
+/// Views have no duration and are never part of any time total.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaViewDayRow {
+    /// `YYYY-MM-DD` in the view's local time.
+    pub local_date: String,
+    pub media_type: MediaType,
+    /// The group subject (a `video`, or the `artist` of a YouTube Music track).
+    pub subject_id: i64,
+    pub subject_kind: SubjectKind,
+    pub name: String,
+    pub view_count: u64,
+    /// Distinct items viewed (videos, tracks).
+    pub item_count: u64,
+    /// `youtube`.
+    pub services: Vec<String>,
+    /// Channel names of the views, when known.
+    pub channels: Vec<String>,
+}
+
+/// Result of `media_views_daily`: newest day first, then most views.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaViewsDaily {
+    pub from_ms: UtcMillis,
+    pub to_ms: UtcMillis,
+    pub rows: Vec<MediaViewDayRow>,
+    /// More rows existed than [`MAX_MEDIA_DAY_ROWS`].
+    pub truncated: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_wire_forms() {
+        assert_eq!(
+            serde_json::to_string(&ImportKind::SpotifyExtended).unwrap(),
+            "\"spotify_extended\""
+        );
+        for k in ImportKind::ALL {
+            assert_eq!(ImportKind::parse(k.as_str()), Some(*k));
+        }
+        assert_eq!(ImportState::parse("guard"), Some(ImportState::Guard));
+        assert_eq!(ImportState::parse("x"), None);
+        let h: ImportHint = serde_json::from_str("\"youtube\"").unwrap();
+        assert_eq!(h, ImportHint::Youtube);
+        assert_eq!(ImportHint::default(), ImportHint::Auto);
+        let q: MediaViewsDailyQuery = serde_json::from_str(r#"{"from_ms":0,"to_ms":1}"#).unwrap();
+        assert!(q.media_types.is_empty() && q.subject_id.is_none());
+    }
 
     #[test]
     fn media_wire_forms() {

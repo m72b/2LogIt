@@ -85,6 +85,10 @@ meta_keys! {
     /// name, e.g. "Living Room TV (Jellyfin Android TV)"); a label, never an
     /// address.
     MediaDevice => "media_device": MetaType::Text(100),
+    /// Album of a music track (Feature 8a: Spotify history import).
+    Album => "album": MetaType::Text(200),
+    /// Chapter of an audiobook (the audiobook is the subject).
+    ChapterTitle => "chapter_title": MetaType::Text(200),
     /// Whether the window/app ran elevated.
     Elevated => "elevated": MetaType::Bool,
 }

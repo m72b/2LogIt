@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-import-accept-changes"
+description = "Enables the import_accept_changes command without any pre-configured scope."
+commands.allow = ["import_accept_changes"]
+
+[[permission]]
+identifier = "deny-import-accept-changes"
+description = "Denies the import_accept_changes command without any pre-configured scope."
+commands.deny = ["import_accept_changes"]

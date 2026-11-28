@@ -19,7 +19,7 @@ use twologit_ipc::{
 };
 use twologit_storage::{
     Clock, Database, Error as StorageError, WriterClient, WriterConfig, WriterHandle, WriterStats,
-    edits, games as store, queries,
+    edits, file_imports, games as store, queries,
 };
 
 use crate::apps::{AppsControl, AppsInit, AppsProvider, GamesInit, SessionChange};
@@ -28,6 +28,7 @@ use crate::error::{EngineError, Result};
 use crate::games::gamelobby::{self, GlConfig, GlControl, GlImporter};
 use crate::games::toast::Notifier;
 use crate::games::{EngineGameHooks, GamesService};
+use crate::imports::{Imports, Limits as ImportLimits};
 use crate::media::{MediaBackend, MediaControl, MediaInit, MediaProvider};
 use crate::reader::Reader;
 use crate::servers::{Servers, ServersConfig, ServersControl};
@@ -68,6 +69,8 @@ pub struct EngineSettings {
     /// Media servers (Jellyfin, Plex) and the Stremio addon (`[stremio]`
     /// in `servers.stremio`); `None`: none at all (tests).
     pub servers: Option<ServersConfig>,
+    /// Caps of file imports (Feature 8a; tests use small ones).
+    pub import_limits: ImportLimits,
 }
 
 /// The Game Lobby database of the import.
@@ -92,6 +95,7 @@ impl Default for EngineSettings {
             media: MediaConfig::default(),
             media_backend: Some(MediaBackend::System),
             servers: Some(ServersConfig::default()),
+            import_limits: ImportLimits::default(),
         }
     }
 }
@@ -109,6 +113,7 @@ impl EngineSettings {
             media: MediaConfig::default(),
             media_backend: None,
             servers: None,
+            import_limits: ImportLimits::default(),
         }
     }
 }
@@ -132,6 +137,7 @@ struct EngineService {
     media_config: Arc<Mutex<MediaConfig>>,
     servers: Option<ServersControl>,
     stremio_config: Arc<Mutex<StremioConfig>>,
+    imports: Imports,
 }
 
 impl EngineApi for EngineService {
@@ -237,6 +243,7 @@ impl EngineApi for EngineService {
                 }
                 self.set_settings(SettingsChange::Stremio(config))
             }
+            Command::Import(command) => self.imports.request(command),
         }
     }
 }
@@ -549,6 +556,8 @@ pub struct Engine {
     gamelobby: Option<GlImporter>,
     /// Media servers (stopped first: they feed the media provider).
     servers: Option<Servers>,
+    /// File imports (stopped before everything else that writes).
+    imports: Imports,
     /// Single database writer; owns the read-write connection.
     writer: WriterHandle,
     /// Read-only connection for IPC queries.
@@ -688,6 +697,20 @@ impl Engine {
         };
         let servers_control = servers.as_ref().map(Servers::control);
 
+        // File imports: an import cut off by a crash is marked failed.
+        let now = clock.now_ms();
+        match writer.exec_blocking(move |conn| file_imports::fail_interrupted(conn, now)) {
+            Ok(0) => {}
+            Ok(n) => tracing::warn!(imports = n, "imports interrupted by an earlier stop"),
+            Err(e) => tracing::warn!(error = %e, "could not check interrupted imports"),
+        }
+        let imports = Imports::new(
+            writer.client(),
+            clock.clone(),
+            crate::clock::tz_offset_at,
+            settings.import_limits,
+        );
+
         let tracking = Arc::new(Mutex::new(settings.tracking.clone()));
         let games_config = Arc::new(Mutex::new(settings.games.clone()));
         let api = Arc::new(EngineService {
@@ -725,6 +748,7 @@ impl Engine {
             media_config,
             servers: servers_control.clone(),
             stremio_config,
+            imports: imports.clone(),
         });
         let server = IpcServer::serve(listener, api, ServerTimeouts::default());
 
@@ -748,6 +772,7 @@ impl Engine {
             providers,
             gamelobby,
             servers,
+            imports,
             writer,
             reader,
             system_events,
@@ -793,11 +818,15 @@ impl Engine {
             mut providers,
             gamelobby,
             servers,
+            imports,
             writer,
             reader,
             system_events,
         } = self;
         drop(system_events);
+        // A running import stops at its next read or batch (it writes its
+        // end through the writer, which is still running).
+        imports.stop();
         if let Some(mut servers) = servers {
             servers.stop();
         }

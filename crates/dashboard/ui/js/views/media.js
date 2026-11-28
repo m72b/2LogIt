@@ -8,8 +8,13 @@ const SESSION_PAGE = 100;
 const STATUS_REFRESH_MS = 5000;
 const state = { type: "", source: "", range: "7d", from: "", to: "" };
 
-const TYPE_NAMES = { show: "Show", movie: "Movie", video: "Video", music: "Music" };
-const ITEM_NAMES = { show: ["episode", "episodes"], music: ["track", "tracks"] };
+const TYPE_NAMES = { show: "Show", movie: "Movie", video: "Video", music: "Music", podcast: "Podcast", audiobook: "Audiobook" };
+const ITEM_NAMES = {
+  show: ["episode", "episodes"],
+  music: ["track", "tracks"],
+  podcast: ["episode", "episodes"],
+  audiobook: ["chapter", "chapters"],
+};
 const DETECTION = {
   media_controls: "Windows media controls",
   command_line: "The file the player was opened with",
@@ -18,7 +23,7 @@ const DETECTION = {
   plex: "Plex",
   stremio: "Stremio",
 };
-const SERVICE_NAMES = { windows: "This PC", jellyfin: "Jellyfin", plex: "Plex", stremio: "Stremio" };
+const SERVICE_NAMES = { windows: "This PC", jellyfin: "Jellyfin", plex: "Plex", stremio: "Stremio", spotify: "Spotify import", youtube: "YouTube" };
 const serviceName = (s) => SERVICE_NAMES[s] || s;
 /** "Plex · Living room TV" for a server-sourced session, else the app name. */
 const sourceText = (service, device, app) => {
@@ -73,6 +78,10 @@ function sessionTitle(s) {
   } else if (s.media_type === "music") {
     if (s.track_number) parts.push(el("span", { class: "muted" }, `#${s.track_number} `));
     parts.push(s.item_name);
+    if (s.album) parts.push(" ", el("span", { class: "muted" }, `· ${s.album}`));
+  } else if (s.media_type === "audiobook") {
+    parts.push(s.item_name);
+    if (s.chapter && s.chapter !== s.item_name) parts.push(" ", el("span", { class: "muted" }, `· ${s.chapter}`));
   } else {
     parts.push(s.item_name);
     if (s.year) parts.push(" ", el("span", { class: "muted" }, `(${s.year})`));
@@ -194,13 +203,55 @@ function nowPlayingCard(first) {
   return card;
 }
 
+/** "YouTube views": per day, views only (no watch times), never part of time totals. */
+function viewsSection(views, error) {
+  const head = el("div", { class: "section-head" }, el("h2", {}, "YouTube views"));
+  if (error) {
+    const d = describeError(error);
+    return [head, el("p", { class: "warn-text", role: "alert" }, `Could not read the views: ${d.title}: ${d.text}`)];
+  }
+  if (views.rows.length === 0) {
+    return [
+      head,
+      el("p", { class: "muted" }, "No YouTube views in this period. Import your YouTube history in Settings > Imports to see them here."),
+    ];
+  }
+  const total = views.rows.reduce((sum, row) => sum + row.view_count, 0);
+  head.append(el("span", { class: "muted" }, `${plural(total, "view", "views")} on ${plural(new Set(views.rows.map((v) => v.local_date)).size, "day", "days")}`));
+  const columns = [
+    { label: "Day", class: "nowrap", render: (row) => row.local_date },
+    { label: "Name", render: (row) => row.name },
+    { label: "Type", render: (row) => badge(TYPE_NAMES[row.media_type] || row.media_type, "info") },
+    { label: "Channel", render: (row) => (row.channels || []).join(", ") },
+    { label: "Views", class: "num", render: (row) => row.view_count },
+  ];
+  return [
+    head,
+    table(columns, views.rows),
+    el(
+      "p",
+      { class: "muted" },
+      "Views only: YouTube's file has no watch times, so these aren't counted in the time totals above.",
+    ),
+    views.truncated ? el("p", { class: "warn-text" }, "Only the newest rows are shown. Choose a shorter range.") : null,
+  ].filter(Boolean);
+}
+
 export function media(container) {
   const type = select(
-    [["", "All"], ["show", "Shows"], ["movie", "Movies"], ["video", "Videos"], ["music", "Music"]],
+    [["", "All"], ["show", "Shows"], ["movie", "Movies"], ["video", "Videos"], ["music", "Music"], ["podcast", "Podcasts"], ["audiobook", "Audiobooks"]],
     state.type,
   );
   const source = select(
-    [["", "All"], ["windows", "This PC"], ["jellyfin", "Jellyfin"], ["plex", "Plex"], ["stremio", "Stremio"]],
+    [
+      ["", "All"],
+      ["windows", "This PC"],
+      ["jellyfin", "Jellyfin"],
+      ["plex", "Plex"],
+      ["stremio", "Stremio"],
+      ["spotify", "Spotify import"],
+      ["youtube", "YouTube"],
+    ],
     state.source,
   );
   const range = select(
@@ -343,28 +394,47 @@ export function media(container) {
         out.append(el("p", { class: "notice err", role: "alert" }, err.message));
         return;
       }
-      const [daily, status] = await Promise.all([
-        api.mediaDaily({ from_ms: r.from, to_ms: r.to, media_types: state.type ? [state.type] : [] }),
+      // YouTube views have no durations, so they live in their own table. They
+      // only apply to videos (and YouTube Music) from the YouTube source.
+      const wantViews = (state.type === "" || state.type === "video") && (state.source === "" || state.source === "youtube");
+      const onlyViews = state.source === "youtube";
+      const noViews = { rows: [], truncated: false };
+      let viewsError = null;
+      const [daily, status, views] = await Promise.all([
+        onlyViews ? Promise.resolve({ rows: [], truncated: false }) : api.mediaDaily({ from_ms: r.from, to_ms: r.to, media_types: state.type ? [state.type] : [] }),
         api.mediaStatus().catch(() => null),
+        wantViews
+          ? api.mediaViewsDaily({ from_ms: r.from, to_ms: r.to, media_types: state.type ? [state.type] : [] }).catch((err) => {
+              viewsError = err;
+              return noViews;
+            })
+          : Promise.resolve(noViews),
       ]);
       // The source filter is applied here: the query has no source parameter.
       if (state.source) daily.rows = daily.rows.filter((row) => (row.services || ["windows"]).includes(state.source));
       if (status) out.append(nowPlayingCard(status));
-      const head = el("div", { class: "section-head" }, el("h2", {}, "Watched and listened to, by day"));
-      out.append(head);
-      if (daily.rows.length === 0) {
-        out.append(emptyHelp());
+      if (daily.rows.length === 0 && views.rows.length === 0 && !viewsError) {
+        out.append(el("div", { class: "section-head" }, el("h2", {}, "Watched and listened to, by day")), emptyHelp());
         return;
       }
-      const total = daily.rows.reduce((sum, row) => sum + row.total_ms, 0);
-      head.append(el("span", { class: "muted" }, `${plural(daily.rows.length, "row", "rows")}, ${formatDuration(total)} in total`));
-      out.append(
-        dailyTable(daily, r),
-        el("p", { class: "muted" }, "Click a row to see its sessions. Time counts only while something was playing; paused time is not recorded."),
-      );
-      if (daily.truncated) {
-        out.append(el("p", { class: "warn-text" }, "Only the newest rows are shown. Choose a shorter range or one type."));
+      if (!onlyViews) {
+        const head = el("div", { class: "section-head" }, el("h2", {}, "Watched and listened to, by day"));
+        out.append(head);
+        if (daily.rows.length === 0) {
+          out.append(el("p", { class: "muted" }, "Nothing with a watch time in this period."));
+        } else {
+          const total = daily.rows.reduce((sum, row) => sum + row.total_ms, 0);
+          head.append(el("span", { class: "muted" }, `${plural(daily.rows.length, "row", "rows")}, ${formatDuration(total)} in total`));
+          out.append(
+            dailyTable(daily, r),
+            el("p", { class: "muted" }, "Click a row to see its sessions. Time counts only while something was playing; paused time is not recorded."),
+          );
+          if (daily.truncated) {
+            out.append(el("p", { class: "warn-text" }, "Only the newest rows are shown. Choose a shorter range or one type."));
+          }
+        }
       }
+      if (wantViews) out.append(...viewsSection(views, viewsError));
     },
   });
 }

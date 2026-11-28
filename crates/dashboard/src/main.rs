@@ -3,6 +3,7 @@
 
 mod autostart;
 mod engine_proc;
+mod file_dialog;
 mod single_instance;
 
 use std::path::PathBuf;
@@ -17,6 +18,7 @@ use twologit_ipc::model::{
     Settings, SourceRecord, SpanDetail, SpanQuery, SpanRecord, SubjectQuery, SubjectRecord, Totals,
     TotalsQuery,
 };
+use twologit_ipc::model::{ImportHint, ImportRecord, MediaViewsDaily, MediaViewsDailyQuery};
 use twologit_ipc::model::{
     MediaServerKind, MediaServerRecord, MediaServerTest, PlexPin, PlexPinStatus, SecretString,
     StremioSettings, StremioStatus,
@@ -399,6 +401,87 @@ async fn stremio_status() -> CmdResult<StremioStatus> {
     Ok(client.stremio_status().await?)
 }
 
+// ---- file imports (protocol 7) ----
+
+/// Pick a Spotify / YouTube history file in the Windows file dialog and
+/// start importing it. The path goes from the dialog straight to the engine
+/// and is never given to the page (so the page cannot make the engine read
+/// any file it names). Returns `null` if the user closed the dialog.
+#[tauri::command]
+async fn import_pick_file(
+    window: tauri::WebviewWindow,
+    kind: Option<ImportHint>,
+) -> CmdResult<Option<ImportRecord>> {
+    /// Only one file dialog at a time (a second click while it is open).
+    static DIALOG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DIALOG_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    if DIALOG_OPEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err(CommandError {
+            code: "dialog_error",
+            message: "the file dialog is already open".into(),
+        });
+    }
+    let reset = Reset;
+    let kind = kind.unwrap_or_default();
+    let owner = window.hwnd().ok().map(|h| h.0 as isize);
+    let picked = file_dialog::pick_history_file(owner, kind)
+        .await
+        .map_err(|message| CommandError {
+            code: "dialog_error",
+            message,
+        });
+    drop(reset);
+    let picked = picked?;
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+    let mut client = Client::connect_current_user().await?;
+    Ok(Some(client.import_file(path, kind).await?))
+}
+
+#[tauri::command]
+async fn import_status(id: i64) -> CmdResult<ImportRecord> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.import_status(id).await?)
+}
+
+#[tauri::command]
+async fn list_imports() -> CmdResult<Vec<ImportRecord>> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.list_imports().await?)
+}
+
+#[tauri::command]
+async fn cancel_import(id: i64) -> CmdResult<ImportRecord> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.cancel_import(id).await?)
+}
+
+/// Deletes the import's plays that no other import contains (confirm in
+/// the page first).
+#[tauri::command]
+async fn remove_import(id: i64) -> CmdResult<Vec<ImportRecord>> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.remove_import(id).await?)
+}
+
+#[tauri::command]
+async fn import_accept_changes(id: i64) -> CmdResult<ImportRecord> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.import_accept_changes(id).await?)
+}
+
+#[tauri::command]
+async fn media_views_daily(query: MediaViewsDailyQuery) -> CmdResult<MediaViewsDaily> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.media_views_daily(&query).await?)
+}
+
 impl From<AutostartError> for CommandError {
     fn from(e: AutostartError) -> Self {
         Self {
@@ -576,6 +659,13 @@ fn main() {
             get_stremio_settings,
             set_stremio_settings,
             stremio_status,
+            import_pick_file,
+            import_status,
+            list_imports,
+            cancel_import,
+            remove_import,
+            import_accept_changes,
+            media_views_daily,
             initial_view
         ])
         .run(tauri::generate_context!())

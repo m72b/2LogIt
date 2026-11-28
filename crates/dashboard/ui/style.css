@@ -179,3 +179,8 @@ tr.detail-row .table-wrap { margin-bottom: 0.2rem; }
 .addon-url { align-items: center; }
 .addon-url code { padding: 0.3rem 0.6rem; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; user-select: all; }
 ol.steps { margin: 0.4rem 0; padding-left: 1.4rem; }
+
+/* Imports (Settings) */
+details.howto { margin: 0.5rem 0; padding: 0.4rem 0.9rem; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+details.howto summary { cursor: pointer; font-weight: 600; }
+.import-progress { width: 100%; max-width: 32rem; height: 0.8rem; accent-color: var(--accent); }

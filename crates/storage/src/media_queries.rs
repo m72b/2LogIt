@@ -5,9 +5,13 @@
 //! stretch of actual playing; paused time is never recorded). The views
 //! aggregate on read:
 //!
-//! * **Groups.** An episode counts for its show and a track for its artist
-//!   (the subject's parent); movies and videos are their own group; an
-//!   episode or track without a parent is its own group.
+//! * **Groups.** An episode counts for its show, a track for its artist and
+//!   a podcast episode for its podcast (the subject's parent); movies,
+//!   videos and audiobooks are their own group; an episode or track without
+//!   a parent is its own group.
+//! * **Views** (YouTube watch history, Feature 8a) have no duration and live
+//!   in `media_views`; only [`media_views_daily`] reads them, so no time
+//!   total can include them.
 //! * **Union across sources and items.** Per group and local day the
 //!   playing time is merged before it is summed, so the same playback seen
 //!   by Windows' media controls and by a player's command line counts once.
@@ -22,7 +26,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use rusqlite::{Connection, params};
 use twologit_core::query::{
     MAX_MEDIA_DAY_ROWS, MediaDaily, MediaDailyQuery, MediaDayRow, MediaSessionRecord,
-    MediaSessionsQuery, MediaType, Page, check_limit, service_of,
+    MediaSessionsQuery, MediaType, MediaViewDayRow, MediaViewsDaily, MediaViewsDailyQuery, Page,
+    check_limit, service_of,
 };
 use twologit_core::{Confidence, EndReason, SubjectKind, UtcMillis, ValidationError};
 
@@ -41,6 +46,8 @@ pub fn media_type_of(kind: SubjectKind) -> MediaType {
         SubjectKind::TvShow | SubjectKind::TvEpisode => MediaType::Show,
         SubjectKind::Movie => MediaType::Movie,
         SubjectKind::MusicTrack | SubjectKind::MusicAlbum | SubjectKind::Artist => MediaType::Music,
+        SubjectKind::Podcast | SubjectKind::PodcastEpisode => MediaType::Podcast,
+        SubjectKind::Audiobook => MediaType::Audiobook,
         _ => MediaType::Video,
     }
 }
@@ -95,8 +102,8 @@ fn media_spans(
          JOIN activity_spans AS a ON a.id = e.id
          JOIN subjects AS s ON s.id = e.subject_id
          LEFT JOIN subjects AS p ON p.id = s.parent_subject_id
-              AND s.kind IN ('tv_episode', 'music_track')
-              AND p.kind IN ('tv_show', 'artist', 'music_album')
+              AND s.kind IN ('tv_episode', 'music_track', 'podcast_episode')
+              AND p.kind IN ('tv_show', 'artist', 'music_album', 'podcast')
          WHERE e.kind = 'media_playback' AND e.excluded = 0 AND e.status <> 'merged'
            AND coalesce(p.excluded, 0) = 0
            AND e.start_utc_ms < ?3 AND {END} > ?2
@@ -315,6 +322,10 @@ fn media_sessions_in(
             let meta: Option<serde_json::Value> =
                 s.meta.as_deref().and_then(|m| serde_json::from_str(m).ok());
             let num = |key: &str| meta.as_ref().and_then(|m| m.get(key)?.as_u64());
+            let text = |key: &str| {
+                meta.as_ref()
+                    .and_then(|m| m.get(key)?.as_str().map(str::to_owned))
+            };
             Ok(MediaSessionRecord {
                 span_id: s.span_id,
                 source_id: s.source.clone(),
@@ -329,6 +340,8 @@ fn media_sessions_in(
                 episode_end: num("episode_end_number"),
                 year: num("release_year"),
                 track_number: num("track_number"),
+                album: text("album"),
+                chapter: text("chapter_title"),
                 media_app: s.app,
                 service: service_of(&s.source).to_owned(),
                 device: s.device,
@@ -366,6 +379,124 @@ fn media_sessions_in(
         total,
         limit: q.limit,
         offset: q.offset,
+    })
+}
+
+// ---------------------------------------------------------------- views (protocol 7)
+
+#[derive(Default)]
+struct ViewCell {
+    views: u64,
+    items: BTreeSet<i64>,
+    services: BTreeSet<String>,
+    channels: BTreeSet<String>,
+}
+
+/// Views (YouTube watch history, no duration) per group and local day for
+/// views in `[from, to)`. Groups as in [`media_daily`] (a YouTube Music
+/// track counts for its artist). Hidden views (mirror) and excluded items /
+/// groups are left out. Views never enter any time total.
+pub fn media_views_daily(conn: &Connection, q: &MediaViewsDailyQuery) -> Result<MediaViewsDaily> {
+    snapshot(conn, |c| media_views_daily_in(c, q))
+}
+
+fn media_views_daily_in(conn: &Connection, q: &MediaViewsDailyQuery) -> Result<MediaViewsDaily> {
+    check_range(q.from_ms, q.to_ms)?;
+    if q.media_types.len() > MediaType::ALL.len() {
+        return Err(ValidationError::new(
+            "media_types",
+            format!("at most {} entries", MediaType::ALL.len()),
+        )
+        .into());
+    }
+    let types: BTreeSet<MediaType> = q.media_types.iter().copied().collect();
+    let mut stmt = conn.prepare(
+        "SELECT v.viewed_utc_ms, v.tz_offset_min, v.channel, v.source_id,
+                s.id, s.kind, coalesce(s.user_name, s.detected_name),
+                p.id, p.kind, coalesce(p.user_name, p.detected_name)
+         FROM media_views AS v
+         JOIN subjects AS s ON s.id = v.subject_id
+         LEFT JOIN subjects AS p ON p.id = s.parent_subject_id
+              AND s.kind IN ('tv_episode', 'music_track', 'podcast_episode')
+              AND p.kind IN ('tv_show', 'artist', 'music_album', 'podcast')
+         WHERE v.hidden_by_import IS NULL AND s.excluded = 0 AND coalesce(p.excluded, 0) = 0
+           AND v.viewed_utc_ms >= ?1 AND v.viewed_utc_ms < ?2
+           AND (?3 IS NULL OR s.id = ?3 OR p.id = ?3)",
+    )?;
+    let rows = stmt.query_map(params![q.from_ms, q.to_ms, q.subject_id], |r| {
+        Ok((
+            (
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+            ),
+            (
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ),
+            (
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+            ),
+        ))
+    })?;
+    let mut cells: BTreeMap<(i64, i64), ViewCell> = BTreeMap::new();
+    let mut groups: HashMap<i64, (SubjectKind, String)> = HashMap::new();
+    for row in rows {
+        let ((at, tz, channel, source), (item_id, item_kind, item_name), parent) = row?;
+        let item_kind = parse_kind(&item_kind)?;
+        let (group_id, group_kind, group_name) = match parent {
+            (Some(id), Some(kind), Some(name)) => (id, parse_kind(&kind)?, name),
+            _ => (item_id, item_kind, item_name),
+        };
+        if !types.is_empty() && !types.contains(&media_type_of(group_kind)) {
+            continue;
+        }
+        groups
+            .entry(group_id)
+            .or_insert_with(|| (group_kind, group_name));
+        let day = (at + tz * 60_000).div_euclid(DAY_MS);
+        let cell = cells.entry((day, group_id)).or_default();
+        cell.views += 1;
+        cell.items.insert(item_id);
+        cell.services.insert(service_of(&source).to_owned());
+        if let Some(channel) = channel {
+            cell.channels.insert(channel);
+        }
+    }
+    let mut rows: Vec<MediaViewDayRow> = cells
+        .into_iter()
+        .map(|((day, group_id), cell)| {
+            let (kind, name) = groups[&group_id].clone();
+            MediaViewDayRow {
+                local_date: civil_date(day),
+                media_type: media_type_of(kind),
+                subject_id: group_id,
+                subject_kind: kind,
+                name,
+                view_count: cell.views,
+                item_count: cell.items.len() as u64,
+                services: cell.services.into_iter().collect(),
+                channels: cell.channels.into_iter().take(10).collect(),
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.local_date
+            .cmp(&a.local_date)
+            .then(b.view_count.cmp(&a.view_count))
+            .then(a.subject_id.cmp(&b.subject_id))
+    });
+    let truncated = rows.len() > MAX_MEDIA_DAY_ROWS;
+    rows.truncate(MAX_MEDIA_DAY_ROWS);
+    Ok(MediaViewsDaily {
+        from_ms: q.from_ms,
+        to_ms: q.to_ms,
+        rows,
+        truncated,
     })
 }
 

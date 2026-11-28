@@ -26,15 +26,17 @@ twologit-ipc.workspace = true
 tauri.workspace = true
 serde.workspace = true
 # Time driver for polling the engine after a start/stop request.
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["rt", "time", "sync"] }
 
 [dependencies.windows]
 workspace = true
 features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_System_Com",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ]

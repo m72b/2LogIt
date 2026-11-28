@@ -11,6 +11,7 @@ use twologit_core::query::{
     Settings, SourceRecord, SpanDetail, SpanQuery, SpanRecord, SubjectQuery, SubjectRecord, Totals,
     TotalsQuery,
 };
+use twologit_core::query::{ImportHint, ImportRecord, MediaViewsDaily, MediaViewsDailyQuery};
 use twologit_core::query::{
     MediaServerKind, MediaServerRecord, MediaServerTest, PlexPin, PlexPinStatus, StremioSettings,
     StremioStatus,
@@ -459,6 +460,63 @@ impl Client {
     pub async fn stremio_status(&mut self) -> Result<StremioStatus> {
         match roundtrip(&mut self.pipe, &Request::StremioStatus).await? {
             Response::StremioStatus(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    // ---- file imports (protocol 7) ----
+
+    async fn import_record(&mut self, request: Request) -> Result<ImportRecord> {
+        match roundtrip(&mut self.pipe, &request).await? {
+            Response::Import(r) => Ok(*r),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    async fn import_list(&mut self, request: Request) -> Result<Vec<ImportRecord>> {
+        match roundtrip(&mut self.pipe, &request).await? {
+            Response::Imports { items } => Ok(items),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Start importing the file at `path` (read by the engine; never stored).
+    pub async fn import_file(
+        &mut self,
+        path: SecretString,
+        kind: ImportHint,
+    ) -> Result<ImportRecord> {
+        self.import_record(Request::ImportFile { path, kind }).await
+    }
+
+    pub async fn import_status(&mut self, id: i64) -> Result<ImportRecord> {
+        self.import_record(Request::ImportStatus { id }).await
+    }
+
+    pub async fn list_imports(&mut self) -> Result<Vec<ImportRecord>> {
+        self.import_list(Request::ListImports).await
+    }
+
+    pub async fn cancel_import(&mut self, id: i64) -> Result<ImportRecord> {
+        self.import_record(Request::CancelImport { id }).await
+    }
+
+    /// Delete the import's plays (those no other import contains).
+    pub async fn remove_import(&mut self, id: i64) -> Result<Vec<ImportRecord>> {
+        self.import_list(Request::RemoveImport { id }).await
+    }
+
+    pub async fn import_accept_changes(&mut self, id: i64) -> Result<ImportRecord> {
+        self.import_record(Request::ImportAcceptChanges { id })
+            .await
+    }
+
+    pub async fn media_views_daily(
+        &mut self,
+        query: &MediaViewsDailyQuery,
+    ) -> Result<MediaViewsDaily> {
+        match roundtrip(&mut self.pipe, &Request::MediaViewsDaily(query.clone())).await? {
+            Response::MediaViewsDaily(d) => Ok(d),
             other => Err(unexpected(other)),
         }
     }

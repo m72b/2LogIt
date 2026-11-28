@@ -58,6 +58,21 @@ export const api = {
   stremioSettings: () => invoke("get_stremio_settings"),
   setStremioSettings: (settings) => invoke("set_stremio_settings", { settings }),
   stremioStatus: () => invoke("stremio_status"),
+  // file imports (protocol 7). importPickFile opens the Windows file dialog
+  // (kind "auto" | "spotify" | "youtube") and starts the import; it resolves
+  // to the ImportRecord (state "running"), or null if the dialog was closed.
+  // The page never sees the file's path. Then poll importStatus(id) every
+  // ~500 ms while state is "running" (progress.phase / bytes_done /
+  // bytes_total).
+  importPickFile: (kind) => invoke("import_pick_file", { kind: kind || "auto" }),
+  importStatus: (id) => invoke("import_status", { id }),
+  imports: () => invoke("list_imports"),
+  cancelImport: (id) => invoke("cancel_import", { id }),
+  // Deletes that import's plays (those no other import contains): confirm first.
+  removeImport: (id) => invoke("remove_import", { id }),
+  importAcceptChanges: (id) => invoke("import_accept_changes", { id }),
+  // YouTube views per day (no durations; never part of time totals).
+  mediaViewsDaily: (query) => invoke("media_views_daily", { query }),
 };
 
 /** Human-readable explanation for a command error `{code, message}`. */
@@ -101,6 +116,8 @@ export function describeError(err) {
       return { title: "Not found", text: message };
     case "conflict":
       return { title: "Already answered", text: "This was already changed or answered elsewhere. The list has been refreshed. " + message };
+    case "dialog_error":
+      return { title: "Could not open the file dialog", text: message };
     case "bad_request":
       return { title: "Not accepted", text: message };
     case "timeout":

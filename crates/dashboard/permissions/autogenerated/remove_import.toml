@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-remove-import"
+description = "Enables the remove_import command without any pre-configured scope."
+commands.allow = ["remove_import"]
+
+[[permission]]
+identifier = "deny-remove-import"
+description = "Denies the remove_import command without any pre-configured scope."
+commands.deny = ["remove_import"]

@@ -9,6 +9,7 @@ pub mod clock;
 mod db;
 pub mod edits;
 mod error;
+pub mod file_imports;
 pub mod game_queries;
 pub mod games;
 pub mod imports;
