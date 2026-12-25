@@ -1,0 +1,452 @@
+import { el } from "../dom.js";
+import { api, describeError } from "../api.js";
+import { formatDuration } from "../format.js";
+import { calendarActivity, dateKey, groupedActivity, heatLevel, mergeIntervals } from "./activity-data.js";
+import { musicBrainzPicker, savedRelease } from "./musicbrainz-picker.js";
+
+const weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const ink = "#f4f5f7";
+const muted = "#a9adb6";
+const amber = "#f5a623";
+const margin = 56;
+const width = 1080;
+const inside = width - 2 * margin;
+const normalize = (value) => value.trim().normalize().toLowerCase();
+const albumKey = ({ name, artist }) => JSON.stringify(["album", normalize(name), normalize(artist || "")]);
+const highlightKey = (id, item) => id === "album" ? albumKey(item)
+  : id === "game" ? JSON.stringify([id, item.subjectId ?? normalize(item.name)])
+  : JSON.stringify([id, normalize(item.name), normalize(item.artist || "")]);
+const placeholders = { song: "Track", artist: "Artist", album: "Album", game: "Game" };
+const artistPhotoKey = (item) => JSON.stringify(["artist-photo", normalize(item.name)]);
+
+function coverFor(covers, id, item, inRanking = false) {
+  if (id === "artist" && inRanking) return covers.get(artistPhotoKey(item));
+  const album = id === "song" && item.cover ? covers.get(albumKey(item.cover)) : null;
+  const photo = id === "artist" ? covers.get(artistPhotoKey(item)) : null;
+  return album || covers.get(highlightKey(id, item)) || photo;
+}
+
+function playedTime(ms) {
+  const minutes = Math.floor(ms / 60000);
+  if (!minutes) return "Less than 1m played";
+  const hours = Math.floor(minutes / 60);
+  return (hours ? hours + "h " : "") + minutes % 60 + "m played";
+}
+
+function rank(groups, identity) {
+  const entries = new Map();
+  for (const group of groups) {
+    const item = identity(group.span, group);
+    if (!item?.name) continue;
+    const key = JSON.stringify([normalize(item.name), normalize(item.artist || ""), item.subjectId ?? null]);
+    if (!entries.has(key)) entries.set(key, { ...item, intervals: [] });
+    const entry = entries.get(key);
+    entry.cover ||= item.cover;
+    entry.fromGameLobby ||= item.fromGameLobby;
+    entry.intervals.push(...group.intervals);
+  }
+  return [...entries.values()].map(({ intervals, ...item }) => ({
+    ...item,
+    duration: mergeIntervals(intervals).reduce((total, [start, end]) => total + end - start, 0),
+  })).sort((a, b) => b.duration - a.duration || a.name.localeCompare(b.name));
+}
+
+export function calendarHighlights(spans, start, end) {
+  const eligible = calendarActivity(spans);
+  const songs = groupedActivity(eligible.filter((span) => span.effective_subject_kind === "music_track"), +start, +end, { separateAlbums: true })
+    .map((group) => {
+      const span = group.span;
+      const name = span.effective_subject_name || "";
+      const split = name.indexOf(" - ");
+      const artist = span.track_artist?.trim() || (split > 0 ? name.slice(0, split).trim() : "");
+      const prefix = artist + " - ";
+      const track = artist && normalize(name.slice(0, prefix.length - 3)) === normalize(artist) && name.slice(prefix.length - 3, prefix.length) === " - "
+        ? name.slice(prefix.length) : name;
+      return { ...group, span: { ...span, track, artist } };
+    });
+  const games = groupedActivity(eligible.filter((span) => span.kind === "game_session"), +start, +end);
+  const albumOf = (span) => ({
+    name: span.track_album?.trim(),
+    artist: span.track_album_artist?.trim() || span.artist,
+  });
+  const albums = rank(songs, albumOf);
+  const coverOf = (span) => {
+    const album = albumOf(span);
+    return album.name && album.artist ? album : null;
+  };
+  const top = {
+    song: rank(songs, (span) => ({ name: span.track, artist: span.artist, cover: coverOf(span) })).slice(0, 5),
+    artist: rank(songs, (span) => ({ name: span.artist, cover: coverOf(span) })).slice(0, 5),
+    game: rank(games, (span, group) => ({
+      name: span.effective_subject_name, subjectId: span.effective_subject_id, fromGameLobby: group.fromGameLobby,
+    })).slice(0, 5),
+  };
+  return {
+    song: top.song[0],
+    artist: top.artist[0],
+    album: albums[0],
+    game: top.game[0],
+    albums: albums.slice(0, 25),
+    top,
+  };
+}
+
+function artworkTile(ctx, image, label, x, y, tileWidth, tileHeight = tileWidth) {
+  ctx.fillStyle = "#202631";
+  ctx.fillRect(x, y, tileWidth, tileHeight);
+  if (image) {
+    const scale = Math.min(tileWidth / image.naturalWidth, tileHeight / image.naturalHeight);
+    const w = image.naturalWidth * scale;
+    const h = image.naturalHeight * scale;
+    ctx.drawImage(image, x + (tileWidth - w) / 2, y + (tileHeight - h) / 2, w, h);
+  } else {
+    ctx.font = "600 17px Inter, Segoe UI, sans-serif";
+    ctx.fillStyle = muted;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, x + tileWidth / 2, y + tileHeight / 2);
+  }
+}
+
+function text(ctx, value, x, y, size, color, bold = false, max = inside) {
+  ctx.font = (bold ? "600 " : "") + size + "px Inter, Segoe UI, sans-serif";
+  ctx.fillStyle = color;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  const characters = Array.from(value);
+  if (ctx.measureText(value).width > max) {
+    while (characters.length && ctx.measureText(characters.join("") + "…").width > max) characters.pop();
+    value = characters.join("") + "…";
+  }
+  ctx.fillText(value, x, y);
+}
+
+function chart(ctx, mode, cells, offset, y, colors) {
+  if (mode === "Year") {
+    const columns = Math.ceil((cells.length + offset) / 7);
+    const step = inside / columns;
+    let lastMonth = -1;
+    cells.forEach(({ date, ms }, i) => {
+      const index = i + offset;
+      const x = margin + Math.floor(index / 7) * step;
+      if (date.getMonth() !== lastMonth) {
+        lastMonth = date.getMonth();
+        text(ctx, date.toLocaleDateString(undefined, { month: "short" }), x, y, 16, muted);
+      }
+      ctx.fillStyle = colors[heatLevel(ms)];
+      ctx.fillRect(x, y + 32 + (index % 7) * step, step - 3, step - 3);
+    });
+    return y + 32 + 7 * step;
+  }
+  const step = inside / 7;
+  weekdays.forEach((day, i) => text(ctx, day, margin + i * step + 10, y, 20, muted));
+  if (mode === "Week") {
+    const peak = Math.max(1, ...cells.map((cell) => cell.ms));
+    cells.forEach(({ ms }, i) => {
+      const x = margin + i * step + 10;
+      const bar = Math.round(ms / peak * 145);
+      ctx.fillStyle = colors[0];
+      ctx.fillRect(x, y + 36, step - 20, 145);
+      ctx.fillStyle = colors[heatLevel(ms)];
+      ctx.fillRect(x, y + 181 - bar, step - 20, bar);
+      text(ctx, formatDuration(ms), x, y + 195, 18, ink);
+    });
+    return y + 220;
+  }
+  cells.forEach(({ date, ms }, i) => {
+    const index = i + offset;
+    const x = margin + index % 7 * step;
+    const row = y + 36 + Math.floor(index / 7) * 52;
+    const level = heatLevel(ms);
+    ctx.fillStyle = colors[level];
+    ctx.fillRect(x, row, step - 6, 46);
+    text(ctx, String(date.getDate()), x + 12, row + 10, 22, level > 0 ? "#171718" : ink, true);
+  });
+  return y + 36 + 52 * Math.ceil((cells.length + offset) / 7);
+}
+
+function paint(canvas, { mode, title, cells, offset }, highlights, rankings, albums, covers) {
+  const ctx = canvas.getContext("2d");
+  const theme = getComputedStyle(canvas);
+  const colors = [0, 1, 2, 3, 4].map((level) => theme.getPropertyValue(`--heat-${level}`).trim());
+  const chartBottom = mode === "Year" ? 164 + 32 + 7 * inside / Math.ceil((cells.length + offset) / 7)
+    : mode === "Week" ? 384 : 200 + 52 * Math.ceil((cells.length + offset) / 7);
+  const columnCount = albums.length > 16 ? 5 : albums.length > 9 ? 4 : 3;
+  const gap = 12;
+  const tile = Math.floor((inside - (columnCount - 1) * gap) / columnCount);
+  const albumRow = tile + 72;
+  const highlightRow = 156;
+  const game = highlights.find(({ id }) => id === "game");
+  const music = highlights.filter(({ id }) => id !== "game");
+  const coverHeight = 228;
+  const gameRow = coverHeight + 24 + gap;
+  const rankingHeader = 48;
+  const rankingRow = 100;
+  canvas.width = width;
+  canvas.height = Math.ceil(chartBottom + 124 + Math.ceil(music.length / 2) * highlightRow
+    + (game ? gameRow : 0)
+    + rankings.reduce((height, { items }) => height + rankingHeader + rankingRow * items.length + gap, 0)
+    + (albums.length ? 54 + Math.ceil(albums.length / columnCount) * albumRow : 0));
+  ctx.fillStyle = "#0c0f14";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = amber;
+  ctx.fillRect(margin, 52, 28, 4);
+  text(ctx, mode + " in activity", margin, 70, 45, ink, true, inside - 160);
+  text(ctx, title, margin, 126, 24, muted);
+  text(ctx, "2LogIt", 891, 80, 31, amber, true, 130);
+  let y = chart(ctx, mode, cells, offset, 164, colors) + 20;
+  text(ctx, "Less", margin, y, 17, muted);
+  colors.forEach((color, i) => {
+    ctx.fillStyle = color;
+    ctx.fillRect(margin + 50 + 24 * i, y, 17, 17);
+  });
+  text(ctx, "More", margin + 172, y, 17, muted);
+  y += 44;
+
+  const card = (inside - 12) / 2;
+  music.forEach(({ id, label, item }, i) => {
+    const x = margin + i % 2 * (card + 12);
+    const top = y + Math.floor(i / 2) * highlightRow;
+    ctx.fillStyle = "#141922";
+    ctx.fillRect(x, top, card, highlightRow - gap);
+    const album = id === "artist" && item.cover ? covers.get(albumKey(item.cover)) : null;
+    artworkTile(ctx, coverFor(covers, id, item) || album, placeholders[id], x + 12, top + 12, 120);
+    const textX = x + 148;
+    text(ctx, label, textX, top + 25, 17, amber);
+    text(ctx, item.name, textX, top + 53, 24, ink, true, card - 164);
+    const info = [item.artist, formatDuration(item.duration)].filter(Boolean).join(" · ");
+    text(ctx, info, textX, top + 88, 18, muted, false, card - 164);
+  });
+  y += Math.ceil(music.length / 2) * highlightRow;
+
+  if (game) {
+    const cover = covers.get(highlightKey("game", game.item));
+    const coverWidth = cover ? Math.min(440, coverHeight * cover.naturalWidth / cover.naturalHeight) : 152;
+    ctx.fillStyle = "#141922";
+    ctx.fillRect(margin, y, inside, gameRow - gap);
+    artworkTile(ctx, cover, placeholders.game, margin + 12, y + 12, coverWidth, coverHeight);
+    const textX = margin + coverWidth + 36;
+    const textWidth = margin + inside - textX - 24;
+    text(ctx, game.label, textX, y + 76, 18, amber);
+    text(ctx, game.item.name, textX, y + 106, 28, ink, true, textWidth);
+    text(ctx, playedTime(game.item.duration), textX, y + 148, 20, muted);
+    y += gameRow;
+  }
+
+  for (const { id, label, items } of rankings) {
+    const height = rankingHeader + rankingRow * items.length;
+    ctx.fillStyle = "#141922";
+    ctx.fillRect(margin, y, inside, height);
+    const timeX = margin + inside - 132;
+    text(ctx, label, margin + 18, y + 13, 25, ink, true);
+    text(ctx, "Time spent", timeX, y + 18, 17, muted);
+    for (const [index, item] of items.entries()) {
+      const rowY = y + rankingHeader + index * rankingRow;
+      ctx.fillStyle = "#29313d";
+      ctx.fillRect(margin + 18, rowY, inside - 36, 1);
+      text(ctx, String(index + 1), margin + 18, rowY + 39, 19, amber, true);
+      artworkTile(ctx, coverFor(covers, id, item, true), "", margin + 48, rowY + 8, 112, 84);
+      const nameX = margin + 178;
+      const nameWidth = timeX - nameX - 14;
+      text(ctx, item.name, nameX, rowY + (item.artist ? 25 : 38), 22, ink, true, nameWidth);
+      if (item.artist) text(ctx, item.artist, nameX, rowY + 55, 17, muted, false, nameWidth);
+      text(ctx, formatDuration(item.duration), timeX, rowY + 38, 20, ink);
+    }
+    y += height + gap;
+  }
+
+  if (albums.length) {
+    text(ctx, "Album grid", margin, y, 28, ink, true);
+    y += 44;
+    albums.forEach((album, i) => {
+      const x = margin + i % columnCount * (tile + gap);
+      const top = y + Math.floor(i / columnCount) * albumRow;
+      artworkTile(ctx, covers.get(albumKey(album)), "Cover unavailable", x, top, tile);
+      ctx.fillStyle = "#141922";
+      ctx.fillRect(x, top + tile, tile, 60);
+      text(ctx, album.name, x + 10, top + tile + 9, 19, ink, true, tile - 20);
+      text(ctx, album.artist, x + 10, top + tile + 34, 16, muted, false, tile - 20);
+    });
+  }
+}
+
+export function openCalendarExport(container, { mode, start, end, title, spans, days }) {
+  const ranks = calendarHighlights(spans, start, end);
+  const cells = [];
+  for (let date = new Date(start); date < end; date.setDate(date.getDate() + 1)) {
+    cells.push({ date: new Date(date), ms: days.get(dateKey(date)) || 0 });
+  }
+  const period = mode.toLowerCase();
+  const selected = [];
+  const options = Object.entries({ song: "Song", artist: "Artist", album: "Album", game: "Game" }).map(([id, name]) => {
+    const label = name + " of the " + period;
+    const input = el("input", { type: "checkbox", disabled: !ranks[id], onchange: redraw });
+    selected.push({ id, label, item: ranks[id], input });
+    return el("label", {}, input, ranks[id] ? label : label + " · no data");
+  });
+  const rankings = Object.entries({ game: "Top 5 games", song: "Top 5 songs", artist: "Top 5 artists" }).map(([id, label]) => {
+    const items = ranks.top[id];
+    const input = el("input", { type: "checkbox", disabled: !items.length, onchange: redraw });
+    return { id, label, items, input };
+  });
+  const grid = el("input", { type: "checkbox", disabled: !ranks.albums.length, onchange: redraw });
+  const online = el("div", { class: "calendar-export-online", hidden: true });
+  const progress = el("p", { class: "muted", role: "status" });
+  const message = el("p", { class: "muted", role: "status" });
+  const canvas = el("canvas", { role: "img", "aria-label": "Calendar export preview for " + title });
+  const covers = new Map();
+  const picked = new Set();
+  const picker = musicBrainzPicker((key, image) => {
+    picked.add(key);
+    covers.set(key, image);
+    redraw();
+  });
+  const localGames = new Map();
+  const load = el("button", { type: "button", onclick: loadArtwork }, "Fetch artwork");
+  online.append(el("p", { class: "muted" }, "Sends track, artist, album and game names from the selected parts of the export to MusicBrainz, Wikidata or Steam as needed."), load, progress);
+  const save = el("button", { type: "button", class: "primary", onclick: saveImage }, "Save PNG");
+  const dialog = el("dialog", { class: "calendar-export-dialog", "aria-labelledby": "calendar-export-title",
+    onclose: () => dialog.remove() },
+  el("div", { class: "section-heading" }, el("h2", { id: "calendar-export-title" }, "Export " + period),
+    el("button", { type: "button", onclick: () => dialog.close(), autofocus: true }, "Close")),
+  el("div", { class: "calendar-export-layout" },
+    el("div", { class: "calendar-export-options" }, el("fieldset", {}, el("legend", {}, "Include in image"),
+      options, el("label", {}, grid, ranks.albums.length ? "Album grid" : "Album grid · no data")),
+    el("fieldset", {}, el("legend", {}, "Rankings by time spent"),
+      rankings.map(({ label, input, items }) => el("label", {}, input, items.length ? label : label + " · no data"))),
+    online, picker.panel, save, message),
+    canvas));
+  container.append(dialog);
+  dialog.showModal();
+  redraw();
+
+  function redraw() {
+    const highlights = selected.filter(({ input }) => input.checked);
+    const activeRankings = rankings.filter(({ input }) => input.checked);
+    const entries = [...highlights, ...rankingEntries(activeRankings)];
+    online.hidden = !grid.checked && !entries.length;
+    const targets = new Map();
+    const addAlbum = (album) => {
+      const key = albumKey(album);
+      targets.set(key, { key, title: album.name, artist: album.artist,
+        label: [album.name, album.artist].filter(Boolean).join(" · ") });
+    };
+    for (const { id, item, inRanking } of entries) {
+      if (id === "game") continue;
+      if (id === "artist" && inRanking) continue;
+      if (id === "album") addAlbum(item);
+      else if (id === "song" && item.cover) addAlbum(item.cover);
+      else {
+        const key = highlightKey(id, item);
+        targets.set(key, { key, title: item.cover?.name, artist: item.artist || (id === "artist" ? item.name : ""),
+          label: (id === "artist" ? "Artist · " : "Song · ") + item.name });
+      }
+    }
+    if (grid.checked) ranks.albums.forEach(addAlbum);
+    picker.setTargets([...targets.values()]);
+    for (const { id, item } of entries) {
+      if (id !== "game" || !item.fromGameLobby) continue;
+      const key = highlightKey(id, item);
+      if (!localGames.has(key)) localGames.set(key, loadLocalGame(item));
+    }
+    paint(canvas, { mode, title, cells, offset: start.getDay() },
+      highlights, activeRankings, grid.checked ? ranks.albums : [], covers);
+  }
+
+  function rankingEntries(activeRankings) {
+    return activeRankings.flatMap(({ id, items, input }) => items.map((item) => ({ id, item, input, inRanking: true })));
+  }
+
+  async function remember(key, url) {
+    if (!url || !dialog.open) return;
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    if (picked.has(key)) return covers.get(key);
+    covers.set(key, image);
+    if (dialog.open) redraw();
+    return image;
+  }
+
+  async function loadLocalGame(game) {
+    try {
+      const search = Array.from(game.name).slice(0, 100).join("");
+      const page = await api.games({ search, limit: 500, offset: 0 });
+      const entry = page.items.find((row) => row.subject_id === game.subjectId);
+      if (entry && dialog.open) await remember(highlightKey("game", game), await api.gameLobbyCover(entry.canonical_key));
+    } catch {
+      // A missing local cover can be looked up on request.
+    }
+  }
+
+  async function albumImage(album) {
+    if (!album || !dialog.open) return;
+    const key = albumKey(album);
+    const releaseId = savedRelease(key);
+    if (!releaseId && !album.artist) return;
+    return covers.get(key) || remember(key, await api.calendarAlbumCover(album.name, album.artist || "", null, releaseId));
+  }
+
+  async function highlightImage(id, item, input, inRanking) {
+    if (id === "album") return albumImage(item);
+    const key = highlightKey(id, item);
+    if (id === "game") await localGames.get(key);
+    const releaseId = inRanking && id === "artist" ? null : savedRelease(key);
+    const cover = id === "artist" && releaseId ? covers.get(key) : coverFor(covers, id, item, inRanking);
+    if (cover || !dialog.open || !input.checked) return cover;
+    if (releaseId) return remember(key, await api.calendarAlbumCover(null, "", null, releaseId));
+    if (id === "artist") return remember(artistPhotoKey(item), await api.calendarHighlightArt(id, item.name));
+    if (id !== "song") return remember(key, await api.calendarHighlightArt(id, item.name));
+    const album = await albumImage(item.cover);
+    if (!album && item.artist && dialog.open && input.checked) {
+      return remember(key, await api.calendarAlbumCover(null, item.artist, item.name));
+    }
+    return album;
+  }
+
+  async function loadArtwork() {
+    load.disabled = true;
+    save.disabled = true;
+    const jobs = selected.filter(({ input }) => input.checked);
+    jobs.push(...rankingEntries(rankings.filter(({ input }) => input.checked)));
+    if (grid.checked) jobs.push(...ranks.albums.map((item) => ({ id: "album", item, input: grid })));
+    let found = 0;
+    let finished = 0;
+    const attempts = new Map();
+    for (const { id, item, input, inRanking } of jobs) {
+      if (!dialog.open) break;
+      finished++;
+      if (!input.checked) continue;
+      progress.textContent = "Checking " + finished + " of " + jobs.length + " artworks…";
+      try {
+        const key = id === "artist" && (inRanking || !savedRelease(highlightKey(id, item)))
+          ? artistPhotoKey(item) : highlightKey(id, item);
+        if (!attempts.has(key)) attempts.set(key, highlightImage(id, item, input, inRanking));
+        const image = await attempts.get(key);
+        const fallback = !image && id === "artist" && !inRanking && input.checked && await albumImage(item.cover);
+        if (image || fallback) found++;
+      } catch {
+        // Leave the labeled tile when the catalog has no usable image.
+      }
+    }
+    load.disabled = false;
+    save.disabled = false;
+    progress.textContent = found + " of " + jobs.length + " artwork slots filled.";
+  }
+
+  async function saveImage() {
+    save.disabled = true;
+    try {
+      const games = [...selected, ...rankingEntries(rankings)].filter(({ id, input }) => id === "game" && input.checked);
+      await Promise.all(games.map(({ item }) => localGames.get(highlightKey("game", item))));
+      if (!dialog.open) return;
+      const png = canvas.toDataURL("image/png").split(",")[1];
+      const saved = await api.saveCalendarPng("2LogIt-" + period + "-" + dateKey(start) + ".png", png);
+      if (saved) message.textContent = "PNG saved.";
+    } catch (error) {
+      message.textContent = describeError(error).text;
+    } finally {
+      save.disabled = false;
+    }
+  }
+}

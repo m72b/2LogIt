@@ -7,6 +7,7 @@
 //! the dashboard window (modal), filtered to `.zip` / `.json`, file-system
 //! files only, and told not to add the file to Windows' recent items.
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use twologit_ipc::model::{ImportHint, SecretString};
 use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::System::Com::{
@@ -16,7 +17,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
-    FOS_PATHMUSTEXIST, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+    FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileOpenDialog, FileSaveDialog, IFileOpenDialog,
+    IFileSaveDialog, SIGDN_FILESYSPATH,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -44,6 +46,96 @@ fn show(owner: Option<isize>, kind: ImportHint) -> Result<Option<SecretString>, 
             .ok()
             .map_err(|_| "could not open the file dialog".to_owned())?;
         let result = show_in_com(owner, kind);
+        CoUninitialize();
+        result
+    }
+}
+
+#[tauri::command]
+pub async fn save_calendar_png(
+    window: tauri::WebviewWindow,
+    file_name: String,
+    png: String,
+) -> Result<bool, String> {
+    if file_name.len() > 64
+        || !file_name.ends_with(".png")
+        || !file_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        || png.len() > 12 * 1024 * 1024
+    {
+        return Err("Invalid calendar image or file name.".into());
+    }
+    let bytes = STANDARD
+        .decode(png)
+        .map_err(|_| "Invalid calendar image.")?;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("Invalid PNG image.".into());
+    }
+    let owner = window.hwnd().ok().map(|h| h.0 as isize);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("2logit-calendar-export".into())
+        .spawn(move || {
+            let _ = tx.send(save_png(owner, &file_name, &bytes));
+        })
+        .map_err(|_| "Could not open the save dialog.".to_owned())?;
+    rx.await
+        .map_err(|_| "The save dialog closed unexpectedly.".to_owned())?
+}
+
+fn save_png(owner: Option<isize>, file_name: &str, bytes: &[u8]) -> Result<bool, String> {
+    // SAFETY: this dialog runs on its own STA thread. Its interfaces are
+    // released inside the closure before COM is uninitialised.
+    unsafe {
+        let fail = |_| "Could not open the save dialog.".to_owned();
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            .ok()
+            .map_err(fail)?;
+        let result = (|| {
+            let dialog: IFileSaveDialog =
+                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).map_err(fail)?;
+            dialog.SetTitle(w!("Save calendar image")).map_err(fail)?;
+            dialog
+                .SetFileName(&HSTRING::from(file_name))
+                .map_err(fail)?;
+            dialog.SetDefaultExtension(w!("png")).map_err(fail)?;
+            dialog
+                .SetFileTypes(&[COMDLG_FILTERSPEC {
+                    pszName: w!("PNG image (*.png)"),
+                    pszSpec: w!("*.png"),
+                }])
+                .map_err(fail)?;
+            dialog
+                .SetOptions(
+                    dialog.GetOptions().map_err(fail)?
+                        | FOS_FORCEFILESYSTEM
+                        | FOS_PATHMUSTEXIST
+                        | FOS_DONTADDTORECENT
+                        | FOS_NOCHANGEDIR
+                        | FOS_OVERWRITEPROMPT,
+                )
+                .map_err(fail)?;
+            if let Err(error) = dialog.Show(owner.map(|h| HWND(h as *mut _))) {
+                return if error.code() == ERROR_CANCELLED.to_hresult() {
+                    Ok(false)
+                } else {
+                    Err(fail(error))
+                };
+            }
+            let raw = dialog
+                .GetResult()
+                .map_err(fail)?
+                .GetDisplayName(SIGDN_FILESYSPATH)
+                .map_err(fail)?;
+            let path = raw
+                .to_string()
+                .map_err(|_| "Could not read the export path.".to_owned());
+            CoTaskMemFree(Some(raw.0 as *const _));
+            std::fs::write(path?, bytes)
+                .map_err(|_| "Could not save the calendar image.".to_owned())?;
+            Ok(true)
+        })();
         CoUninitialize();
         result
     }

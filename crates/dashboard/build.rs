@@ -6,6 +6,13 @@ fn main() {
     let attributes =
         tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
             "engine_status",
+            "find_artwork",
+            "calendar_album_cover",
+            "calendar_musicbrainz_releases",
+            "calendar_highlight_art",
+            "save_calendar_png",
+            "game_lobby_cover",
+            "running_app_icon",
             "db_info",
             "list_devices",
             "list_sources",
@@ -14,6 +21,8 @@ fn main() {
             "list_spans",
             "get_span",
             "get_totals",
+            "report_totals",
+            "activity_daily",
             "set_subject_excluded",
             "get_settings",
             "set_settings",

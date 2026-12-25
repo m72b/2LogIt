@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-running-app-icon"
+description = "Enables the running_app_icon command without any pre-configured scope."
+commands.allow = ["running_app_icon"]
+
+[[permission]]
+identifier = "deny-running-app-icon"
+description = "Denies the running_app_icon command without any pre-configured scope."
+commands.deny = ["running_app_icon"]

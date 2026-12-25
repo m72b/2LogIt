@@ -8,17 +8,27 @@
   </head>
   <body>
     <nav id="nav" aria-label="Views">
-      <div class="brand">2LogIt</div>
-      <button type="button" data-view="overview">Overview</button>
-      <button type="button" data-view="games">Games <span id="games-badge" class="count" hidden></span></button>
-      <button type="button" data-view="media">Media</button>
-      <button type="button" data-view="totals">Totals</button>
-      <button type="button" data-view="spans">Spans</button>
-      <button type="button" data-view="subjects">Subjects</button>
-      <button type="button" data-view="devices">Devices</button>
-      <button type="button" data-view="sources">Sources</button>
-      <button type="button" data-view="categories">Categories</button>
-      <button type="button" data-view="settings">Settings</button>
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">2L</span>
+        <span class="brand-copy"><strong>2LogIt</strong><small>Your digital life, in perspective.</small></span>
+      </div>
+      <div class="nav-group" aria-label="Your activity">
+        <button type="button" data-view="overview">Overview</button>
+        <button type="button" data-view="calendar">Calendar</button>
+        <button type="button" data-view="reports">Reports</button>
+      </div>
+      <span class="nav-divider"></span>
+      <div class="nav-group" aria-label="Tracked activity">
+        <button type="button" data-view="games">Games <span id="games-badge" class="count" hidden></span></button>
+        <button type="button" data-view="media">Media</button>
+        <button type="button" data-view="totals">Totals</button>
+        <button type="button" data-view="devices">Devices</button>
+        <button type="button" data-view="categories">Categories</button>
+      </div>
+      <div class="nav-bottom">
+        <button type="button" data-view="settings">Settings</button>
+        <span class="privacy-note">Private by design</span>
+      </div>
     </nav>
     <main id="view" aria-live="polite"></main>
     <script type="module" src="js/main.js"></script>

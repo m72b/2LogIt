@@ -2,6 +2,7 @@ import { api, describeError } from "../api.js";
 import { badge, el, labeled, select, table } from "../dom.js";
 import { dateInputToMs, formatDuration, formatTime, startOfTodayMs } from "../format.js";
 import { mountView } from "../view.js";
+import { lastfmCredit } from "./music-services.js";
 
 const MAX_DAYS = 400; // the engine's limit for one media_daily request
 const SESSION_PAGE = 100;
@@ -22,8 +23,10 @@ const DETECTION = {
   jellyfin: "Jellyfin",
   plex: "Plex",
   stremio: "Stremio",
+  lastfm: "Last.fm",
 };
-const SERVICE_NAMES = { windows: "This PC", jellyfin: "Jellyfin", plex: "Plex", stremio: "Stremio", spotify: "Spotify import", youtube: "YouTube" };
+// "spotify" covers both the live Spotify service and an imported Spotify history file.
+const SERVICE_NAMES = { windows: "This PC", jellyfin: "Jellyfin", plex: "Plex", stremio: "Stremio", spotify: "Spotify", lastfm: "Last.fm", youtube: "YouTube" };
 const serviceName = (s) => SERVICE_NAMES[s] || s;
 /** "Plex · Living room TV" for a server-sourced session, else the app name. */
 const sourceText = (service, device, app) => {
@@ -32,6 +35,10 @@ const sourceText = (service, device, app) => {
 };
 const ESTIMATED_HELP =
   "Estimated: this player does not report when you pause, so the time counted runs until the player closes, except while you are away from the PC (and nothing is full screen).";
+const IMPORT_ESTIMATES = {
+  spotify: "Estimated from the track duration and the time Spotify reports for the play.",
+  lastfm: "Estimated from the track duration or the time until the next scrobble.",
+};
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const itemText = (type, n) => {
@@ -99,7 +106,7 @@ function sessionTimes(s) {
 function sessionBadges(s) {
   const out = [];
   if (s.open) out.push(badge("playing now", "ok"));
-  if (s.confidence === "estimated") out.push(el("span", { title: ESTIMATED_HELP, tabindex: 0 }, badge("estimated", "warn")));
+  if (s.confidence === "estimated") out.push(el("span", { title: IMPORT_ESTIMATES[s.service] || ESTIMATED_HELP, tabindex: 0 }, badge("estimated", "warn")));
   return out.length ? el("span", { class: "badges" }, out) : "";
 }
 
@@ -146,6 +153,7 @@ function nowPlayingCard(first) {
       return;
     }
     body.replaceChildren(
+      ...(status.now_playing.some((p) => p.detection === "lastfm") ? [lastfmCredit()] : []),
       ...status.now_playing.map((p) =>
         el(
           "div",
@@ -157,7 +165,10 @@ function nowPlayingCard(first) {
             el("span", { class: "badges" }, [
               badge(TYPE_NAMES[p.media_type] || p.media_type, "info"),
               badge(p.playing ? "playing" : "paused", p.playing ? "ok" : ""),
-              badge(p.counted ? "counted" : "not counted yet (under 30 s)", p.counted ? "ok" : "warn"),
+              badge(
+                p.counted ? "counted" : p.detection === "lastfm" ? "not counted until scrobbled" : "not counted yet (under 30 s)",
+                p.counted ? "ok" : "warn",
+              ),
             ]),
           ),
           el(
@@ -249,7 +260,8 @@ export function media(container) {
       ["jellyfin", "Jellyfin"],
       ["plex", "Plex"],
       ["stremio", "Stremio"],
-      ["spotify", "Spotify import"],
+      ["spotify", "Spotify (live and import)"],
+      ["lastfm", "Last.fm"],
       ["youtube", "YouTube"],
     ],
     state.source,
@@ -288,13 +300,14 @@ export function media(container) {
       try {
         const page = await api.mediaSessions({
           subject_id: row.subject_id,
+          service: state.source || null,
           // Stay inside the chosen range even at its edges.
           from_ms: Math.max(dayFrom, r.from),
           to_ms: Math.min(dayTo, r.to),
           limit: SESSION_PAGE,
           offset,
         });
-        shown = shown.concat(state.source ? page.items.filter((s) => s.service === state.source) : page.items);
+        shown = shown.concat(page.items);
         offset += page.items.length;
         const parts = [];
         if (shown.length === 0) parts.push(el("p", { class: "muted" }, "No sessions found for this day."));
@@ -307,9 +320,9 @@ export function media(container) {
           });
           parts.push(el("div", { class: "pager" }, more));
         }
-        if (shown.some((s) => s.confidence === "estimated")) {
-          parts.push(el("p", { class: "muted" }, ESTIMATED_HELP));
-        }
+        const estimates = new Set(shown.filter((s) => s.confidence === "estimated")
+          .map((s) => IMPORT_ESTIMATES[s.service] || ESTIMATED_HELP));
+        for (const explanation of estimates) parts.push(el("p", { class: "muted" }, explanation));
         holder.replaceChildren(...parts);
       } catch (err) {
         const d = describeError(err);
@@ -372,7 +385,7 @@ export function media(container) {
         "p",
         { class: "muted" },
         "2LogIt records shows, movies, videos and music from players that report to Windows (Spotify, the Media Player app, " +
-          "browsers such as YouTube and Netflix tabs) and from video files you open in VLC, MPC-HC / MPC-BE, PotPlayer or mpv. It can also follow your Jellyfin and Plex servers and Stremio (set them up in Settings > Media).",
+          "browsers such as YouTube and Netflix tabs) and from video files you open in VLC, MPC-HC / MPC-BE, PotPlayer or mpv. Set up Jellyfin, Plex or Stremio under Settings > Media connections.",
       ),
       el(
         "p",
@@ -401,7 +414,7 @@ export function media(container) {
       const noViews = { rows: [], truncated: false };
       let viewsError = null;
       const [daily, status, views] = await Promise.all([
-        onlyViews ? Promise.resolve({ rows: [], truncated: false }) : api.mediaDaily({ from_ms: r.from, to_ms: r.to, media_types: state.type ? [state.type] : [] }),
+        onlyViews ? Promise.resolve({ rows: [], truncated: false }) : api.mediaDaily({ from_ms: r.from, to_ms: r.to, media_types: state.type ? [state.type] : [], service: state.source || null }),
         api.mediaStatus().catch(() => null),
         wantViews
           ? api.mediaViewsDaily({ from_ms: r.from, to_ms: r.to, media_types: state.type ? [state.type] : [] }).catch((err) => {
@@ -410,9 +423,8 @@ export function media(container) {
             })
           : Promise.resolve(noViews),
       ]);
-      // The source filter is applied here: the query has no source parameter.
-      if (state.source) daily.rows = daily.rows.filter((row) => (row.services || ["windows"]).includes(state.source));
       if (status) out.append(nowPlayingCard(status));
+      if (daily.rows.some((row) => row.services?.includes("lastfm"))) out.append(lastfmCredit());
       if (daily.rows.length === 0 && views.rows.length === 0 && !viewsError) {
         out.append(el("div", { class: "section-head" }, el("h2", {}, "Watched and listened to, by day")), emptyHelp());
         return;
@@ -427,7 +439,7 @@ export function media(container) {
           head.append(el("span", { class: "muted" }, `${plural(daily.rows.length, "row", "rows")}, ${formatDuration(total)} in total`));
           out.append(
             dailyTable(daily, r),
-            el("p", { class: "muted" }, "Click a row to see its sessions. Time counts only while something was playing; paused time is not recorded."),
+            el("p", { class: "muted" }, "Select a row to see its sessions and which durations are estimated."),
           );
           if (daily.truncated) {
             out.append(el("p", { class: "warn-text" }, "Only the newest rows are shown. Choose a shorter range or one type."));

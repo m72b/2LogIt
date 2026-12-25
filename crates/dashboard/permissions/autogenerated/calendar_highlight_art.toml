@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-calendar-highlight-art"
+description = "Enables the calendar_highlight_art command without any pre-configured scope."
+commands.allow = ["calendar_highlight_art"]
+
+[[permission]]
+identifier = "deny-calendar-highlight-art"
+description = "Denies the calendar_highlight_art command without any pre-configured scope."
+commands.deny = ["calendar_highlight_art"]

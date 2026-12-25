@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-calendar-musicbrainz-releases"
+description = "Enables the calendar_musicbrainz_releases command without any pre-configured scope."
+commands.allow = ["calendar_musicbrainz_releases"]
+
+[[permission]]
+identifier = "deny-calendar-musicbrainz-releases"
+description = "Denies the calendar_musicbrainz_releases command without any pre-configured scope."
+commands.deny = ["calendar_musicbrainz_releases"]

@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Main window: no plugin or core permissions; only the app's own query commands the autostart / engine start-stop commands the game-tracking, media-tracking, media-server and file-import commands are callable (the file picker is a Rust command; no dialog plugin).",
+  "description": "Main window: no plugin or core permissions; only the app's own query commands the autostart / engine start-stop commands the game-tracking, media-tracking, media-server, file-import and music-service commands are callable (the file picker is a Rust command; no dialog plugin).",
   "windows": [
     "main"
   ],
@@ -15,6 +15,8 @@
     "allow-list-spans",
     "allow-get-span",
     "allow-get-totals",
+    "allow-report-totals",
+    "allow-activity-daily",
     "allow-set-subject-excluded",
     "allow-get-settings",
     "allow-set-settings",
@@ -62,15 +64,22 @@
     "allow-remove-import",
     "allow-import-accept-changes",
     "allow-media-views-daily",
-    "allow-add-music-service",
     "allow-list-music-services",
-    "allow-configure-music-service",
-    "allow-music-service-status",
-    "allow-music-service-sync-now",
+    "allow-add-music-service",
     "allow-remove-music-service",
     "allow-set-music-service-enabled",
-    "allow-spotify-sign-in-poll",
+    "allow-configure-music-service",
     "allow-spotify-sign-in-start",
-    "allow-test-music-service"
+    "allow-spotify-sign-in-poll",
+    "allow-test-music-service",
+    "allow-music-service-sync-now",
+    "allow-music-service-status",
+    "allow-find-artwork",
+    "allow-calendar-album-cover",
+      "allow-calendar-musicbrainz-releases",
+    "allow-calendar-highlight-art",
+    "allow-save-calendar-png",
+    "allow-game-lobby-cover",
+    "allow-running-app-icon"
   ]
 }

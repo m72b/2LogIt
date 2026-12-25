@@ -8,17 +8,32 @@ import { spans, spanSelection } from "./views/spans.js";
 import { subjects } from "./views/subjects.js";
 import { devices, sources, categories } from "./views/simple.js";
 import { settings } from "./views/settings.js";
+import { calendar } from "./views/calendar.js";
+import { reports } from "./views/reports.js";
 
-const views = { overview, games, media, totals, spans, subjects, devices, sources, categories, settings };
+const views = { overview, calendar, reports, games, media, totals, spans, subjects, devices, sources, categories, settings };
+const technicalViews = { spans: "Spans", subjects: "Subjects", sources: "Sources" };
 const container = document.getElementById("view");
 const buttons = [...document.querySelectorAll("#nav button")];
 
 function show(name) {
   if (!views[name]) name = "overview";
-  for (const b of buttons) b.classList.toggle("active", b.dataset.view === name);
+  const active = Object.hasOwn(technicalViews, name) ? "settings" : name;
+  for (const b of buttons) {
+    const current = b.dataset.view === active;
+    b.classList.toggle("active", current);
+    if (current) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  }
   container.className = "";
   container.replaceChildren();
-  views[name](container);
+  if (name === "settings") settings(container, Object.entries(technicalViews), (view) => {
+    show(view);
+    const heading = container.querySelector("h1");
+    heading.tabIndex = -1;
+    heading.focus();
+  });
+  else views[name](container);
   refreshGamesBadge();
 }
 

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-game-lobby-cover"
+description = "Enables the game_lobby_cover command without any pre-configured scope."
+commands.allow = ["game_lobby_cover"]
+
+[[permission]]
+identifier = "deny-game-lobby-cover"
+description = "Denies the game_lobby_cover command without any pre-configured scope."
+commands.deny = ["game_lobby_cover"]

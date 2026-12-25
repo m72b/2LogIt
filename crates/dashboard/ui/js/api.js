@@ -3,6 +3,13 @@
 const invoke = window.__TAURI__.core.invoke;
 
 export const api = {
+  artwork: (kind, name, artist = null, steamId = null) => invoke("find_artwork", { kind, name, artist, steamId }),
+  calendarAlbumCover: (album, artist, track = null, releaseId = null) => invoke("calendar_album_cover", { album, artist, track, releaseId }),
+  calendarMusicBrainzReleases: (title, artist) => invoke("calendar_musicbrainz_releases", { title, artist }),
+  calendarHighlightArt: (kind, name) => invoke("calendar_highlight_art", { kind, name }),
+  saveCalendarPng: (fileName, png) => invoke("save_calendar_png", { fileName, png }),
+  gameLobbyCover: (key) => invoke("game_lobby_cover", { key }),
+  runningAppIcon: (exe) => invoke("running_app_icon", { exe }),
   status: () => invoke("engine_status"),
   dbInfo: () => invoke("db_info"),
   devices: () => invoke("list_devices"),
@@ -12,6 +19,8 @@ export const api = {
   spans: (query) => invoke("list_spans", { query }),
   span: (id) => invoke("get_span", { id }),
   totals: (query) => invoke("get_totals", { query }),
+  reportTotals: (query) => invoke("report_totals", { query }),
+  activityDaily: (query) => invoke("activity_daily", { query }),
   setSubjectExcluded: (subjectId, excluded) => invoke("set_subject_excluded", { subjectId, excluded }),
   getSettings: () => invoke("get_settings"),
   setSettings: (idleThresholdSecs) => invoke("set_settings", { idleThresholdSecs }),

@@ -1,4 +1,4 @@
-// Settings > Media: media servers (Jellyfin, Plex) and the Stremio addon.
+// Settings > Media connections: Jellyfin, Plex and Stremio.
 // Each block repaints only its status part while polling, so a form the user
 // is typing into is never replaced. Polling stops when the block leaves the page.
 import { api, describeError } from "../api.js";
@@ -24,16 +24,16 @@ const HISTORY = {
 };
 const SYNC = { never: ["Never synced", ""], ok: ["OK", "ok"], error: ["Failed", "warn"], guard: ["On hold", "warn"] };
 
-const errText = (err) => {
+export const errText = (err) => {
   const d = describeError(err);
   return `${d.title}: ${d.text}`;
 };
 // The commands return a plain array of records (older notes say {items}).
-const asList = (res) => (Array.isArray(res) ? res : (res && res.items) || []);
-const when = (ms) => (ms === null || ms === undefined ? "never" : formatTime(ms));
+export const asList = (res) => (Array.isArray(res) ? res : (res && res.items) || []);
+export const when = (ms) => (ms === null || ms === undefined ? "never" : formatTime(ms));
 
 /** Runs `tick` every STATUS_REFRESH_MS while `node` is on the page and visible. */
-function pollWhileConnected(node, tick) {
+export function pollWhileConnected(node, tick) {
   let busy = false;
   const timer = setInterval(async () => {
     if (!node.isConnected) {
@@ -50,7 +50,7 @@ function pollWhileConnected(node, tick) {
   }, STATUS_REFRESH_MS);
 }
 
-function message(slot, kind, text) {
+export function message(slot, kind, text) {
   slot.replaceChildren(el("p", { class: `notice ${kind}`, role: "status" }, text));
 }
 
@@ -536,9 +536,9 @@ function addServerForm(onAdded) {
     address.placeholder = kind.value === "plex" ? "http://192.168.1.50:32400" : "http://192.168.1.50:8096";
   });
   return el(
-    "div",
-    { class: "form-box" },
-    el("h3", {}, "Add a server"),
+    "details",
+    { class: "howto" },
+    el("summary", {}, "Add a server"),
     el(
       "div",
       { class: "toolbar" },
@@ -563,10 +563,10 @@ export function mediaServersBlock(first, error) {
     el(
       "p",
       { class: "muted" },
-      "Jellyfin and Plex servers on your network. The access key is stored encrypted on this PC and only ever sent to your own server. " +
-        "Plex sign-in is the only contact with plex.tv. Jellyfin's past history needs the Playback Reporting plugin and an admin account, " +
-        "otherwise tracking starts now. Plex history times are estimated from the item's length.",
+      "Connect Jellyfin or Plex to record playback. Server keys are encrypted on this PC and sent only to your server.",
     ),
+    el("details", { class: "howto" }, el("summary", {}, "How playback history works"),
+      el("p", { class: "muted" }, "Jellyfin needs the Playback Reporting plugin and an admin account to import past history. Plex history uses estimated durations. Plex sign-in opens plex.tv.")),
     note,
     list,
   );
@@ -574,7 +574,7 @@ export function mediaServersBlock(first, error) {
 
   function paint(records) {
     const ids = records.map((r) => r.id).join(",");
-    if (ids === cards.map((c) => c.id).join(",")) {
+    if (list.firstChild && ids === cards.map((c) => c.id).join(",")) {
       records.forEach((r, i) => cards[i].update(r));
       return;
     }
@@ -737,13 +737,11 @@ export function stremioBlock(first, firstStatus, error) {
       "Stremio can report what you watch to 2LogIt through a small local addon that you install once in Stremio.",
     ),
     el("div", { class: "settings-block" }, el("label", { class: "field check switch", for: "stremio-enable" }, enable, el("span", {}, "Record what I watch in Stremio"))),
-    el(
-      "div",
-      { class: "toolbar" },
-      el("label", { class: "field", for: "stremio-port" }, el("span", { class: "muted" }, "Addon port (1024–65535)"), port),
-      savePort,
-    ),
-    portError,
+    el("details", { class: "howto" }, el("summary", {}, "Addon port"),
+      el("div", { class: "toolbar" },
+        el("label", { class: "field", for: "stremio-port" }, el("span", { class: "muted" }, "Port (1024–65535)"), port),
+        savePort),
+      portError),
     statusBox,
     el(
       "div",

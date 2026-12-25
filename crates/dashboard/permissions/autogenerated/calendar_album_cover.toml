@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-calendar-album-cover"
+description = "Enables the calendar_album_cover command without any pre-configured scope."
+commands.allow = ["calendar_album_cover"]
+
+[[permission]]
+identifier = "deny-calendar-album-cover"
+description = "Denies the calendar_album_cover command without any pre-configured scope."
+commands.deny = ["calendar_album_cover"]

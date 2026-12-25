@@ -7,6 +7,54 @@ const PAGE = 100;
 const KINDS = ["application", "website", "game", "music_track", "music_album", "artist", "movie", "tv_show", "tv_episode", "video", "podcast", "podcast_episode", "audiobook", "custom"];
 const state = { kind: "", search: "", excluded: false, offset: 0 };
 
+function groupTracks(grid, subjects, openArtists) {
+  const rows = Array.from(grid.querySelector("tbody").rows);
+  const artists = new Map(subjects.flatMap((subject, i) =>
+    subject.kind === "artist" ? [[subject.id, { subject, row: rows[i] }]] : [],
+  ));
+  const groups = new Map();
+  for (const [i, subject] of subjects.entries()) {
+    if (subject.kind !== "music_track") continue;
+    const parent = artists.get(subject.parent_subject_id);
+    const separator = subject.canonical_key.indexOf("|");
+    const artistKey = separator >= 0 ? subject.canonical_key.slice(0, separator) : null;
+    const split = [...subject.detected_name.matchAll(/ - /g)].find(({ index }) =>
+      artistKey === null || subject.detected_name.slice(0, index).toLowerCase() === artistKey,
+    )?.index;
+    const prefix = split ? subject.detected_name.slice(0, split) : "";
+    const name = parent?.subject.display_name || prefix || artistKey || "Unknown artist";
+    const key = subject.parent_subject_id ?? (artistKey ?? prefix.normalize("NFC").toLowerCase());
+    if (!groups.has(key)) groups.set(key, { name, parent, tracks: [] });
+    const row = rows[i];
+    if (!subject.user_name && prefix) row.cells[0].textContent = subject.detected_name.slice(prefix.length + 3);
+    groups.get(key).tracks.push(row);
+  }
+
+  // shortcut: groups contain the matching subjects on this page; move pagination to group level for cross-page groups.
+  for (const [key, { name, parent, tracks }] of groups) {
+    const expanded = openArtists.has(key);
+    const count = `${tracks.length} ${tracks.length === 1 ? "track" : "tracks"}`;
+    const toggle = el("button", {
+      type: "button",
+      class: "artist-toggle",
+      "aria-label": `${name}, ${count}`,
+      "aria-expanded": String(expanded),
+      onclick: () => {
+        const open = !openArtists.has(key);
+        if (open) openArtists.add(key);
+        else openArtists.delete(key);
+        toggle.setAttribute("aria-expanded", String(open));
+        tracks.forEach((row) => { row.hidden = !open; });
+      },
+    }, name, el("small", { class: "muted" }, count));
+    const heading = parent?.row ?? el("tr", {}, el("td", { colSpan: tracks[0].cells.length }));
+    if (!parent) tracks[0].before(heading);
+    heading.cells[0].replaceChildren(toggle);
+    heading.after(...tracks);
+    tracks.forEach((row) => { row.hidden = !expanded; });
+  }
+}
+
 export function subjects(container) {
   const kind = select([["", "All kinds"], ...KINDS.map((k) => [k, humanize(k)])], state.kind);
   const search = el("input", { type: "search", placeholder: "Search name or key", value: state.search, maxLength: 100 });
@@ -63,6 +111,7 @@ export function subjects(container) {
         note.hidden = false;
       };
       let tableNode = null;
+      const openArtists = new Set();
       const rerender = () => {
         const fresh = renderTable();
         tableNode.replaceWith(fresh);
@@ -152,8 +201,8 @@ export function subjects(container) {
         );
         cancel.focus();
       }
-      const renderTable = () =>
-        table(
+      const renderTable = () => {
+        const grid = table(
           [
             { label: "Name", render: (s) => s.display_name },
             { label: "Kind", render: (s) => humanize(s.kind) },
@@ -191,6 +240,9 @@ export function subjects(container) {
           ],
           page.items,
         );
+        groupTracks(grid, page.items, openArtists);
+        return grid;
+      };
       tableNode = renderTable();
       out.append(
         slot,

@@ -1,6 +1,7 @@
 // No console window in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod artwork;
 mod autostart;
 mod engine_proc;
 mod file_dialog;
@@ -11,6 +12,7 @@ use std::path::PathBuf;
 use autostart::{Autostart, AutostartError, Info as AutostartInfo, Keys};
 use engine_proc::{ProcError, StartResult};
 use serde::Serialize;
+use twologit_ipc::model::{ActivityDailyQuery, ReportTotals};
 use twologit_ipc::model::{
     CandidateAnswer, CategoryRecord, DbInfo, DeviceRecord, GameCandidateRecord, GameLobbyStatus,
     GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, MediaDaily,
@@ -41,7 +43,10 @@ impl From<IpcError> for CommandError {
         let code = match &e {
             IpcError::EngineNotRunning => "engine_not_running",
             IpcError::Timeout => "timeout",
-            IpcError::Remote { code, .. } => match code {
+            IpcError::Remote { code, message } => match code {
+                ErrorCode::BadRequest if message == "malformed or unknown request" => {
+                    "protocol_mismatch"
+                }
                 ErrorCode::NotFound => "not_found",
                 ErrorCode::Unavailable => "unavailable",
                 ErrorCode::ResponseTooLarge => "response_too_large",
@@ -116,6 +121,18 @@ async fn get_span(id: i64) -> CmdResult<SpanDetail> {
 async fn get_totals(query: TotalsQuery) -> CmdResult<Totals> {
     let mut client = Client::connect_current_user().await?;
     Ok(client.totals(&query).await?)
+}
+
+#[tauri::command]
+async fn report_totals(query: TotalsQuery) -> CmdResult<ReportTotals> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.report_totals(query).await?)
+}
+
+#[tauri::command]
+async fn activity_daily(query: ActivityDailyQuery) -> CmdResult<Vec<i64>> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.activity_daily(query).await?)
 }
 
 /// Exclude (or re-include) a subject: the engine stops recording it and hides
@@ -724,6 +741,13 @@ fn main() {
     }
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
+            artwork::find_artwork,
+            artwork::calendar_album_cover,
+            artwork::calendar_musicbrainz_releases,
+            artwork::calendar_highlight_art,
+            file_dialog::save_calendar_png,
+            artwork::game_lobby_cover,
+            artwork::running_app_icon,
             autostart_status,
             set_autostart,
             fix_autostart_path,
@@ -738,6 +762,8 @@ fn main() {
             list_spans,
             get_span,
             get_totals,
+            report_totals,
+            activity_daily,
             set_subject_excluded,
             get_settings,
             set_settings,

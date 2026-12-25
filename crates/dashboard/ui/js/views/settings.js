@@ -1,21 +1,41 @@
 import { api, describeError } from "../api.js";
 import { badge, el, keyValues } from "../dom.js";
 import { startEngineButton } from "../engine-controls.js";
-import { formatTime, formatUptime } from "../format.js";
+import { formatTime } from "../format.js";
 import { mountView } from "../view.js";
 import { importsBlock } from "./imports.js";
 import { mediaServersBlock, stremioBlock } from "./media-servers.js";
+import { musicServicesBlock } from "./music-services.js";
 
 const AUTOSTART_TEXT = {
-  on: "On: the engine starts in the background when you sign in to Windows.",
-  off: "Off: the engine does not start by itself. Start it here, or turn this on.",
   disabled_by_windows:
-    "Switched off in Windows (Task Manager > Startup apps, or Settings > Apps > Startup). " +
-    "Turning this switch on here enables it again.",
-  stale: "The start-up entry points to a different location than this app.",
+    "Windows has disabled this startup entry. Turn it on here to enable it again.",
+  stale: "Windows is set to start a different copy of 2LogIt.",
 };
 
-export function settings(container) {
+const categories = [
+  ["general", "General"],
+  ["games", "Games"],
+  ["media", "Media"],
+  ["music", "Music services"],
+  ["servers", "Media connections"],
+  ["imports", "File imports"],
+];
+let category = "general";
+
+async function readSettings(load) {
+  try {
+    return [await load(), null];
+  } catch (error) {
+    return [null, error];
+  }
+}
+
+function diagnostics(title, content) {
+  return el("details", { class: "howto settings-details" }, el("summary", {}, title), content);
+}
+
+export function settings(container, technicalViews, openView) {
   // One-shot message shown after an action (the view reloads after each one).
   let notice = null;
   let view = null;
@@ -40,12 +60,12 @@ export function settings(container) {
       }
     });
 
-    const status = el("p", { class: "muted" }, AUTOSTART_TEXT[info.state] || "");
+    const status = AUTOSTART_TEXT[info.state];
     const parts = [
       el("h2", {}, "Start-up"),
       el("label", { class: "field check switch", for: "autostart-switch" }, toggle, el("span", {}, "Start 2LogIt when I sign in")),
-      status,
     ];
+    if (status) parts.push(el("p", { class: "muted" }, status));
 
     if (info.state === "stale") {
       const fix = el("button", { type: "button", class: "primary" }, "Fix");
@@ -59,10 +79,10 @@ export function settings(container) {
         }
       });
       parts.push(
-        keyValues([
+        diagnostics("Startup paths", keyValues([
           ["Registered", info.stored_command],
           ["Should be", info.expected_command],
-        ]),
+        ])),
         el("div", { class: "toolbar" }, fix),
       );
     }
@@ -143,7 +163,6 @@ export function settings(container) {
         el("label", { class: "field", for: "idle-minutes" }, el("span", { class: "muted" }, `Minutes (${minMinutes}\u2013${maxMinutes})`), input),
         save,
       ),
-      el("p", { class: "muted" }, `Currently ${current.idle_threshold_secs} s.`),
       msg,
     );
     return parts;
@@ -165,10 +184,11 @@ export function settings(container) {
         ["Installed", badge(lobby.installed ? "Found" : "Not found", lobby.installed ? "ok" : "warn")],
         ["Import", badge(lobby.mode_active ? (lobby.syncing ? "Active, syncing" : "Active") : "Off", lobby.mode_active ? "ok" : "")],
         ["Last sync", when(lobby.last_success_utc_ms)],
-        ["Last attempt", when(lobby.last_attempt_utc_ms)],
-        ["Last error", lobby.last_error || "none"],
-        ["Database layout", schema],
         ["Imported sessions", `${c.imported_sessions} in ${c.games} games`],
+      ]),
+      diagnostics("Sync details", keyValues([
+        ["Last attempt", when(lobby.last_attempt_utc_ms)],
+        ["Database layout", schema],
         ["Hidden sessions", `${c.hidden_sessions} (changed or deleted in Game Lobby)`],
         [
           "Last sync changed",
@@ -176,7 +196,7 @@ export function settings(container) {
             (c.last_skipped_open ? `, ${c.last_skipped_open} still running (skipped until they end)` : "") +
             (c.last_skipped_invalid ? `, ${c.last_skipped_invalid} invalid skipped` : ""),
         ],
-      ]),
+      ])),
     ];
     if (lobby.last_error) parts.push(el("p", { class: "warn-text", role: "alert" }, `The last sync failed: ${lobby.last_error}`));
     if (!lobby.installed) {
@@ -203,10 +223,7 @@ export function settings(container) {
         fail(err);
       }
     });
-    parts.push(
-      el("div", { class: "toolbar" }, sync),
-      lobby.mode_active ? null : el("p", { class: "muted" }, "Choose Game Lobby above to turn the import on."),
-    );
+    if (lobby.mode_active) parts.push(el("div", { class: "toolbar" }, sync));
     if (lobby.pending_guard_warning) parts.push(...guardWarning(lobby));
     return parts;
   }
@@ -273,8 +290,7 @@ export function settings(container) {
       el(
         "p",
         { class: "muted" },
-        "Only one source records games at a time. Game data already recorded by the other source is kept " +
-          "and is not deleted when you switch.",
+        "Choose one source for new sessions. Switching keeps your game history.",
       ),
     ];
     if (!status) {
@@ -301,19 +317,20 @@ export function settings(container) {
       sourceChoice(
         "engine",
         "2LogIt's own detection",
-        "Notices games running on this PC (full-screen programs and programs in game library folders) and asks you to confirm new ones.",
+        "Detects games on this PC and asks you to confirm new ones.",
         games.source,
         pick,
       ),
       sourceChoice(
         "gamelobby",
         "Game Lobby",
-        "Imports play sessions from Game Lobby's library on this PC (read-only). 2LogIt's own game detection is switched off; application tracking continues.",
+        "Imports sessions from your Game Lobby library on this PC.",
         games.source,
         pick,
       ),
     );
-    if (lobby) parts.push(...lobbyStatusBlock(lobby));
+    if (lobby && (games.source === "gamelobby" || lobby.pending_guard_warning)) parts.push(...lobbyStatusBlock(lobby));
+    else if (lobby) parts.push(diagnostics("Game Lobby status", lobbyStatusBlock(lobby)));
     else if (gamesError) {
       const d = describeError(gamesError);
       parts.push(el("p", { class: "warn-text", role: "alert" }, `Could not read the Game Lobby status: ${d.title}: ${d.text}`));
@@ -333,12 +350,11 @@ export function settings(container) {
 
   function mediaSection(status, media, mediaStatus, mediaError) {
     const parts = [
-      el("h2", {}, "Media"),
+      el("h2", {}, "Playback on this PC"),
       el(
         "p",
         { class: "muted" },
-        "2LogIt records what you watch and listen to: shows, movies, videos and music. Changes apply right away, " +
-          "without restarting the engine. Your playback data stays on this PC.",
+        "Choose how 2LogIt detects playback on this PC.",
       ),
     ];
     if (!status) {
@@ -379,24 +395,16 @@ export function settings(container) {
       mediaToggle(
         "media-controls-switch",
         "Apps that report to Windows",
-        "Browsers (YouTube, Netflix, ...), Spotify, the Media Player app and other players that show up in the Windows volume and media pop-up.",
+        "Detects playback from Spotify, browsers and other apps that use Windows media controls.",
         current.media_controls,
         toggle("media_controls", "Windows media controls are on.", "Windows media controls are off."),
       ),
       mediaToggle(
         "media-players-switch",
         "Video files in local players",
-        "Recognizes the show, episode or movie from the file name when you play a file in VLC, MPC-HC / MPC-BE, PotPlayer or mpv. Only the file name and folder names are read.",
+        "Identifies videos in VLC, MPC-HC, MPC-BE, PotPlayer and mpv from file and folder names.",
         current.local_players,
         toggle("local_players", "Local player tracking is on.", "Local player tracking is off."),
-      ),
-      mediaToggle(
-        "media-mpc-switch",
-        "MPC-HC web interface",
-        "Lets 2LogIt see which file is open and when it's paused in MPC-HC / MPC-BE for more exact times. Off by default. To use it, turn on " +
-          "Options > Player > Web Interface > \"Listen on port\" in MPC-HC. 2LogIt only talks to it on this PC (127.0.0.1).",
-        current.mpc_web,
-        toggle("mpc_web", "The MPC-HC web interface is on.", "The MPC-HC web interface is off."),
       ),
     );
 
@@ -431,7 +439,14 @@ export function settings(container) {
       await save({ ...current, mpc_web_port: n }, `The MPC-HC web interface port is now ${n}.`);
       savePort.disabled = false;
     });
-    parts.push(
+    parts.push(diagnostics("MPC-HC / MPC-BE", [
+      mediaToggle(
+        "media-mpc-switch",
+        "Use the player's web interface",
+        "Tracks pauses more accurately. In the player, turn on Options > Player > Web Interface > Listen on port.",
+        current.mpc_web,
+        toggle("mpc_web", "The MPC-HC web interface is on.", "The MPC-HC web interface is off."),
+      ),
       el(
         "div",
         { class: "toolbar" },
@@ -439,8 +454,7 @@ export function settings(container) {
         savePort,
       ),
       portError,
-      msg,
-    );
+    ]), msg);
 
     if (mediaStatus) {
       const mpc =
@@ -450,18 +464,16 @@ export function settings(container) {
             ? "reachable"
             : "not reachable (is \"Listen on port\" on, with this port?)";
       parts.push(
-        el("h3", {}, "Media status"),
-        keyValues([
+        diagnostics("Playback status", keyValues([
           ["Tracking", badge(mediaStatus.running ? "Running" : "Not running", mediaStatus.running ? "ok" : "warn")],
           [
             "Windows media controls",
             badge(mediaStatus.media_controls_active ? "Active" : "Not active", mediaStatus.media_controls_active ? "ok" : ""),
           ],
-          ["Media controls error", mediaStatus.media_controls_error || "none"],
           ["Sessions reported by Windows", mediaStatus.media_sessions],
           ["Local players running", mediaStatus.players_running],
           ["MPC-HC web interface", mpc],
-        ]),
+        ])),
       );
       if (mediaStatus.media_controls_error) {
         parts.push(el("p", { class: "warn-text", role: "alert" }, `Windows media controls could not be used: ${mediaStatus.media_controls_error}`));
@@ -471,19 +483,18 @@ export function settings(container) {
   }
 
   function stopControl(slot) {
-    const stop = el("button", { type: "button" }, "Stop engine");
+    const stop = el("button", { type: "button" }, "Pause tracking");
     stop.addEventListener("click", () => {
       const cancel = el("button", { type: "button" }, "Cancel");
-      const confirm = el("button", { type: "button", class: "danger" }, "Stop engine");
+      const confirm = el("button", { type: "button", class: "danger" }, "Pause tracking");
       const box = el(
         "div",
         { class: "confirm-box", role: "alertdialog", "aria-label": "Confirm stopping the engine" },
-        el("p", { class: "empty-title" }, "Stop the engine?"),
+        el("p", { class: "empty-title" }, "Pause tracking?"),
         el(
           "p",
           {},
-          "While the engine is stopped, nothing is tracked. Tracking resumes when you press " +
-            "Start engine here or the next time you sign in to Windows (if start-up is on).",
+          "2LogIt will stop recording activity until you start tracking again or sign in to Windows (if start-up is on).",
         ),
         el("div", { class: "toolbar" }, confirm, cancel),
       );
@@ -491,13 +502,13 @@ export function settings(container) {
       confirm.addEventListener("click", async () => {
         confirm.disabled = true;
         cancel.disabled = true;
-        confirm.textContent = "Stopping…";
+        confirm.textContent = "Pausing…";
         try {
           const gone = await api.stopEngine();
           reload(
             gone
-              ? { kind: "ok", text: "The engine has stopped. Tracking is paused until you start it again or sign in next time." }
-              : { kind: "err", text: "The engine acknowledged the request but is still shutting down; refresh in a moment." },
+              ? { kind: "ok", text: "Tracking is paused until you start it again or sign in next time." }
+              : { kind: "err", text: "Tracking is still pausing. Refresh in a moment to see the updated status." },
           );
         } catch (err) {
           fail(err);
@@ -511,105 +522,99 @@ export function settings(container) {
 
   function engineSection(status, statusError) {
     const slot = el("div", { class: "toolbar" });
-    const parts = [el("h2", {}, "Engine")];
+    const parts = [el("h2", {}, "Tracking status")];
     if (status) {
       parts.push(
-        keyValues([
-          ["Status", badge("Running", "ok")],
-          ["Process ID", status.pid],
-          ["Uptime", formatUptime(status.uptime_secs)],
-          ["Engine version", status.engine_version],
-        ]),
+        keyValues([["Status", badge("On", "ok")]]),
         slot,
-        el("p", { class: "muted" }, "Closing the dashboard never stops the engine."),
+        el("p", { class: "muted" }, "Activity tracking continues when you close the dashboard."),
       );
       stopControl(slot);
     } else if (statusError && statusError.code === "engine_not_running") {
+      const start = startEngineButton((result, failure) => {
+        if (result) {
+          reload({ kind: "ok", text: result.already_running ? "Tracking was already on." : "Tracking is on." });
+        } else {
+          reload({ kind: "err", text: `${failure.title}: ${failure.text}` });
+        }
+      });
+      start.textContent = "Start tracking";
       parts.push(
-        keyValues([["Status", badge("Not running", "warn")]]),
-        el("div", { class: "toolbar" }, startEngineButton((result, failure) => {
-          if (result) {
-            reload({
-              kind: "ok",
-              text: result.already_running ? "The engine was already running." : "The engine is running.",
-            });
-          } else {
-            reload({ kind: "err", text: `${failure.title}: ${failure.text}` });
-          }
-        })),
+        keyValues([["Status", badge("Off", "warn")]]),
+        el("div", { class: "toolbar" }, start),
       );
     } else {
-      const d = describeError(statusError);
-      parts.push(keyValues([["Status", badge("Unavailable", "warn")]]), el("p", {}, `${d.title}: ${d.text}`));
+      parts.push(keyValues([["Status", badge("Unavailable", "warn")]]), el("p", { class: "muted" }, "Tracking status could not be checked. Refresh the dashboard and try again."));
     }
     return parts;
   }
 
+  const buttons = categories.map(([id, title]) => el("button", {
+    type: "button",
+    class: "settings-category",
+    "aria-pressed": String(category === id),
+    onclick: () => {
+      if (category === id) return;
+      category = id;
+      buttons.forEach((button, index) => {
+        button.setAttribute("aria-pressed", String(categories[index][0] === id));
+      });
+      view.reload();
+    },
+  }, title));
+  const navigation = el("div", { class: "settings-categories", role: "group", "aria-label": "Settings categories" }, buttons);
+
   view = mountView(container, {
     title: "Settings",
     async load(out) {
-      const info = await api.autostartStatus();
-      let status = null;
-      let statusError = null;
-      try {
-        status = await api.status();
-      } catch (err) {
-        statusError = err;
+      const selected = category;
+      const [status, statusError] = await readSettings(api.status);
+      const panels = [];
+      if (selected === "general") {
+        const [[startup, startupError], [idle, idleError]] = await Promise.all([
+          readSettings(api.autostartStatus),
+          status ? readSettings(api.getSettings) : [null, null],
+        ]);
+        panels.push(
+          engineSection(status, statusError),
+          startup ? autostartSection(startup) : el("p", { role: "alert" }, describeError(startupError).text),
+          idleSection(status, idle, idleError),
+          diagnostics("Developer options", el("div", { class: "toolbar" },
+            technicalViews.map(([id, label]) => el("button", {
+              type: "button",
+              onclick: () => openView(id),
+            }, label)))),
+        );
+      } else if (!status) {
+        panels.push(engineSection(status, statusError));
+      } else if (selected === "games") {
+        const [[games, gamesError], [lobby, lobbyError]] = await Promise.all([
+          readSettings(api.gamesSettings), readSettings(api.gamelobbyStatus),
+        ]);
+        panels.push(gamesSection(status, games, lobby, gamesError || lobbyError));
+      } else if (selected === "media") {
+        const [[media, mediaError], [mediaStatus]] = await Promise.all([
+          readSettings(api.mediaSettings), readSettings(api.mediaStatus),
+        ]);
+        panels.push(mediaSection(status, media, mediaStatus, mediaError));
+      } else if (selected === "music") {
+        const [music, error] = await readSettings(api.musicServices);
+        panels.push(musicServicesBlock(music, error));
+      } else if (selected === "servers") {
+        const [[servers, serversError], [stremio, stremioError], [stremioStatus]] = await Promise.all([
+          readSettings(api.mediaServers), readSettings(api.stremioSettings), readSettings(api.stremioStatus),
+        ]);
+        panels.push(mediaServersBlock(servers, serversError), stremioBlock(stremio, stremioStatus, stremioError));
+      } else if (selected === "imports") {
+        panels.push(importsBlock());
       }
-      let current = null;
-      let currentError = null;
-      if (status) {
-        try {
-          current = await api.getSettings();
-        } catch (err) {
-          currentError = err;
-        }
-      }
-      let games = null;
-      let gamesError = null;
-      let lobby = null;
-      if (status) {
-        try {
-          games = await api.gamesSettings();
-          lobby = await api.gamelobbyStatus();
-        } catch (err) {
-          gamesError = err;
-        }
-      }
-      let media = null;
-      let mediaStatus = null;
-      let mediaError = null;
-      if (status) {
-        try {
-          media = await api.mediaSettings();
-          mediaStatus = await api.mediaStatus().catch(() => null);
-        } catch (err) {
-          mediaError = err;
-        }
-      }
-      let servers = null;
-      let serversError = null;
-      let stremio = null;
-      let stremioStatus = null;
-      let stremioError = null;
-      if (status) {
-        try {
-          servers = await api.mediaServers();
-        } catch (err) {
-          serversError = err;
-        }
-        try {
-          stremio = await api.stremioSettings();
-          stremioStatus = await api.stremioStatus().catch(() => null);
-        } catch (err) {
-          stremioError = err;
-        }
-      }
-      if (notice) {
+      if (notice && selected === category) {
         out.append(el("p", { class: notice.kind === "ok" ? "notice ok" : "notice err", role: "status" }, notice.text));
         notice = null;
       }
-      out.append(...autostartSection(info), ...idleSection(status, current, currentError), ...gamesSection(status, games, lobby, gamesError), ...mediaSection(status, media, mediaStatus, mediaError), ...(status ? [mediaServersBlock(servers, serversError), stremioBlock(stremio, stremioStatus, stremioError), importsBlock()] : []), ...engineSection(status, statusError));
+      out.append(el("div", { class: "settings-panels" },
+        panels.map((panel) => el("section", { class: "settings-panel" }, panel))));
     },
   });
+  container.querySelector(".view-head").after(navigation);
 }

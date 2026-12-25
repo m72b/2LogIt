@@ -25,6 +25,39 @@ function badges(s) {
   return el("span", { class: "badges" }, out);
 }
 
+function groupSongs(grid, spans) {
+  const artists = new Map();
+  const body = grid.querySelector("tbody");
+  const rows = Array.from(body.rows);
+  for (const [i, span] of spans.entries()) {
+    if (span.effective_subject_kind !== "music_track") continue;
+    const name = span.effective_subject_name;
+    const split = name.indexOf(" - ");
+    const artist = span.track_artist || (split > 0 ? name.slice(0, split) : "Unknown artist");
+    const key = artist.trim().normalize("NFC").toLowerCase();
+    if (!artists.has(key)) artists.set(key, { artist, entries: [] });
+    const row = rows[i];
+    if (split > 0 && (!span.track_artist || name.startsWith(artist + " - "))) {
+      row.cells[0].firstElementChild.firstElementChild.textContent = name.slice(split + 3);
+    }
+    artists.get(key).entries.push(row);
+  }
+  for (const { artist, entries } of artists.values()) {
+    const expanded = entries.some(row => row.classList.contains("selected"));
+    const toggle = el("button", { type: "button", class: "artist-toggle", "aria-expanded": String(expanded),
+      onclick: () => {
+        const open = toggle.getAttribute("aria-expanded") !== "true";
+        toggle.setAttribute("aria-expanded", String(open));
+        entries.forEach(row => { row.hidden = !open; });
+      },
+    }, artist, el("small", { class: "muted" }, entries.length + (entries.length === 1 ? " play" : " plays")));
+    const heading = el("tr", {}, el("td", { colSpan: entries[0].cells.length }, toggle));
+    entries[0].before(heading);
+    heading.after(...entries);
+    entries.forEach(row => { row.hidden = !expanded; });
+  }
+}
+
 export function spans(container) {
   const kind = select([["", "All kinds"], ...KINDS.map((k) => [k, humanize(k)])], state.kind);
   const status = select([["", "Any status"], ...STATUSES.map((k) => [k, humanize(k)])], state.status);
@@ -102,8 +135,7 @@ export function spans(container) {
         if (state.offset > 0) out.append(pager({ offset: state.offset, limit: PAGE, total: page.total, onChange: go }));
         return;
       }
-      out.append(
-        table(
+      const grid = table(
           [
             {
               label: "Subject",
@@ -127,7 +159,10 @@ export function spans(container) {
               openDetail(s.id);
             },
           },
-        ),
+        );
+      groupSongs(grid, page.items);
+      out.append(
+        grid,
         pager({ offset: page.offset, limit: PAGE, total: page.total, onChange: go }),
       );
     },
