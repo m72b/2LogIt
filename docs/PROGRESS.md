@@ -407,6 +407,7 @@ Idle: the music thread has no timer without accounts (it waits on its channel) a
 - **I4 and I5.** Overview retains a seven-day heatmap with four time blocks per day. The bars above it still show daily totals. Activity charts and Calendar PNG exports progress from yellow for lighter activity through amber and orange to red for the highest tier. Settings now contains collapsed links to Spans, Subjects and Sources.
 - Calendar PNG exports give the game highlight a full-width row. Portrait covers and landscape artwork retain their aspect ratios in both the preview and the saved PNG.
 - Calendar PNG exports can include separate Top 5 games, songs, and artists lists for the selected period. Entries are ranked by tracked duration, with overlapping intervals for the same entry counted once. List artwork preserves its aspect ratio and uses local Game Lobby covers when available. Fetch artwork looks up remaining game covers, song album covers, and artist photos.
+- Calendar exports offer Fit content, Phone (9:16), Post (4:5), and Wide (16:9). Wide places ranking lists side by side. Game rankings give portrait posters more height, and music rankings require playback with artist or album metadata.
 - When building an installer with the earlier PowerShell overlay, keep `allow-find-artwork` in the capability list to enable the Overview opt-in. Install the dashboard and engine from the same build so the new calendar and report queries are available.
 
 ## Deferred suggestions

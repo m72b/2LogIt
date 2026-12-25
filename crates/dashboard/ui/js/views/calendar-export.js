@@ -1,4 +1,4 @@
-import { el } from "../dom.js";
+import { el, labeled, select } from "../dom.js";
 import { api, describeError } from "../api.js";
 import { formatDuration } from "../format.js";
 import { calendarActivity, dateKey, groupedActivity, heatLevel, mergeIntervals } from "./activity-data.js";
@@ -9,8 +9,12 @@ const ink = "#f4f5f7";
 const muted = "#a9adb6";
 const amber = "#f5a623";
 const margin = 56;
-const width = 1080;
-const inside = width - 2 * margin;
+const exportSizes = {
+  auto: { label: "Fit content", width: 1080 },
+  phone: { label: "Phone (9:16)", width: 1080, height: 1920 },
+  post: { label: "Post (4:5)", width: 1080, height: 1350 },
+  wide: { label: "Wide (16:9)", width: 1920, height: 1080 },
+};
 const normalize = (value) => value.trim().normalize().toLowerCase();
 const albumKey = ({ name, artist }) => JSON.stringify(["album", normalize(name), normalize(artist || "")]);
 const highlightKey = (id, item) => id === "album" ? albumKey(item)
@@ -53,12 +57,15 @@ function rank(groups, identity) {
 
 export function calendarHighlights(spans, start, end) {
   const eligible = calendarActivity(spans);
-  const songs = groupedActivity(eligible.filter((span) => span.effective_subject_kind === "music_track"), +start, +end, { separateAlbums: true })
+  const music = eligible.filter((span) =>
+    span.kind === "media_playback" && span.effective_subject_kind === "music_track"
+    && (span.track_artist?.trim() || span.track_album?.trim() || span.track_album_artist?.trim()));
+  const songs = groupedActivity(music, +start, +end, { separateAlbums: true })
     .map((group) => {
       const span = group.span;
       const name = span.effective_subject_name || "";
       const split = name.indexOf(" - ");
-      const artist = span.track_artist?.trim() || (split > 0 ? name.slice(0, split).trim() : "");
+      const artist = span.track_artist?.trim() || (split > 0 ? name.slice(0, split).trim() : span.track_album_artist?.trim() || "");
       const prefix = artist + " - ";
       const track = artist && normalize(name.slice(0, prefix.length - 3)) === normalize(artist) && name.slice(prefix.length - 3, prefix.length) === " - "
         ? name.slice(prefix.length) : name;
@@ -108,7 +115,7 @@ function artworkTile(ctx, image, label, x, y, tileWidth, tileHeight = tileWidth)
   }
 }
 
-function text(ctx, value, x, y, size, color, bold = false, max = inside) {
+function text(ctx, value, x, y, size, color, bold = false, max = Infinity) {
   ctx.font = (bold ? "600 " : "") + size + "px Inter, Segoe UI, sans-serif";
   ctx.fillStyle = color;
   ctx.textAlign = "left";
@@ -121,7 +128,7 @@ function text(ctx, value, x, y, size, color, bold = false, max = inside) {
   ctx.fillText(value, x, y);
 }
 
-function chart(ctx, mode, cells, offset, y, colors) {
+function chart(ctx, mode, cells, offset, y, colors, inside) {
   if (mode === "Year") {
     const columns = Math.ceil((cells.length + offset) / 7);
     const step = inside / columns;
@@ -165,13 +172,16 @@ function chart(ctx, mode, cells, offset, y, colors) {
   return y + 36 + 52 * Math.ceil((cells.length + offset) / 7);
 }
 
-function paint(canvas, { mode, title, cells, offset }, highlights, rankings, albums, covers) {
+function paint(canvas, { mode, title, cells, offset, size }, highlights, rankings, albums, covers) {
   const ctx = canvas.getContext("2d");
+  const wide = size === "wide";
+  const { width, height } = exportSizes[size];
+  const inside = width - 2 * margin;
   const theme = getComputedStyle(canvas);
   const colors = [0, 1, 2, 3, 4].map((level) => theme.getPropertyValue(`--heat-${level}`).trim());
   const chartBottom = mode === "Year" ? 164 + 32 + 7 * inside / Math.ceil((cells.length + offset) / 7)
     : mode === "Week" ? 384 : 200 + 52 * Math.ceil((cells.length + offset) / 7);
-  const columnCount = albums.length > 16 ? 5 : albums.length > 9 ? 4 : 3;
+  const columnCount = wide ? 8 : albums.length > 16 ? 5 : albums.length > 9 ? 4 : 3;
   const gap = 12;
   const tile = Math.floor((inside - (columnCount - 1) * gap) / columnCount);
   const albumRow = tile + 72;
@@ -180,21 +190,28 @@ function paint(canvas, { mode, title, cells, offset }, highlights, rankings, alb
   const music = highlights.filter(({ id }) => id !== "game");
   const coverHeight = 228;
   const gameRow = coverHeight + 24 + gap;
+  const musicColumns = wide ? 3 : 2;
   const rankingHeader = 48;
-  const rankingRow = 100;
-  canvas.width = width;
-  canvas.height = Math.ceil(chartBottom + 124 + Math.ceil(music.length / 2) * highlightRow
-    + (game ? gameRow : 0)
-    + rankings.reduce((height, { items }) => height + rankingHeader + rankingRow * items.length + gap, 0)
+  const rankingRow = (id) => id === "game" ? 152 : 100;
+  const rankingHeight = ({ id, items }) => rankingHeader + rankingRow(id) * items.length + gap;
+  const rankingsHeight = wide ? Math.max(0, ...rankings.map(rankingHeight))
+    : rankings.reduce((sum, ranking) => sum + rankingHeight(ranking), 0);
+  const contentHeight = Math.ceil(chartBottom + 124 + Math.ceil(music.length / musicColumns) * highlightRow
+    + (game ? gameRow : 0) + rankingsHeight
     + (albums.length ? 54 + Math.ceil(albums.length / columnCount) * albumRow : 0));
+  canvas.width = width;
+  canvas.height = height ?? contentHeight;
   ctx.fillStyle = "#0c0f14";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const scale = Math.min(1, canvas.height / contentHeight);
+  ctx.translate((canvas.width - width * scale) / 2, (canvas.height - contentHeight * scale) / 2);
+  ctx.scale(scale, scale);
   ctx.fillStyle = amber;
   ctx.fillRect(margin, 52, 28, 4);
   text(ctx, mode + " in activity", margin, 70, 45, ink, true, inside - 160);
   text(ctx, title, margin, 126, 24, muted);
-  text(ctx, "2LogIt", 891, 80, 31, amber, true, 130);
-  let y = chart(ctx, mode, cells, offset, 164, colors) + 20;
+  text(ctx, "2LogIt", width - 189, 80, 31, amber, true, 130);
+  let y = chart(ctx, mode, cells, offset, 164, colors, inside) + 20;
   text(ctx, "Less", margin, y, 17, muted);
   colors.forEach((color, i) => {
     ctx.fillStyle = color;
@@ -203,10 +220,10 @@ function paint(canvas, { mode, title, cells, offset }, highlights, rankings, alb
   text(ctx, "More", margin + 172, y, 17, muted);
   y += 44;
 
-  const card = (inside - 12) / 2;
+  const card = (inside - (musicColumns - 1) * gap) / musicColumns;
   music.forEach(({ id, label, item }, i) => {
-    const x = margin + i % 2 * (card + 12);
-    const top = y + Math.floor(i / 2) * highlightRow;
+    const x = margin + i % musicColumns * (card + gap);
+    const top = y + Math.floor(i / musicColumns) * highlightRow;
     ctx.fillStyle = "#141922";
     ctx.fillRect(x, top, card, highlightRow - gap);
     const album = id === "artist" && item.cover ? covers.get(albumKey(item.cover)) : null;
@@ -217,7 +234,7 @@ function paint(canvas, { mode, title, cells, offset }, highlights, rankings, alb
     const info = [item.artist, formatDuration(item.duration)].filter(Boolean).join(" · ");
     text(ctx, info, textX, top + 88, 18, muted, false, card - 164);
   });
-  y += Math.ceil(music.length / 2) * highlightRow;
+  y += Math.ceil(music.length / musicColumns) * highlightRow;
 
   if (game) {
     const cover = covers.get(highlightKey("game", game.item));
@@ -233,27 +250,37 @@ function paint(canvas, { mode, title, cells, offset }, highlights, rankings, alb
     y += gameRow;
   }
 
-  for (const { id, label, items } of rankings) {
-    const height = rankingHeader + rankingRow * items.length;
+  const rankingWidth = wide ? (inside - gap * (rankings.length - 1)) / Math.max(1, rankings.length) : inside;
+  let rankingY = y;
+  for (const [column, { id, label, items }] of rankings.entries()) {
+    const x = wide ? margin + column * (rankingWidth + gap) : margin;
+    const rowHeight = rankingRow(id);
+    const height = rankingHeader + rowHeight * items.length;
     ctx.fillStyle = "#141922";
-    ctx.fillRect(margin, y, inside, height);
-    const timeX = margin + inside - 132;
-    text(ctx, label, margin + 18, y + 13, 25, ink, true);
-    text(ctx, "Time spent", timeX, y + 18, 17, muted);
+    ctx.fillRect(x, rankingY, rankingWidth, height);
+    const timeX = x + rankingWidth - 108;
+    text(ctx, label, x + 18, rankingY + 13, 25, ink, true);
+    text(ctx, "Time spent", timeX, rankingY + 18, 17, muted);
     for (const [index, item] of items.entries()) {
-      const rowY = y + rankingHeader + index * rankingRow;
+      const rowY = rankingY + rankingHeader + index * rowHeight;
+      const middle = rowY + rowHeight / 2;
       ctx.fillStyle = "#29313d";
-      ctx.fillRect(margin + 18, rowY, inside - 36, 1);
-      text(ctx, String(index + 1), margin + 18, rowY + 39, 19, amber, true);
-      artworkTile(ctx, coverFor(covers, id, item, true), "", margin + 48, rowY + 8, 112, 84);
-      const nameX = margin + 178;
+      ctx.fillRect(x + 18, rowY, rankingWidth - 36, 1);
+      text(ctx, String(index + 1), x + 18, middle - 11, 19, amber, true);
+      const cover = coverFor(covers, id, item, true);
+      const ratio = cover ? cover.naturalWidth / cover.naturalHeight : id === "game" ? 2 / 3 : 1;
+      const posterWidth = Math.min(id === "game" ? 148 : 84, (rowHeight - 16) * ratio);
+      const posterHeight = Math.min(rowHeight - 16, posterWidth / ratio);
+      artworkTile(ctx, cover, "", x + 48, middle - posterHeight / 2, posterWidth, posterHeight);
+      const nameX = x + 66 + (id === "game" ? posterWidth : 84);
       const nameWidth = timeX - nameX - 14;
-      text(ctx, item.name, nameX, rowY + (item.artist ? 25 : 38), 22, ink, true, nameWidth);
-      if (item.artist) text(ctx, item.artist, nameX, rowY + 55, 17, muted, false, nameWidth);
-      text(ctx, formatDuration(item.duration), timeX, rowY + 38, 20, ink);
+      text(ctx, item.name, nameX, middle - (item.artist ? 25 : 12), 22, ink, true, nameWidth);
+      if (item.artist) text(ctx, item.artist, nameX, middle + 5, 17, muted, false, nameWidth);
+      text(ctx, formatDuration(item.duration), timeX, middle - 12, 20, ink);
     }
-    y += height + gap;
+    if (!wide) rankingY += height + gap;
   }
+  y += rankingsHeight;
 
   if (albums.length) {
     text(ctx, "Album grid", margin, y, 28, ink, true);
@@ -277,6 +304,8 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
     cells.push({ date: new Date(date), ms: days.get(dateKey(date)) || 0 });
   }
   const period = mode.toLowerCase();
+  const size = select(Object.entries(exportSizes).map(([key, value]) => [key, value.label]), "auto");
+  size.addEventListener("change", redraw);
   const selected = [];
   const options = Object.entries({ song: "Song", artist: "Artist", album: "Album", game: "Game" }).map(([id, name]) => {
     const label = name + " of the " + period;
@@ -310,7 +339,9 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
   el("div", { class: "section-heading" }, el("h2", { id: "calendar-export-title" }, "Export " + period),
     el("button", { type: "button", onclick: () => dialog.close(), autofocus: true }, "Close")),
   el("div", { class: "calendar-export-layout" },
-    el("div", { class: "calendar-export-options" }, el("fieldset", {}, el("legend", {}, "Include in image"),
+    el("div", { class: "calendar-export-options" }, el("fieldset", {},
+      el("legend", {}, "Format"), labeled("Image size", size)),
+    el("fieldset", {}, el("legend", {}, "Include in image"),
       options, el("label", {}, grid, ranks.albums.length ? "Album grid" : "Album grid · no data")),
     el("fieldset", {}, el("legend", {}, "Rankings by time spent"),
       rankings.map(({ label, input, items }) => el("label", {}, input, items.length ? label : label + " · no data"))),
@@ -349,7 +380,7 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
       const key = highlightKey(id, item);
       if (!localGames.has(key)) localGames.set(key, loadLocalGame(item));
     }
-    paint(canvas, { mode, title, cells, offset: start.getDay() },
+    paint(canvas, { mode, title, cells, offset: start.getDay(), size: size.value },
       highlights, activeRankings, grid.checked ? ranks.albums : [], covers);
   }
 
@@ -441,7 +472,8 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
       await Promise.all(games.map(({ item }) => localGames.get(highlightKey("game", item))));
       if (!dialog.open) return;
       const png = canvas.toDataURL("image/png").split(",")[1];
-      const saved = await api.saveCalendarPng("2LogIt-" + period + "-" + dateKey(start) + ".png", png);
+      const suffix = size.value === "auto" ? "" : "-" + size.value;
+      const saved = await api.saveCalendarPng("2LogIt-" + period + "-" + dateKey(start) + suffix + ".png", png);
       if (saved) message.textContent = "PNG saved.";
     } catch (error) {
       message.textContent = describeError(error).text;
