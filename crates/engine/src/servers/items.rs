@@ -143,6 +143,53 @@ pub fn arr<'a>(v: &'a Value, key: &str, max: usize) -> impl Iterator<Item = &'a 
         .take(max)
 }
 
+/// Shares the subject and metadata of repeated items in a large history
+/// (tens of thousands of plays of a few thousand items).
+#[derive(Default)]
+pub struct Interner {
+    subjects: std::collections::HashMap<
+        (twologit_core::SubjectKind, String),
+        std::sync::Arc<twologit_core::SubjectRef>,
+    >,
+    metadata: std::collections::HashMap<String, std::sync::Arc<ProviderMetadata>>,
+}
+
+impl Interner {
+    /// The shared subject of `item`, and its metadata plus `device` (if any).
+    pub fn share(
+        &mut self,
+        item: MediaItem,
+        device: Option<String>,
+    ) -> (
+        std::sync::Arc<twologit_core::SubjectRef>,
+        Option<std::sync::Arc<ProviderMetadata>>,
+    ) {
+        let MediaItem {
+            subject, metadata, ..
+        } = item;
+        let key = (subject.kind, subject.canonical_key.clone());
+        let subject = self
+            .subjects
+            .entry(key)
+            .or_insert_with(|| std::sync::Arc::new(subject))
+            .clone();
+        let mut metadata = metadata;
+        if let Some(device) = device {
+            let _ = metadata.insert(MetaKey::MediaDevice, device);
+        }
+        if metadata.is_empty() {
+            return (subject, None);
+        }
+        let json = metadata.to_json_string();
+        let shared = self
+            .metadata
+            .entry(json)
+            .or_insert_with(|| std::sync::Arc::new(metadata))
+            .clone();
+        (subject, Some(shared))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,52 +277,5 @@ mod tests {
             device_label(Some(&"x".repeat(300)), None).unwrap().len(),
             100
         );
-    }
-}
-
-/// Shares the subject and metadata of repeated items in a large history
-/// (tens of thousands of plays of a few thousand items).
-#[derive(Default)]
-pub struct Interner {
-    subjects: std::collections::HashMap<
-        (twologit_core::SubjectKind, String),
-        std::sync::Arc<twologit_core::SubjectRef>,
-    >,
-    metadata: std::collections::HashMap<String, std::sync::Arc<ProviderMetadata>>,
-}
-
-impl Interner {
-    /// The shared subject of `item`, and its metadata plus `device` (if any).
-    pub fn share(
-        &mut self,
-        item: MediaItem,
-        device: Option<String>,
-    ) -> (
-        std::sync::Arc<twologit_core::SubjectRef>,
-        Option<std::sync::Arc<ProviderMetadata>>,
-    ) {
-        let MediaItem {
-            subject, metadata, ..
-        } = item;
-        let key = (subject.kind, subject.canonical_key.clone());
-        let subject = self
-            .subjects
-            .entry(key)
-            .or_insert_with(|| std::sync::Arc::new(subject))
-            .clone();
-        let mut metadata = metadata;
-        if let Some(device) = device {
-            let _ = metadata.insert(MetaKey::MediaDevice, device);
-        }
-        if metadata.is_empty() {
-            return (subject, None);
-        }
-        let json = metadata.to_json_string();
-        let shared = self
-            .metadata
-            .entry(json)
-            .or_insert_with(|| std::sync::Arc::new(metadata))
-            .clone();
-        (subject, Some(shared))
     }
 }

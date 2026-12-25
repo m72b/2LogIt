@@ -894,28 +894,6 @@ async fn musicbrainz_search(
     serde_json::from_slice(&bytes).ok()
 }
 
-#[cfg(test)]
-mod musicbrainz_tests {
-    use super::*;
-
-    #[test]
-    fn release_search_accepts_a_link_and_quotes_typed_text() {
-        let mbid = "e32a3f0b-1c19-3170-bb1c-650893774744";
-        let link = format!("https://musicbrainz.org/release/{mbid}?view=cover");
-        assert_eq!(
-            release_search_query(&link, "Other artist"),
-            format!("reid:{mbid}")
-        );
-        assert_eq!(
-            release_search_query(r#"Title" OR *:*\test"#, "Miami Band"),
-            r#"release:"Title\" OR *:*\\test" AND (artist:"Miami Band" OR artistname:"Miami Band")"#
-        );
-        assert!(!valid_musicbrainz_id(
-            "e32-a3f0b1c19-3170-bb1c-650893774744"
-        ));
-    }
-}
-
 #[tauri::command]
 pub async fn calendar_highlight_art(kind: String, name: String) -> Option<String> {
     let name = name.trim();
@@ -1060,5 +1038,27 @@ mod artwork_tests {
             .decode(data.strip_prefix("data:image/png;base64,").unwrap())
             .unwrap();
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+}
+
+#[cfg(test)]
+mod musicbrainz_tests {
+    use super::*;
+
+    #[test]
+    fn release_search_accepts_a_link_and_quotes_typed_text() {
+        let mbid = "e32a3f0b-1c19-3170-bb1c-650893774744";
+        let link = format!("https://musicbrainz.org/release/{mbid}?view=cover");
+        assert_eq!(
+            release_search_query(&link, "Other artist"),
+            format!("reid:{mbid}")
+        );
+        assert_eq!(
+            release_search_query(r#"Title" OR *:*\test"#, "Miami Band"),
+            r#"release:"Title\" OR *:*\\test" AND (artist:"Miami Band" OR artistname:"Miami Band")"#
+        );
+        assert!(!valid_musicbrainz_id(
+            "e32-a3f0b1c19-3170-bb1c-650893774744"
+        ));
     }
 }
