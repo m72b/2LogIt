@@ -566,13 +566,15 @@ fn long_export(n: usize, t: i64) -> String {
 
 #[tokio::test]
 async fn imports_can_be_cancelled_and_stop_with_the_engine() {
+    // Enough batches to observe a running import. The ignored benchmark covers large exports.
+    const PLAYS: usize = 6_000;
     let limits = Limits {
         batch: 20,
         ..Limits::default()
     };
     let mut h = start("imports-cancel", limits).await;
     let t = now_ms() - 200 * DAY;
-    let export = long_export(30_000, t);
+    let export = long_export(PLAYS, t);
     let path = h.file("Streaming_History_Audio_2020.json", export.as_bytes());
     let rec = h
         .client
@@ -599,7 +601,7 @@ async fn imports_can_be_cancelled_and_stop_with_the_engine() {
     }
     let r = h.client.cancel_import(rec.id).await.unwrap();
     assert_eq!(r.state, ImportState::Cancelled, "{r:?}");
-    assert!(r.counts.inserted < 30_000);
+    assert!(r.counts.inserted < PLAYS as u64);
     assert!(matches!(
         h.client.cancel_import(rec.id).await,
         Err(IpcError::Remote {
@@ -610,12 +612,12 @@ async fn imports_can_be_cancelled_and_stop_with_the_engine() {
     // Importing again completes it; the cancelled import can be removed.
     let done = h.import(path.clone(), ImportHint::Auto).await;
     assert_eq!(done.state, ImportState::Done);
-    assert_eq!(done.counts.imported, 30_000);
+    assert_eq!(done.counts.imported, PLAYS as u64);
     h.client.remove_import(rec.id).await.unwrap();
     // An import running when the engine stops ends cleanly as cancelled.
     let path2 = h.file(
         "Streaming_History_Audio_2021.json",
-        long_export(30_000, t + 100 * DAY).as_bytes(),
+        long_export(PLAYS, t + 100 * DAY).as_bytes(),
     );
     let running = h.client.import_file(path2, ImportHint::Auto).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
