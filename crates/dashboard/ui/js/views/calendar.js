@@ -123,7 +123,8 @@ export function calendar(container) {
       const key = dateKey(date);
       const total = days.get(key) || 0;
       const label = key + " · " + formatDuration(total);
-      const cellClass = weekView ? "calendar-bar-day" : (yearView ? "heatmap-cell" : "calendar-day") + " heat-" + heatLevel(total);
+      const cellClass = (weekView ? "calendar-bar-day" : yearView ? "heatmap-cell" : "calendar-day")
+        + " heat-" + heatLevel(total);
       const cell = el("button", { type: "button", class: cellClass,
         title: label, "aria-label": label, "aria-pressed": "false", onclick: () => { selected = date; showDay(date, cell); } },
         mode === "Month" ? String(date.getDate()) : null);

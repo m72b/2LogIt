@@ -161,7 +161,7 @@ export function overview(container) {
       const total = days.get(dateKey(date)) || 0;
       const max = Math.max(1, ...days.values());
       bars.push(el("div", { class: "week-bar-column", title: `${date.toLocaleDateString()} · ${formatDuration(total)}` },
-        el("span", { class: "week-bar-track" }, el("span", { class: "week-bar", style: `height:${Math.max(total ? 8 : 2, (total / max) * 100)}%` })),
+        el("span", { class: "week-bar-track" }, el("span", { class: `week-bar heat-${heatLevel(total)}`, style: `height:${Math.max(total ? 8 : 2, (total / max) * 100)}%` })),
         el("span", { class: "week-bar-label" }, shortDay.format(date)),
       ));
     }
