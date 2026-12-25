@@ -73,6 +73,35 @@ export const api = {
   importAcceptChanges: (id) => invoke("import_accept_changes", { id }),
   // YouTube views per day (no durations; never part of time totals).
   mediaViewsDaily: (query) => invoke("media_views_daily", { query }),
+  // music services (protocol 8). Spotify: addMusicService("spotify",
+  // {clientId}); Last.fm: addMusicService("lastfm", {username, apiKey}).
+  musicServices: () => invoke("list_music_services"),
+  addMusicService: (kind, { displayName, clientId, username, apiKey } = {}) =>
+    invoke("add_music_service", {
+      kind,
+      displayName: displayName || null,
+      clientId: clientId || null,
+      username: username || null,
+      apiKey: apiKey || null,
+    }),
+  removeMusicService: (serviceId) => invoke("remove_music_service", { serviceId }),
+  setMusicServiceEnabled: (serviceId, enabled) =>
+    invoke("set_music_service_enabled", { serviceId, enabled }),
+  configureMusicService: (serviceId, { displayName, clientId, apiKey } = {}) =>
+    invoke("configure_music_service", {
+      serviceId,
+      displayName: displayName || null,
+      clientId: clientId || null,
+      apiKey: apiKey || null,
+    }),
+  // Opens Spotify's authorization page in the browser; then poll
+  // spotifySignInPoll every 1-2 s until state is not "waiting".
+  spotifySignInStart: (serviceId) => invoke("spotify_sign_in_start", { serviceId }),
+  spotifySignInPoll: (serviceId, signInId) =>
+    invoke("spotify_sign_in_poll", { serviceId, signInId }),
+  testMusicService: (serviceId) => invoke("test_music_service", { serviceId }),
+  musicServiceSyncNow: (serviceId) => invoke("music_service_sync_now", { serviceId }),
+  musicServiceStatus: (serviceId) => invoke("music_service_status", { serviceId }),
 };
 
 /** Human-readable explanation for a command error `{code, message}`. */

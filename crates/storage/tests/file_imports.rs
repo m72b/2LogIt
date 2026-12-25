@@ -422,6 +422,7 @@ fn views_are_counted_per_day_and_never_in_time_totals() {
     let media = media_queries::media_daily(
         db.connection(),
         &MediaDailyQuery {
+            service: None,
             from_ms: D0 - DAY,
             to_ms: D0 + 3 * DAY,
             subject_id: None,
@@ -508,6 +509,7 @@ fn podcasts_and_audiobooks_have_their_own_media_types() {
     let daily = media_queries::media_daily(
         db.connection(),
         &MediaDailyQuery {
+            service: None,
             from_ms: D0,
             to_ms: D0 + DAY,
             subject_id: None,
@@ -539,6 +541,7 @@ fn podcasts_and_audiobooks_have_their_own_media_types() {
     let sessions = media_queries::media_sessions(
         db.connection(),
         &twologit_core::query::MediaSessionsQuery {
+            service: None,
             subject_id: book_id,
             from_ms: D0,
             to_ms: D0 + DAY,

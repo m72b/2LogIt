@@ -97,6 +97,18 @@ pub fn unprotect(protected: &[u8]) -> Result<SecretString, String> {
     }
 }
 
+/// `n` random bytes from the system CSPRNG (`BCryptGenRandom`); an error
+/// instead of any fallback (used for PKCE verifiers and OAuth `state`).
+pub fn random_bytes(n: usize) -> Result<Vec<u8>, String> {
+    let mut buf = vec![0u8; n];
+    // SAFETY: a valid, writable buffer.
+    let status = unsafe { BCryptGenRandom(None, &mut buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    if status.is_err() {
+        return Err("the system random number generator failed".into());
+    }
+    Ok(buf)
+}
+
 /// `n` random bytes as lowercase hex (system RNG).
 pub fn random_hex(n: usize) -> String {
     let mut buf = vec![0u8; n];

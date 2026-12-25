@@ -275,6 +275,7 @@ async fn spotify_zip_import_reimport_and_removal() {
     let daily = h
         .client
         .media_daily(&MediaDailyQuery {
+            service: None,
             from_ms: t - DAY,
             to_ms: t + DAY,
             subject_id: None,
@@ -426,6 +427,7 @@ async fn youtube_views_are_counted_but_not_timed() {
     let daily = h
         .client
         .media_daily(&MediaDailyQuery {
+            service: None,
             from_ms: t - DAY,
             to_ms: t + DAY,
             subject_id: None,
@@ -886,6 +888,7 @@ async fn a_single_file_after_the_full_export_hides_nothing() {
     let daily = h
         .client
         .media_daily(&MediaDailyQuery {
+            service: None,
             from_ms: t - DAY,
             to_ms: t + 3 * DAY,
             subject_id: None,

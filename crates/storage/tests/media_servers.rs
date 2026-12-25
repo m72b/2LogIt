@@ -363,6 +363,7 @@ fn media_views_show_services_and_devices() {
     let daily = media_queries::media_daily(
         db.connection(),
         &MediaDailyQuery {
+            service: None,
             from_ms: D0,
             to_ms: D0 + DAY,
             subject_id: None,
@@ -376,9 +377,24 @@ fn media_views_show_services_and_devices() {
     assert_eq!(row.total_ms, 40 * M, "union of 600..620 and 610..640");
     assert_eq!(row.services, ["jellyfin", "windows"]);
     assert_eq!(row.devices, ["TV (Jellyfin Android TV)"]);
+    let filtered = media_queries::media_daily(
+        db.connection(),
+        &MediaDailyQuery {
+            service: Some("jellyfin".into()),
+            from_ms: D0,
+            to_ms: D0 + DAY,
+            subject_id: None,
+            media_types: vec![],
+        },
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(filtered.rows[0].total_ms, 20 * M);
+    assert_eq!(filtered.rows[0].services, ["jellyfin"]);
     let sessions = media_queries::media_sessions(
         db.connection(),
         &twologit_core::query::MediaSessionsQuery {
+            service: None,
             subject_id: row.subject_id,
             from_ms: D0,
             to_ms: D0 + DAY,
@@ -402,4 +418,19 @@ fn media_views_show_services_and_devices() {
         .find(|s| s.service == "windows")
         .unwrap();
     assert_eq!(local.device, None);
+    let filtered = media_queries::media_sessions(
+        db.connection(),
+        &twologit_core::query::MediaSessionsQuery {
+            service: Some("jellyfin".into()),
+            subject_id: row.subject_id,
+            from_ms: D0,
+            to_ms: D0 + DAY,
+            limit: 1,
+            offset: 0,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(filtered.total, 1);
+    assert_eq!(filtered.items[0].span_id, imported.span_id);
 }

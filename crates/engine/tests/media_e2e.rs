@@ -171,6 +171,7 @@ async fn media_status_settings_and_views_over_ipc() {
     engine.writer().flush_blocking().unwrap();
     let daily = client
         .media_daily(&MediaDailyQuery {
+            service: None,
             from_ms: now - 2 * 86_400_000,
             to_ms: now,
             subject_id: None,
@@ -184,6 +185,7 @@ async fn media_status_settings_and_views_over_ipc() {
     assert_eq!(row.apps, ["vlc.exe"]);
     let sessions = client
         .media_sessions(&MediaSessionsQuery {
+            service: None,
             subject_id: row.subject_id,
             from_ms: now - 86_400_000,
             to_ms: now,
@@ -197,6 +199,7 @@ async fn media_status_settings_and_views_over_ipc() {
     assert_eq!(sessions.items[0].end_reason, Some(EndReason::Exited));
     match client
         .media_daily(&MediaDailyQuery {
+            service: None,
             from_ms: i64::MIN,
             to_ms: i64::MAX,
             subject_id: None,

@@ -229,7 +229,11 @@ fn media_daily_in(conn: &Connection, q: &MediaDailyQuery, now: UtcMillis) -> Res
     let mut cells: BTreeMap<(i64, i64), Cell> = BTreeMap::new();
     let mut groups: HashMap<i64, (SubjectKind, String)> = HashMap::new();
     for span in media_spans(conn, q.from_ms, q.to_ms, q.subject_id, now)? {
-        if !wanted(media_type_of(span.group_kind)) {
+        if !wanted(media_type_of(span.group_kind))
+            || q.service
+                .as_deref()
+                .is_some_and(|service| service != service_of(&span.source))
+        {
             continue;
         }
         let (s, e) = (span.start.max(q.from_ms), span.end.min(q.to_ms));
@@ -312,6 +316,9 @@ fn media_sessions_in(
     check_range(q.from_ms, q.to_ms)?;
     let offset = usize::try_from(offset_param(q.offset)?).unwrap_or(usize::MAX);
     let mut spans = media_spans(conn, q.from_ms, q.to_ms, Some(q.subject_id), now)?;
+    if let Some(service) = q.service.as_deref() {
+        spans.retain(|span| service_of(&span.source) == service);
+    }
     spans.sort_by(|a, b| b.start.cmp(&a.start).then(b.span_id.cmp(&a.span_id)));
     let total = spans.len() as u64;
     let items = spans

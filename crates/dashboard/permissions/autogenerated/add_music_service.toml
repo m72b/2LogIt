@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-add-music-service"
+description = "Enables the add_music_service command without any pre-configured scope."
+commands.allow = ["add_music_service"]
+
+[[permission]]
+identifier = "deny-add-music-service"
+description = "Denies the add_music_service command without any pre-configured scope."
+commands.deny = ["add_music_service"]

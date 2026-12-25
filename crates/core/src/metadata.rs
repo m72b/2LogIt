@@ -87,6 +87,8 @@ meta_keys! {
     MediaDevice => "media_device": MetaType::Text(100),
     /// Album of a music track (Feature 8a: Spotify history import).
     Album => "album": MetaType::Text(200),
+    /// Artist credited on the album, which may differ from the track artist.
+    AlbumArtist => "album_artist": MetaType::Text(200),
     /// Chapter of an audiobook (the audiobook is the subject).
     ChapterTitle => "chapter_title": MetaType::Text(200),
     /// Whether the window/app ran elevated.

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-test-music-service"
+description = "Enables the test_music_service command without any pre-configured scope."
+commands.allow = ["test_music_service"]
+
+[[permission]]
+identifier = "deny-test-music-service"
+description = "Denies the test_music_service command without any pre-configured scope."
+commands.deny = ["test_music_service"]

@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::json;
+use twologit_ipc::Command;
+use twologit_ipc::model::{ActivityDailyQuery, ActivityDailyView, ReportTotalRow, ReportTotals};
 use twologit_ipc::model::{
     ActivityKind, CategoryRecord, Confidence, DbInfo, DeviceKind, DeviceRecord, Page, SourceKind,
     SourceRecord, SpanDetail, SpanQuery, SpanRecord, SpanStatus, SubjectKind, SubjectQuery,
@@ -38,6 +40,9 @@ fn subject() -> SubjectRecord {
 
 fn span(id: i64) -> SpanRecord {
     SpanRecord {
+        track_artist: None,
+        track_album: None,
+        track_album_artist: None,
         id,
         uuid: format!("00000000-0000-4000-8000-{id:012}"),
         kind: ActivityKind::AppForeground,
@@ -63,6 +68,7 @@ fn span(id: i64) -> SpanRecord {
         corrected: true,
         span_excluded: false,
         subject_excluded: false,
+        parent_subject_excluded: Some(false),
         excluded: false,
         created_utc_ms: 1,
         updated_utc_ms: 2,
@@ -166,6 +172,26 @@ impl EngineApi for FakeData {
                 }],
                 truncated: false,
             }),
+            DataQuery::ReportTotals(_) => Response::ReportTotals(ReportTotals {
+                rows: vec![ReportTotalRow {
+                    metric: TotalMetric::AppForeground,
+                    subject_id: Some(3),
+                    subject_name: Some(subject().display_name),
+                    subject_kind: Some(SubjectKind::Application),
+                    category_id: Some(1),
+                    total_ms: 42,
+                    span_count: 1,
+                    last_active_ms: Some(42),
+                }],
+                truncated: false,
+            }),
+            DataQuery::ActivityDaily(q) => {
+                assert_eq!(q.view, ActivityDailyView::Calendar);
+                assert_eq!(q.day_boundaries_ms, [0, 86_400_000]);
+                Response::ActivityDaily {
+                    durations_ms: vec![42],
+                }
+            }
             DataQuery::GameCandidates => Response::GameCandidates { items: vec![] },
             DataQuery::MediaDaily(q) => Response::MediaDaily(twologit_ipc::model::MediaDaily {
                 from_ms: q.from_ms,
@@ -201,6 +227,20 @@ impl EngineApi for FakeData {
             }),
         };
         Box::pin(async move { response })
+    }
+
+    fn command(&self, command: Command) -> QueryFuture {
+        assert_eq!(
+            command,
+            Command::GamelobbyCoverFiles {
+                key: "steam:620".into()
+            }
+        );
+        Box::pin(async {
+            Response::GameLobbyCoverFiles {
+                files: vec!["cover.png".into()],
+            }
+        })
     }
 }
 
@@ -260,6 +300,29 @@ async fn every_data_request_roundtrips() {
         .await
         .unwrap();
     assert_eq!(totals.rows[0].metric, TotalMetric::BackgroundRuntime);
+    let report = c
+        .report_totals(TotalsQuery {
+            from_ms: 0,
+            to_ms: 50,
+            group_by: TotalsGroupBy::Subject,
+            limit: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.rows[0].subject_kind, Some(SubjectKind::Application));
+    assert_eq!(
+        c.activity_daily(ActivityDailyQuery {
+            day_boundaries_ms: vec![0, 86_400_000],
+            view: ActivityDailyView::Calendar,
+        })
+        .await
+        .unwrap(),
+        [42]
+    );
+    assert_eq!(
+        c.gamelobby_cover_files("steam:620".into()).await.unwrap(),
+        ["cover.png"]
+    );
 
     // The connection stays usable after an error.
     c.ping().await.unwrap();

@@ -217,9 +217,59 @@
 //!     services,channels}],"truncated":false}`: YouTube views per video /
 //!     artist per local day. Views have no duration and are in no time
 //!     total (`get_totals`, `media_daily`, games). At most 400 days.
+//! * 8: live music services (Feature 8b, ADR 0008): Spotify (recently
+//!   played, the user's own Spotify app + PKCE sign-in) and Last.fm
+//!   (scrobbles, the user's own API key). Records (`MusicServiceKind`,
+//!   `MusicServiceState`, `MusicServiceRecord`, `MusicSyncCounts`,
+//!   `MusicBackfill`, `MusicNowPlaying`, `SpotifySignIn`,
+//!   `SpotifySignInState`, `SpotifySignInStatus`, `MusicServiceTest`) are in
+//!   `twologit_core::query`. Changed records: `ImportCounts` gained
+//!   `replaced_lastfm`; `media_status.now_playing` may contain the track
+//!   Last.fm reports as playing (`detection: "lastfm"`, `device:
+//!   "Last.fm"`; not stored until it is a dated scrobble). New sources:
+//!   `spotify.live.<id>` (service `spotify`) and `lastfm.<id>` (service
+//!   `lastfm`): `media_playback` spans tracked `imported_estimated`. No
+//!   answer ever contains a token or an API key. Engine commands (10 s
+//!   timeout; `test_music_service` and `music_service_sync_now` 35 s; errors:
+//!   `not_found` unknown account, `bad_request` invalid input, `conflict`
+//!   too many accounts / profile already connected / another Spotify
+//!   account / not signed in, `unavailable` service unreachable):
+//!
+//!   - `{"type":"list_music_services"}` -> `{"type":"music_services",
+//!     "items":[MusicServiceRecord...]}`.
+//!   - `{"type":"add_music_service","kind":"spotify","client_id":"<32 hex>",
+//!     "display_name":"My Spotify"}` or `{"type":"add_music_service",
+//!     "kind":"lastfm","username":"me","api_key":"<32 hex>"}` (name optional)
+//!     -> `{"type":"music_service", ...MusicServiceRecord}`. Nothing is
+//!     contacted. A Last.fm account starts syncing at once (backfill of the
+//!     whole history, then every 30 min); a Spotify one after its sign-in.
+//!   - `{"type":"remove_music_service","service_id":1}` -> `music_services`
+//!     (the remaining list). Its plays stay; its secret is deleted.
+//!   - `{"type":"set_music_service_enabled","service_id":1,"enabled":false}`
+//!     -> `music_service`.
+//!   - `{"type":"configure_music_service","service_id":1,"display_name":..,
+//!     "client_id":..,"api_key":..}` (each optional) -> `music_service`. A
+//!     new Spotify Client ID signs the account out.
+//!   - Spotify sign-in, driven by the UI: (1) `{"type":
+//!     "spotify_sign_in_start","service_id":1}` -> `{"type":"spotify_sign_in",
+//!     "service_id":1,"sign_in_id":..,"auth_url":"https://accounts.spotify.com/
+//!     authorize?...","redirect_uri":"http://127.0.0.1:<port>/2logit/spotify/
+//!     callback","expires_utc_ms":..}` (the engine listens once on that port,
+//!     127.0.0.1 only, for 5 min); (2) the dashboard opens `auth_url` (its
+//!     `spotify_sign_in_start` command does that itself); (3) poll
+//!     `{"type":"spotify_sign_in_poll","service_id":1,"sign_in_id":..}` every
+//!     1-2 s -> `{"type":"spotify_sign_in_status","state":"waiting"|
+//!     "granted"|"denied"|"expired"|"failed","message":..,"service":
+//!     MusicServiceRecord|null}` until it is not `waiting`.
+//!   - `{"type":"test_music_service","service_id":1}` -> `{"type":
+//!     "music_service_test","ok":true,"account_name":..,"error":null}`.
+//!   - `{"type":"music_service_sync_now","service_id":1}` -> `music_service`
+//!     after at most 3 s (`syncing` true while it runs; at most once per 5 s).
+//!   - `{"type":"music_service_status","service_id":1}` -> `music_service`.
 
 use serde::{Deserialize, Serialize};
 use twologit_core::GameSource;
+use twologit_core::query::{ActivityDailyQuery, ReportTotals};
 use twologit_core::query::{
     CandidateAnswer, CategoryRecord, DbInfo, DeviceRecord, GameCandidateRecord, GameLobbyStatus,
     GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, ImportHint, ImportRecord,
@@ -229,11 +279,14 @@ use twologit_core::query::{
     SpanQuery, SpanRecord, StremioSettings, StremioStatus, SubjectQuery, SubjectRecord, Totals,
     TotalsQuery,
 };
+use twologit_core::query::{
+    MusicServiceKind, MusicServiceRecord, MusicServiceTest, SpotifySignIn, SpotifySignInStatus,
+};
 use twologit_core::secret::SecretString;
 
 /// Bump on any incompatible change to the messages below or to the records
 /// in `twologit_core::query`.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -267,6 +320,8 @@ pub enum Request {
     },
     /// -> [`Response::Totals`]. Fields of [`TotalsQuery`] are inline.
     GetTotals(TotalsQuery),
+    ReportTotals(TotalsQuery),
+    ActivityDaily(ActivityDailyQuery),
 
     // ---- writes and settings (protocol 3) ----
     /// Exclude a subject from tracking and totals (or include it again).
@@ -317,6 +372,10 @@ pub enum Request {
     GamelobbySyncNow,
     /// -> [`Response::GameLobbyStatus`]
     GamelobbyAcceptChanges,
+    /// Local Game Lobby cover filenames for an imported game.
+    GamelobbyCoverFiles {
+        key: String,
+    },
 
     // ---- media (protocol 5) ----
     /// -> [`Response::MediaDaily`]. Fields of [`MediaDailyQuery`] are inline.
@@ -420,6 +479,65 @@ pub enum Request {
     },
     /// -> [`Response::MediaViewsDaily`]. Fields of [`MediaViewsDailyQuery`] are inline.
     MediaViewsDaily(MediaViewsDailyQuery),
+
+    // ---- music services (protocol 8) ----
+    /// -> [`Response::MusicServices`]
+    ListMusicServices,
+    /// -> [`Response::MusicService`]
+    AddMusicService {
+        kind: MusicServiceKind,
+        #[serde(default)]
+        display_name: Option<String>,
+        /// Spotify: the Client ID of the user's Spotify app.
+        #[serde(default)]
+        client_id: Option<String>,
+        /// Last.fm: the profile name.
+        #[serde(default)]
+        username: Option<String>,
+        /// Last.fm: the user's API key (stored encrypted, never returned).
+        #[serde(default)]
+        api_key: Option<SecretString>,
+    },
+    /// -> [`Response::MusicServices`]
+    RemoveMusicService {
+        service_id: i64,
+    },
+    /// -> [`Response::MusicService`]
+    SetMusicServiceEnabled {
+        service_id: i64,
+        enabled: bool,
+    },
+    /// -> [`Response::MusicService`]
+    ConfigureMusicService {
+        service_id: i64,
+        #[serde(default)]
+        display_name: Option<String>,
+        #[serde(default)]
+        client_id: Option<String>,
+        #[serde(default)]
+        api_key: Option<SecretString>,
+    },
+    /// -> [`Response::SpotifySignIn`]
+    SpotifySignInStart {
+        service_id: i64,
+    },
+    /// -> [`Response::SpotifySignInStatus`]
+    SpotifySignInPoll {
+        service_id: i64,
+        sign_in_id: i64,
+    },
+    /// -> [`Response::MusicServiceTest`]
+    TestMusicService {
+        service_id: i64,
+    },
+    /// -> [`Response::MusicService`]
+    MusicServiceSyncNow {
+        service_id: i64,
+    },
+    /// -> [`Response::MusicService`]
+    MusicServiceStatus {
+        service_id: i64,
+    },
 }
 
 impl Request {
@@ -439,8 +557,54 @@ impl Request {
                 // import of a few hundred thousand plays.
                 | Request::RemoveImport { .. }
                 | Request::ImportAcceptChanges { .. }
+                // Music services (protocol 8).
+                | Request::TestMusicService { .. }
+                | Request::MusicServiceSyncNow { .. }
         )
     }
+}
+
+/// The music-service requests (protocol 8), as handed to the engine's music
+/// service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MusicServiceCommand {
+    List,
+    Add {
+        kind: MusicServiceKind,
+        display_name: Option<String>,
+        client_id: Option<String>,
+        username: Option<String>,
+        api_key: Option<SecretString>,
+    },
+    Remove {
+        service_id: i64,
+    },
+    SetEnabled {
+        service_id: i64,
+        enabled: bool,
+    },
+    Configure {
+        service_id: i64,
+        display_name: Option<String>,
+        client_id: Option<String>,
+        api_key: Option<SecretString>,
+    },
+    SignInStart {
+        service_id: i64,
+    },
+    SignInPoll {
+        service_id: i64,
+        sign_in_id: i64,
+    },
+    Test {
+        service_id: i64,
+    },
+    SyncNow {
+        service_id: i64,
+    },
+    Status {
+        service_id: i64,
+    },
 }
 
 /// Timeout of [`Request::is_network`] requests (server and client side).
@@ -546,6 +710,9 @@ pub enum Command {
     GamelobbyStatus,
     GamelobbySyncNow,
     GamelobbyAcceptChanges,
+    GamelobbyCoverFiles {
+        key: String,
+    },
     GetMediaSettings,
     SetMediaSettings(MediaSettings),
     MediaStatus,
@@ -553,6 +720,7 @@ pub enum Command {
     GetStremioSettings,
     SetStremioSettings(StremioSettings),
     Import(ImportCommand),
+    Music(MusicServiceCommand),
 }
 
 impl Command {
@@ -591,6 +759,9 @@ impl Command {
             Request::GamelobbyStatus => Command::GamelobbyStatus,
             Request::GamelobbySyncNow => Command::GamelobbySyncNow,
             Request::GamelobbyAcceptChanges => Command::GamelobbyAcceptChanges,
+            Request::GamelobbyCoverFiles { key } => {
+                Command::GamelobbyCoverFiles { key: key.clone() }
+            }
             Request::GetMediaSettings => Command::GetMediaSettings,
             Request::SetMediaSettings(s) => Command::SetMediaSettings(s.clone()),
             Request::MediaStatus => Command::MediaStatus,
@@ -675,6 +846,68 @@ impl Command {
             Request::ImportAcceptChanges { id } => {
                 Command::Import(ImportCommand::AcceptChanges { id: *id })
             }
+            Request::ListMusicServices => Command::Music(MusicServiceCommand::List),
+            Request::AddMusicService {
+                kind,
+                display_name,
+                client_id,
+                username,
+                api_key,
+            } => Command::Music(MusicServiceCommand::Add {
+                kind: *kind,
+                display_name: display_name.clone(),
+                client_id: client_id.clone(),
+                username: username.clone(),
+                api_key: api_key.clone(),
+            }),
+            Request::RemoveMusicService { service_id } => {
+                Command::Music(MusicServiceCommand::Remove {
+                    service_id: *service_id,
+                })
+            }
+            Request::SetMusicServiceEnabled {
+                service_id,
+                enabled,
+            } => Command::Music(MusicServiceCommand::SetEnabled {
+                service_id: *service_id,
+                enabled: *enabled,
+            }),
+            Request::ConfigureMusicService {
+                service_id,
+                display_name,
+                client_id,
+                api_key,
+            } => Command::Music(MusicServiceCommand::Configure {
+                service_id: *service_id,
+                display_name: display_name.clone(),
+                client_id: client_id.clone(),
+                api_key: api_key.clone(),
+            }),
+            Request::SpotifySignInStart { service_id } => {
+                Command::Music(MusicServiceCommand::SignInStart {
+                    service_id: *service_id,
+                })
+            }
+            Request::SpotifySignInPoll {
+                service_id,
+                sign_in_id,
+            } => Command::Music(MusicServiceCommand::SignInPoll {
+                service_id: *service_id,
+                sign_in_id: *sign_in_id,
+            }),
+            Request::TestMusicService { service_id } => Command::Music(MusicServiceCommand::Test {
+                service_id: *service_id,
+            }),
+            Request::MusicServiceSyncNow { service_id } => {
+                Command::Music(MusicServiceCommand::SyncNow {
+                    service_id: *service_id,
+                })
+            }
+            Request::MusicServiceStatus { service_id } => {
+                Command::Music(MusicServiceCommand::Status {
+                    service_id: *service_id,
+                })
+            }
             _ => return None,
         })
     }
@@ -691,6 +924,8 @@ pub enum DataQuery {
     Spans(SpanQuery),
     Span { id: i64 },
     Totals(TotalsQuery),
+    ReportTotals(TotalsQuery),
+    ActivityDaily(ActivityDailyQuery),
     GameCandidates,
     Games(GameQuery),
     GamesDaily(GamesDailyQuery),
@@ -711,6 +946,8 @@ impl DataQuery {
             Request::ListSpans(q) => DataQuery::Spans(q.clone()),
             Request::GetSpan { id } => DataQuery::Span { id: *id },
             Request::GetTotals(q) => DataQuery::Totals(q.clone()),
+            Request::ReportTotals(q) => DataQuery::ReportTotals(q.clone()),
+            Request::ActivityDaily(q) => DataQuery::ActivityDaily(q.clone()),
             Request::ListGameCandidates => DataQuery::GameCandidates,
             Request::ListGames(q) => DataQuery::Games(q.clone()),
             Request::GamesDaily(q) => DataQuery::GamesDaily(q.clone()),
@@ -732,6 +969,7 @@ impl DataQuery {
             | Request::GamelobbyStatus
             | Request::GamelobbySyncNow
             | Request::GamelobbyAcceptChanges
+            | Request::GamelobbyCoverFiles { .. }
             | Request::GetMediaSettings
             | Request::SetMediaSettings(_)
             | Request::MediaStatus
@@ -755,7 +993,17 @@ impl DataQuery {
             | Request::ListImports
             | Request::CancelImport { .. }
             | Request::RemoveImport { .. }
-            | Request::ImportAcceptChanges { .. } => {
+            | Request::ImportAcceptChanges { .. }
+            | Request::ListMusicServices
+            | Request::AddMusicService { .. }
+            | Request::RemoveMusicService { .. }
+            | Request::SetMusicServiceEnabled { .. }
+            | Request::ConfigureMusicService { .. }
+            | Request::SpotifySignInStart { .. }
+            | Request::SpotifySignInPoll { .. }
+            | Request::TestMusicService { .. }
+            | Request::MusicServiceSyncNow { .. }
+            | Request::MusicServiceStatus { .. } => {
                 return None;
             }
         })
@@ -786,6 +1034,10 @@ pub enum Response {
     Spans(Page<SpanRecord>),
     Span(Box<SpanDetail>),
     Totals(Totals),
+    ReportTotals(ReportTotals),
+    ActivityDaily {
+        durations_ms: Vec<i64>,
+    },
     /// Answer to `set_subject_excluded`: the subject after the change.
     Subject(SubjectRecord),
     /// Answer to `get_settings` / `set_settings`.
@@ -800,6 +1052,10 @@ pub enum Response {
     GamesSettings(GamesSettings),
     #[serde(rename = "gamelobby_status")]
     GameLobbyStatus(GameLobbyStatus),
+    #[serde(rename = "gamelobby_cover_files")]
+    GameLobbyCoverFiles {
+        files: Vec<String>,
+    },
     MediaDaily(MediaDaily),
     MediaSessions(Page<MediaSessionRecord>),
     MediaSettings(MediaSettings),
@@ -821,6 +1077,13 @@ pub enum Response {
         items: Vec<ImportRecord>,
     },
     MediaViewsDaily(MediaViewsDaily),
+    MusicServices {
+        items: Vec<MusicServiceRecord>,
+    },
+    MusicService(Box<MusicServiceRecord>),
+    MusicServiceTest(MusicServiceTest),
+    SpotifySignIn(SpotifySignIn),
+    SpotifySignInStatus(Box<SpotifySignInStatus>),
     Error {
         code: ErrorCode,
         message: String,
@@ -1195,7 +1458,6 @@ mod tests {
         ));
         let json = serde_json::to_string(&Response::Imports { items: vec![] }).unwrap();
         assert_eq!(json, r#"{"type":"imports","items":[]}"#);
-        assert_eq!(PROTOCOL_VERSION, 7);
     }
 
     #[test]
@@ -1243,5 +1505,83 @@ mod tests {
             serde_json::to_string(&settings).unwrap(),
             r#"{"type":"settings","idle_threshold_secs":300,"idle_threshold_min_secs":60,"idle_threshold_max_secs":3600}"#
         );
+    }
+
+    #[test]
+    fn music_service_requests_wire_format() {
+        let r: Request = serde_json::from_str(
+            r#"{"type":"add_music_service","kind":"lastfm","username":"me","api_key":"0123456789abcdef0123456789abcdef"}"#,
+        )
+        .unwrap();
+        assert!(
+            !format!("{r:?}").contains("0123456789abcdef"),
+            "the API key is never printed"
+        );
+        let Some(Command::Music(MusicServiceCommand::Add {
+            kind,
+            username,
+            api_key,
+            client_id,
+            display_name,
+        })) = Command::from_request(&r)
+        else {
+            panic!("{r:?}")
+        };
+        assert_eq!(kind, MusicServiceKind::Lastfm);
+        assert_eq!(username.as_deref(), Some("me"));
+        assert_eq!(
+            api_key.unwrap().expose(),
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert!(client_id.is_none() && display_name.is_none());
+        let r: Request = serde_json::from_str(
+            r#"{"type":"spotify_sign_in_poll","service_id":2,"sign_in_id":7}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Command::from_request(&r),
+            Some(Command::Music(MusicServiceCommand::SignInPoll {
+                service_id: 2,
+                sign_in_id: 7
+            }))
+        );
+        assert!(DataQuery::from_request(&r).is_none());
+        for t in [
+            "test_music_service",
+            "music_service_sync_now",
+            "music_service_status",
+            "remove_music_service",
+            "spotify_sign_in_start",
+        ] {
+            let r: Request =
+                serde_json::from_str(&format!(r#"{{"type":"{t}","service_id":1}}"#)).unwrap();
+            assert!(
+                matches!(Command::from_request(&r), Some(Command::Music(_))),
+                "{t}"
+            );
+            assert_eq!(
+                r.is_network(),
+                matches!(t, "test_music_service" | "music_service_sync_now"),
+                "{t}"
+            );
+        }
+        let r: Request = serde_json::from_str(r#"{"type":"list_music_services"}"#).unwrap();
+        assert_eq!(
+            Command::from_request(&r),
+            Some(Command::Music(MusicServiceCommand::List))
+        );
+        assert!(
+            serde_json::from_str::<Request>(r#"{"type":"add_music_service","kind":"tidal"}"#)
+                .is_err()
+        );
+        let json = serde_json::to_string(&Response::MusicServices { items: vec![] }).unwrap();
+        assert_eq!(json, r#"{"type":"music_services","items":[]}"#);
+        let test = Response::MusicServiceTest(MusicServiceTest::default());
+        assert!(
+            serde_json::to_string(&test)
+                .unwrap()
+                .starts_with(r#"{"type":"music_service_test""#)
+        );
+        assert_eq!(PROTOCOL_VERSION, 8);
     }
 }

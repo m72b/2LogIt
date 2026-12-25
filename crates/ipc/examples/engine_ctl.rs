@@ -305,6 +305,7 @@ async fn run(command: &str, args: &[String]) -> Result<(), IpcError> {
                 })
                 .collect();
             let query = MediaDailyQuery {
+                service: None,
                 from_ms: now.saturating_sub(days.saturating_mul(86_400_000)),
                 to_ms: now,
                 subject_id: None,
@@ -322,6 +323,7 @@ async fn run(command: &str, args: &[String]) -> Result<(), IpcError> {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as i64);
             let query = MediaSessionsQuery {
+                service: None,
                 subject_id: id,
                 from_ms: now.saturating_sub(days.saturating_mul(86_400_000)),
                 to_ms: now,

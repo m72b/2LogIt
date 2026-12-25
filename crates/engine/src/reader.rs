@@ -273,6 +273,11 @@ fn answer(db: &ReadOnlyDatabase, query: DataQuery, clock: &dyn Clock) -> (Respon
                 .ok_or_else(|| StorageError::NotFound(format!("span {id} does not exist")))
         }),
         DataQuery::Totals(q) => queries::totals(conn, &q, clock.now_ms()).map(Response::Totals),
+        DataQuery::ReportTotals(q) => {
+            queries::report_totals(conn, &q, clock.now_ms()).map(Response::ReportTotals)
+        }
+        DataQuery::ActivityDaily(q) => queries::activity_daily(conn, &q, clock.now_ms())
+            .map(|durations_ms| Response::ActivityDaily { durations_ms }),
         DataQuery::GameCandidates => game_queries::list_candidates(conn, clock.now_ms())
             .map(|items| Response::GameCandidates { items }),
         DataQuery::Games(q) => {

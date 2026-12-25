@@ -1,12 +1,15 @@
 //! The media views: daily rows per show / movie / video / artist and the
 //! sessions underneath.
 
-use twologit_core::query::{MediaDailyQuery, MediaSessionsQuery, MediaType};
+use twologit_core::query::{
+    ActivityDailyQuery, ActivityDailyView, MediaDailyQuery, MediaSessionsQuery, MediaType,
+    SpanQuery, TotalsGroupBy, TotalsQuery,
+};
 use twologit_core::{
     ActivityKind, EndReason, MetaKey, ProviderMetadata, SourceId, SourceKind, SpanKey, SpanStart,
     SubjectKind, SubjectRef,
 };
-use twologit_storage::{Database, Error, edits, media_queries, spans};
+use twologit_storage::{Database, Error, edits, media_queries, queries, spans};
 
 const DAY: i64 = 86_400_000;
 const H: i64 = 3_600_000;
@@ -115,6 +118,7 @@ fn daily(db: &Db, from: i64, to: i64, types: &[MediaType]) -> twologit_core::que
     media_queries::media_daily(
         db.db.connection(),
         &MediaDailyQuery {
+            service: None,
             from_ms: from,
             to_ms: to,
             subject_id: None,
@@ -177,6 +181,7 @@ fn episodes_group_by_show_and_sources_merge() {
     let page = media_queries::media_sessions(
         db.db.connection(),
         &MediaSessionsQuery {
+            service: None,
             subject_id: row.subject_id,
             from_ms: D0,
             to_ms: D0 + DAY,
@@ -198,6 +203,7 @@ fn episodes_group_by_show_and_sources_merge() {
     let page = media_queries::media_sessions(
         db.db.connection(),
         &MediaSessionsQuery {
+            service: None,
             subject_id: db.id("tv_episode", "test show|s01e01"),
             from_ms: D0,
             to_ms: D0 + DAY,
@@ -287,10 +293,58 @@ fn local_days_types_exclusion_and_open_spans() {
     let d = daily(&db, D0, NOW + H, &[]);
     assert_eq!(d.rows.len(), 1);
     assert_eq!(d.rows[0].media_type, MediaType::Video);
+    for group_by in [TotalsGroupBy::Kind, TotalsGroupBy::Subject] {
+        let report = queries::report_totals(
+            db.db.connection(),
+            &TotalsQuery {
+                from_ms: D0,
+                to_ms: NOW,
+                group_by,
+                limit: 500,
+            },
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(report.rows.len(), 1);
+        assert_eq!(report.rows[0].total_ms, 10 * M);
+    }
+    let days = queries::activity_daily(
+        db.db.connection(),
+        &ActivityDailyQuery {
+            day_boundaries_ms: vec![D0, D0 + DAY, NOW],
+            view: ActivityDailyView::Report,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(days, [0, 10 * M]);
+    let records = queries::list_spans(
+        db.db.connection(),
+        &SpanQuery {
+            kind: Some(ActivityKind::MediaPlayback),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut tracks = records
+        .items
+        .iter()
+        .filter(|span| span.effective_subject_kind == SubjectKind::MusicTrack)
+        .peekable();
+    assert!(tracks.peek().is_some());
+    assert!(tracks.all(|span| !span.excluded && span.parent_subject_excluded == Some(true)));
+    assert!(
+        records
+            .items
+            .iter()
+            .any(|span| span.effective_subject_kind == SubjectKind::Video
+                && span.parent_subject_excluded == Some(false))
+    );
     // One group only.
     let d = media_queries::media_daily(
         db.db.connection(),
         &MediaDailyQuery {
+            service: None,
             from_ms: D0,
             to_ms: NOW + H,
             subject_id: Some(movie_id),
@@ -309,6 +363,7 @@ fn ranges_are_validated() {
         let r = media_queries::media_daily(
             db.db.connection(),
             &MediaDailyQuery {
+                service: None,
                 from_ms: from,
                 to_ms: to,
                 subject_id: None,
@@ -320,6 +375,7 @@ fn ranges_are_validated() {
         let r = media_queries::media_sessions(
             db.db.connection(),
             &MediaSessionsQuery {
+                service: None,
                 subject_id: 1,
                 from_ms: from,
                 to_ms: to,
@@ -333,6 +389,7 @@ fn ranges_are_validated() {
     let r = media_queries::media_sessions(
         db.db.connection(),
         &MediaSessionsQuery {
+            service: None,
             subject_id: 1,
             from_ms: 0,
             to_ms: DAY,
@@ -352,6 +409,7 @@ fn ranges_are_validated() {
     let r = media_queries::media_daily(
         db.db.connection(),
         &MediaDailyQuery {
+            service: None,
             from_ms: D0,
             to_ms: D0 + DAY,
             subject_id: None,

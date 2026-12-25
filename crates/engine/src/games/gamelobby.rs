@@ -6,7 +6,7 @@
 //!
 //! * **Read-only and minimal.** The file is opened with
 //!   `SQLITE_OPEN_READ_ONLY`, `query_only` and a 2 s busy timeout, on this
-//!   module's own thread (never the writer or the tracker). Only
+//!   module's own thread (never the writer or the tracker). For imports, only
 //!   `games(id, title, store)` and `play_sessions(id, gameId, startedAt,
 //!   endedAt, seconds, source, edited, interrupted)` are read; secrets,
 //!   settings, connections, notes, memories, screenshots, routes and install
@@ -290,7 +290,7 @@ fn file_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
 }
 
 /// Whether a Game Lobby process is running (Toolhelp snapshot, names only).
-pub fn gamelobby_process_running() -> bool {
+pub fn gamelobby_process_running() -> Option<bool> {
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
@@ -299,9 +299,7 @@ pub fn gamelobby_process_running() -> bool {
     // its size as the API requires.
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            // Unknown: assume it runs, so its files are never copied mid-write
-            // (a live read-only open is the normal case while it runs).
-            return true;
+            return None;
         };
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
@@ -320,14 +318,14 @@ pub fn gamelobby_process_running() -> bool {
             ok = Process32NextW(snapshot, &mut entry).is_ok();
         }
         let _ = CloseHandle(snapshot);
-        found
+        Some(found)
     }
 }
 
 /// How [`read_snapshot`] may reach Game Lobby's files.
 pub struct ReadEnv<'a> {
     /// Whether Game Lobby is running right now.
-    pub gamelobby_running: &'a dyn Fn() -> bool,
+    pub gamelobby_running: &'a dyn Fn() -> Option<bool>,
     /// A private folder under 2LogIt's data directory for temporary copies.
     pub scratch_dir: &'a Path,
 }
@@ -456,10 +454,54 @@ fn open_source(path: &Path, env: &ReadEnv<'_>) -> Result<Opened, ReadError> {
     if !sidecars {
         return open_image(path).map(|conn| Opened { conn, _copy: None });
     }
-    if (env.gamelobby_running)() {
-        return open_live(path).map(|conn| Opened { conn, _copy: None });
+    match (env.gamelobby_running)() {
+        Some(true) => open_live(path).map(|conn| Opened { conn, _copy: None }),
+        Some(false) => open_copy(path, env.scratch_dir),
+        None => Err(ReadError::Busy(
+            "could not check whether Game Lobby is running".into(),
+        )),
     }
-    open_copy(path, env.scratch_dir)
+}
+
+fn read_cover_files(path: &Path, env: &ReadEnv<'_>, key: &str) -> Result<Vec<String>, ReadError> {
+    let opened = open_source(path, env)?;
+    let conn = &opened.conn;
+    conn.busy_timeout(BUSY_TIMEOUT).map_err(classify)?;
+    conn.pragma_update(None, "query_only", "ON")
+        .map_err(classify)?;
+    let mut stmt = conn
+        .prepare("SELECT id, cover, defaultCover FROM games")
+        .map_err(classify)?;
+    let mut rows = stmt.query([]).map_err(classify)?;
+    while let Some(row) = rows.next().map_err(classify)? {
+        let id: Value = row.get(0).map_err(classify)?;
+        if !as_text(&id).is_some_and(|id| game_subject(&id, None).canonical_key == key) {
+            continue;
+        }
+        let mut files = Vec::new();
+        for i in [1, 2] {
+            let value: Value = row.get(i).map_err(classify)?;
+            let Some(value) = as_text(&value) else {
+                continue;
+            };
+            let Some(name) = value.strip_prefix("lobby-cover://") else {
+                continue;
+            };
+            if !name.is_empty()
+                && name.len() <= 128
+                && name != "."
+                && !name.contains("..")
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+                && !files.iter().any(|file| file == name)
+            {
+                files.push(name.to_owned());
+            }
+        }
+        return Ok(files);
+    }
+    Ok(Vec::new())
 }
 
 /// Read one consistent snapshot of Game Lobby's sessions, never writing to
@@ -827,6 +869,10 @@ enum Msg {
         accept: bool,
         done: Option<oneshot::Sender<()>>,
     },
+    CoverFiles {
+        key: String,
+        done: oneshot::Sender<Vec<String>>,
+    },
     SetActive(bool),
     Stop,
 }
@@ -913,6 +959,14 @@ impl GlControl {
     pub fn set_active(&self, active: bool) {
         self.send(Msg::SetActive(active));
     }
+
+    pub fn cover_files(&self, key: String) -> Option<oneshot::Receiver<Vec<String>>> {
+        if key.is_empty() || key.chars().count() > 256 || key.chars().any(char::is_control) {
+            return None;
+        }
+        let (done, rx) = oneshot::channel();
+        self.send(Msg::CoverFiles { key, done }).then_some(rx)
+    }
 }
 
 /// The Game Lobby importer thread (`2logit-gamelobby`). Blocked in
@@ -936,7 +990,7 @@ pub struct GlConfig {
     /// Private folder for temporary copies (under 2LogIt's data directory).
     pub scratch_dir: PathBuf,
     /// Whether Game Lobby runs ([gamelobby_process_running]).
-    pub gamelobby_running: fn() -> bool,
+    pub gamelobby_running: fn() -> Option<bool>,
 }
 
 impl GlImporter {
@@ -1054,6 +1108,16 @@ fn run(rx: Receiver<Msg>, shared: Arc<Shared>, config: GlConfig) {
                         waiters.extend(done);
                     } else if let Some(done) = done {
                         let _ = done.send(());
+                    }
+                }
+                Ok(Msg::CoverFiles { key, done }) => {
+                    if !done.is_closed() {
+                        let files = if active {
+                            read_cover_files(&db_path, &env, &key).unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        let _ = done.send(files);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,

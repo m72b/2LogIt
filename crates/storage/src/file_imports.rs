@@ -150,6 +150,8 @@ pub struct BatchCounts {
     pub skipped_live: u64,
     pub skipped_invalid: u64,
     pub unhidden: u64,
+    /// Last.fm plays hidden because this import has the same play (8b).
+    pub replaced_lastfm: u64,
 }
 
 // ---------------------------------------------------------------- import rows
@@ -349,12 +351,17 @@ pub fn mostly_overlaps(a0: i64, a1: i64, b0: i64, b1: i64) -> bool {
 /// Live media spans near `[from, to)`: (kind, key) -> intervals, plus music
 /// tracks by title -> (artist key, interval) for the relaxed match.
 #[derive(Default)]
-struct LiveSpans {
+pub(crate) struct LiveSpans {
     exact: HashMap<(String, String), Vec<(i64, i64)>>,
     by_title: HashMap<String, Vec<(String, i64, i64)>>,
 }
 
-fn live_spans(conn: &Connection, from: i64, to: i64, now: UtcMillis) -> Result<LiveSpans> {
+pub(crate) fn live_spans(
+    conn: &Connection,
+    from: i64,
+    to: i64,
+    now: UtcMillis,
+) -> Result<LiveSpans> {
     let mut stmt = conn.prepare_cached(
         "SELECT s.kind, s.canonical_key, a.start_utc_ms,
                 coalesce(a.end_utc_ms, max(?3, a.last_seen_utc_ms))
@@ -396,7 +403,7 @@ impl LiveSpans {
     /// same item, Windows' media controls report Spotify podcasts as music
     /// (`<show>|<episode>` tracks) and several artists as one string
     /// ("A, B" where the export names "A").
-    fn covers(&self, subject: &SubjectRef, s: i64, e: i64) -> bool {
+    pub(crate) fn covers(&self, subject: &SubjectRef, s: i64, e: i64) -> bool {
         let hit = |list: Option<&Vec<(i64, i64)>>| {
             list.is_some_and(|l| l.iter().any(|(a, b)| mostly_overlaps(s, e, *a, *b)))
         };
@@ -499,6 +506,21 @@ fn unhide_span(tx: &Connection, span_id: i64, by_import: bool, now: UtcMillis) -
     if by_import {
         edits::set_span_excluded_on(tx, span_id, false, None, None, now)?;
     }
+    let play: Option<(i64, i64, i64)> = tx
+        .query_row(
+            "SELECT subject_id, start_utc_ms, end_utc_ms FROM activity_effective
+             WHERE id = ?1 AND excluded = 0 AND end_utc_ms IS NOT NULL",
+            [span_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((subject, start, end)) = play {
+        let copies =
+            crate::music_services::service_overlaps(tx, subject, SPOTIFY_SOURCE, start, end)?;
+        for copy in copies.live.into_iter().chain(copies.lastfm) {
+            crate::music_services::hide_replaced(tx, copy, now)?;
+        }
+    }
     Ok(())
 }
 
@@ -586,6 +608,22 @@ pub fn apply_play_batch(
             counts.already_present += 1;
             continue;
         }
+        // Music services (Feature 8b, ADR 0008): the same play recorded by
+        // Spotify live is already present (first stored wins, as between the
+        // two export formats); Last.fm's estimated copies give way to the
+        // export (Spotify wins over Last.fm) and are shown again when this
+        // import is removed.
+        let services = crate::music_services::service_overlaps(
+            &tx,
+            subject_id,
+            SPOTIFY_SOURCE,
+            item.start_ms,
+            item.end_ms,
+        )?;
+        if services.spotify().is_some() {
+            counts.already_present += 1;
+            continue;
+        }
         let span = ImportedSpan {
             source: source.clone(),
             external_id: item.external_id.clone(),
@@ -617,6 +655,13 @@ pub fn apply_play_batch(
             counts.inserted += 1;
         } else {
             counts.already_present += 1;
+        }
+        // Marked as replaced (not as this import's hide): removing an
+        // import shows them again only if no other Spotify copy is left.
+        for hidden in services.lastfm {
+            if crate::music_services::hide_replaced(&tx, hidden, now)? {
+                counts.replaced_lastfm += 1;
+            }
         }
     }
     drop(member);
@@ -797,7 +842,15 @@ fn apply_hides(
         return Ok(n);
     }
     let mut n = 0;
+    let mut affected_range: Option<(i64, i64)> = None;
     for &id in ids {
+        let (start, end): (i64, i64) = tx.query_row(
+            "SELECT start_utc_ms, coalesce(end_utc_ms, start_utc_ms) FROM activity_spans WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        affected_range =
+            Some(affected_range.map_or((start, end), |(from, to)| (from.min(start), to.max(end))));
         let already_excluded = edits::span_correction(tx, id)?.excluded;
         if !already_excluded {
             edits::set_span_excluded_on(tx, id, true, None, None, now)?;
@@ -813,6 +866,9 @@ fn apply_hides(
             params![id, import_id],
         )?;
         n += 1;
+    }
+    if let Some((from, to)) = affected_range {
+        crate::music_services::recheck_replaced(tx, from, to, now)?;
     }
     Ok(n)
 }
@@ -1077,6 +1133,13 @@ pub fn remove_import(conn: &mut Connection, import_id: i64, now: UtcMillis) -> R
                            WHERE f.view_id = media_views.id AND f.import_id <> ?1)",
         [import_id],
     )? as u64;
+    // Music-service plays this import's plays replaced (Last.fm copies,
+    // Spotify live plays seen after the import): shown again only now that
+    // the plays are gone, and only where no other Spotify copy (another
+    // import containing the play, Spotify live) is left.
+    if let (Some(from), Some(to)) = (rec.window_from_utc_ms, rec.window_to_utc_ms) {
+        removed.shown_again += crate::music_services::recheck_replaced(&tx, from, to, now)?;
+    }
     tx.execute("DELETE FROM file_imports WHERE id = ?1", [import_id])?;
     tx.commit()?;
     Ok(removed)

@@ -32,7 +32,7 @@ async fn engine_serves_status_and_shuts_down_on_request() {
     let status = client.status().await.unwrap();
     assert_eq!(status.engine_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(status.pid, std::process::id());
-    assert_eq!(status.db_schema_version, 5);
+    assert_eq!(status.db_schema_version, 6);
     assert_eq!(status.provider_count, 0);
 
     assert!(paths.database_path().is_file(), "database was created");
@@ -208,7 +208,7 @@ async fn engine_records_events_and_serves_them_over_ipc() {
 
     let mut client = Client::connect(&pipe_name).await.unwrap();
     let info = client.db_info().await.unwrap();
-    assert_eq!(info.schema_version, 5);
+    assert_eq!(info.schema_version, 6);
     let rows = |t: &str| info.tables.iter().find(|c| c.table == t).unwrap().rows;
     assert_eq!(rows("activity_spans"), 2);
     assert_eq!(rows("subjects"), 1);

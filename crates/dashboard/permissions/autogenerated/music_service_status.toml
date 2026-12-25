@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-music-service-status"
+description = "Enables the music_service_status command without any pre-configured scope."
+commands.allow = ["music_service_status"]
+
+[[permission]]
+identifier = "deny-music-service-status"
+description = "Denies the music_service_status command without any pre-configured scope."
+commands.deny = ["music_service_status"]

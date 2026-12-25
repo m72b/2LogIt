@@ -260,4 +260,19 @@ impl GamesService {
             Response::GameLobbyStatus(status)
         })
     }
+
+    pub fn gamelobby_cover_files(&self, key: String) -> QueryFuture {
+        let pending = self.gamelobby.as_ref().and_then(|gl| gl.cover_files(key));
+        Box::pin(async move {
+            let files = match pending {
+                Some(pending) => tokio::time::timeout(SYNC_WAIT, pending)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            Response::GameLobbyCoverFiles { files }
+        })
+    }
 }

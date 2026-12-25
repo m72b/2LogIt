@@ -837,6 +837,7 @@ impl Job {
         counts.skipped_live = written.skipped_live;
         counts.skipped_other += written.skipped_other;
         counts.unhidden = written.unhidden;
+        counts.replaced_lastfm = written.replaced_lastfm;
         counts.imported = counts.inserted + counts.already_present;
         if let Some(f) = write_error {
             return Err(f);
@@ -994,6 +995,7 @@ fn add_batch(c: &mut ImportCounts, b: store::BatchCounts) {
     c.skipped_live += b.skipped_live;
     c.skipped_other += b.skipped_invalid;
     c.unhidden += b.unhidden;
+    c.replaced_lastfm += b.replaced_lastfm;
 }
 
 /// Historic UTC offsets, remembered per hour (entries are mostly in order).

@@ -19,7 +19,7 @@ fn read(path: &Path, now: i64) -> Result<GlSnapshot, ReadError> {
         path,
         now,
         &ReadEnv {
-            gamelobby_running: &|| false,
+            gamelobby_running: &|| Some(false),
             scratch_dir: &s,
         },
     )
@@ -32,7 +32,7 @@ fn read_live(path: &Path, now: i64) -> Result<GlSnapshot, ReadError> {
         path,
         now,
         &ReadEnv {
-            gamelobby_running: &|| true,
+            gamelobby_running: &|| Some(true),
             scratch_dir: &s,
         },
     )
@@ -88,7 +88,7 @@ fn real_gamelobby_dry_run() {
         gamelobby_running: &gamelobby_process_running,
         scratch_dir: &s,
     };
-    eprintln!("Game Lobby running: {}", gamelobby_process_running());
+    eprintln!("Game Lobby running: {:?}", gamelobby_process_running());
     let snap = read_snapshot(&path, now, &env).expect("the real database passes the schema check");
     let read = started.elapsed();
     let items = snapshot_items(&snap, &crate::clock::tz_offset_at);
@@ -668,7 +668,7 @@ fn importer(
         initial: None,
         debounce: Duration::from_millis(200),
         scratch_dir: scratch(),
-        gamelobby_running: || false,
+        gamelobby_running: || Some(false),
     })
     .unwrap();
     (dir, writer, imp)
@@ -693,12 +693,18 @@ fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
 #[test]
 fn importer_syncs_at_start_on_changes_and_on_request_only_while_active() {
     let gl = three_sessions();
+    gl.exec("UPDATE games SET cover='lobby-cover://custom.png' WHERE id='steam:620'");
     let (_dir, writer, mut imp) = importer(&gl, false);
     let control = imp.control();
     // Off: a sync request returns at once and imports nothing.
     block_on(control.sync_now(false).unwrap()).unwrap();
     assert_eq!(control.status().counts.imported_sessions, 0);
     assert!(!control.status().mode_active);
+    assert!(
+        block_on(control.cover_files("steam:620".into()).unwrap())
+            .unwrap()
+            .is_empty()
+    );
 
     // Switching it on syncs right away (like an engine start in that mode).
     control.set_active(true);
@@ -709,6 +715,10 @@ fn importer_syncs_at_start_on_changes_and_on_request_only_while_active() {
     assert!(status.mode_active && status.installed);
     assert_eq!(status.schema_ok, Some(true));
     assert!(status.last_success_utc_ms.is_some());
+    assert_eq!(
+        block_on(control.cover_files("steam:620".into()).unwrap()).unwrap(),
+        ["custom.png"]
+    );
 
     // A change in Game Lobby's folder triggers a (debounced) sync.
     gl.session(4, "steam:620", T0 + 20 * H, Some(T0 + 21 * H));
@@ -768,6 +778,11 @@ fn crashed_gamelobby() -> (tempfile::TempDir, PathBuf) {
     let conn = live.conn();
     conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
     conn.execute(
+        "UPDATE games SET cover='lobby-cover://../secret.png', defaultCover='lobby-cover://fallback.png' WHERE id='steam:620'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
         "INSERT INTO play_sessions(id,gameId,startedAt,endedAt,seconds,source) VALUES (9,'steam:620',?1,?2,0,'t')",
         rusqlite::params![T0 + 40 * H, T0 + 41 * H],
     )
@@ -796,6 +811,31 @@ fn fingerprints(path: &Path) -> Vec<FileState> {
             (std::fs::read(&p).unwrap(), stat(&p))
         })
         .collect()
+}
+
+#[test]
+fn covers_use_the_private_wal_copy_and_only_return_filenames() {
+    let (_dir, path) = crashed_gamelobby();
+    let before = fingerprints(&path);
+    let scratch_dir = scratch();
+    let env = ReadEnv {
+        gamelobby_running: &|| Some(false),
+        scratch_dir: &scratch_dir,
+    };
+    assert_eq!(
+        read_cover_files(&path, &env, "steam:620").unwrap(),
+        ["fallback.png"]
+    );
+    assert!(read_cover_files(&path, &env, "steam:1").unwrap().is_empty());
+    let unknown = ReadEnv {
+        gamelobby_running: &|| None,
+        ..env
+    };
+    assert!(matches!(
+        read_cover_files(&path, &unknown, "steam:620"),
+        Err(ReadError::Busy(_))
+    ));
+    assert_eq!(before, fingerprints(&path));
 }
 
 #[test]

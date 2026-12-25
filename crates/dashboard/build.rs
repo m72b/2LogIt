@@ -61,6 +61,16 @@ fn main() {
             "remove_import",
             "import_accept_changes",
             "media_views_daily",
+            "list_music_services",
+            "add_music_service",
+            "remove_music_service",
+            "set_music_service_enabled",
+            "configure_music_service",
+            "spotify_sign_in_start",
+            "spotify_sign_in_poll",
+            "test_music_service",
+            "music_service_sync_now",
+            "music_service_status",
         ]));
     tauri_build::try_build(attributes).expect("failed to run tauri-build");
 }

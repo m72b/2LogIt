@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use rusqlite::{Connection, params};
-use twologit_core::query::{SpanQuery, SubjectQuery, TotalMetric, TotalsGroupBy, TotalsQuery};
+use twologit_core::query::{
+    ActivityDailyQuery, ActivityDailyView, SpanQuery, SubjectQuery, TotalMetric, TotalsGroupBy,
+    TotalsQuery,
+};
 use twologit_core::{
     ActivityKind, Confidence, DeviceHint, DeviceKind, EndReason, ImportedSpan, MetaKey,
     ProviderEvent, ProviderMetadata, SourceId, SourceKind, SpanKey, SpanStart, SpanStatus,
@@ -166,7 +169,7 @@ fn migration_from_v1_preserves_device_id_and_adds_local_device() {
         .unwrap();
     }
     let db = Database::open(&path).unwrap();
-    assert_eq!(db.schema_version(), 5);
+    assert_eq!(db.schema_version(), 6);
     assert_eq!(db.app_meta().device_id().unwrap(), device_id);
     assert_eq!(db.device_id(), device_id);
     let devices = queries::list_devices(db.connection()).unwrap();
@@ -208,7 +211,7 @@ fn seeds_are_present() {
         assert_eq!((k.as_str(), n.as_str(), *b), (ek, en, true));
     }
     let info = queries::db_info(db.connection(), db.path()).unwrap();
-    assert_eq!(info.schema_version, 5);
+    assert_eq!(info.schema_version, 6);
     assert_eq!(info.device_id, db.device_id());
     assert!(info.db_file_bytes > 0);
     let rows = |t: &str| info.tables.iter().find(|c| c.table == t).unwrap().rows;
@@ -1081,7 +1084,13 @@ fn excluded_subjects_and_spans_are_flagged_and_left_out_of_totals() {
 
 /// Records the given spans (one subject per exe) through the writer.
 fn seed(path: &Path, spans_in: &[(&str, ActivityKind, i64, Option<i64>)]) {
-    let clock = FakeClock::new(1_000_000, 0);
+    let now = spans_in
+        .iter()
+        .map(|&(_, _, start, end)| end.unwrap_or(start))
+        .max()
+        .unwrap_or_default()
+        .max(1_000_000);
+    let clock = FakeClock::new(now, 0);
     let writer = start_writer(path, clock, manual_config());
     let sink = writer.sink();
     sink.emit(register("windows.apps"));
@@ -1120,6 +1129,101 @@ fn metric_total(t: &twologit_core::query::Totals, metric: TotalMetric) -> i64 {
         .filter(|r| r.metric == metric)
         .map(|r| r.total_ms)
         .sum()
+}
+
+#[test]
+fn reports_use_foreground_time_and_uncapped_period_totals() {
+    const HOUR: i64 = 3_600_000;
+    const DAY: i64 = 24 * HOUR;
+    let (_tmp, path) = temp_db();
+    let names: Vec<_> = (0..501).map(|i| format!("short-{i}.exe")).collect();
+    let mut spans: Vec<_> = names
+        .iter()
+        .map(|name| {
+            (
+                name.as_str(),
+                ActivityKind::AppForeground,
+                DAY + HOUR,
+                Some(DAY + HOUR + 1_000),
+            )
+        })
+        .collect();
+    for day in [0, DAY] {
+        spans.extend([
+            (
+                "ranked.exe",
+                ActivityKind::AppForeground,
+                day + HOUR,
+                Some(day + 2 * HOUR),
+            ),
+            (
+                "ranked.exe",
+                ActivityKind::AppRunning,
+                day + 2 * HOUR,
+                Some(day + 7 * HOUR),
+            ),
+            (
+                "background.exe",
+                ActivityKind::AppRunning,
+                day + 2 * HOUR,
+                Some(day + 8 * HOUR),
+            ),
+        ]);
+    }
+    seed(&path, &spans);
+    let db = read(&path);
+    let current = TotalsQuery {
+        from_ms: DAY,
+        to_ms: 2 * DAY,
+        group_by: TotalsGroupBy::Subject,
+        limit: 500,
+    };
+    let report = |q: &TotalsQuery| queries::report_totals(db.connection(), q, 2 * DAY).unwrap();
+    let ranking = report(&current);
+    assert!(ranking.truncated);
+    assert_eq!(ranking.rows.len(), 500);
+    let top = &ranking.rows[0];
+    assert_eq!(top.subject_name.as_deref(), Some("ranked"));
+    assert!(top.subject_id.unwrap() > 500);
+    assert_eq!(top.subject_kind, Some(SubjectKind::Application));
+    assert_eq!(top.total_ms, HOUR);
+    assert_eq!(top.span_count, 1);
+    assert_eq!(top.last_active_ms, Some(DAY + 2 * HOUR));
+    assert!(
+        ranking
+            .rows
+            .iter()
+            .all(|r| r.metric == TotalMetric::AppForeground)
+    );
+
+    let summary = TotalsQuery {
+        group_by: TotalsGroupBy::Kind,
+        ..current
+    };
+    let totals = report(&summary);
+    assert_eq!(totals.rows.len(), 1);
+    assert_eq!(totals.rows[0].total_ms, HOUR + 501_000);
+    let previous = report(&TotalsQuery {
+        from_ms: 0,
+        to_ms: DAY,
+        ..summary
+    });
+    assert_eq!(previous.rows.len(), 1);
+    assert_eq!(previous.rows[0].total_ms, HOUR);
+
+    let mut daily = ActivityDailyQuery {
+        day_boundaries_ms: vec![0, DAY, 2 * DAY],
+        view: ActivityDailyView::Report,
+    };
+    assert_eq!(
+        queries::activity_daily(db.connection(), &daily, 2 * DAY).unwrap(),
+        [HOUR, HOUR]
+    );
+    daily.view = ActivityDailyView::Calendar;
+    assert_eq!(
+        queries::activity_daily(db.connection(), &daily, 2 * DAY).unwrap(),
+        [7 * HOUR, 7 * HOUR]
+    );
 }
 
 #[test]
@@ -1432,7 +1536,7 @@ fn read_only_connection_refuses_writes_and_old_schemas() {
         ReadOnlyDatabase::open(&old),
         Err(twologit_storage::Error::SchemaMismatch {
             found: 1,
-            expected: 5
+            expected: 6
         })
     ));
 }

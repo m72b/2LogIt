@@ -457,7 +457,16 @@ pub fn classify_session(media: &SessionMedia, app: Option<&str>) -> Option<Media
         _ => !clean(&media.album_title).is_empty() && !clean(artist).is_empty(),
     };
     if music {
-        return music_item(&title, artist, media.track_number, media.length_ms);
+        let mut item = music_item(&title, artist, media.track_number, media.length_ms)?;
+        let album = clean(&media.album_title);
+        if !album.is_empty() {
+            let _ = item.metadata.insert(MetaKey::Album, album);
+            let album_artist = clean(&media.album_artist);
+            if !album_artist.is_empty() {
+                let _ = item.metadata.insert(MetaKey::AlbumArtist, album_artist);
+            }
+        }
+        return Some(item);
     }
     // A title that is a video file name (a browser playing a local file, a
     // player reporting its file) is parsed like a file.

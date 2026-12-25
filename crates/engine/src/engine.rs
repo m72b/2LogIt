@@ -30,6 +30,7 @@ use crate::games::toast::Notifier;
 use crate::games::{EngineGameHooks, GamesService};
 use crate::imports::{Imports, Limits as ImportLimits};
 use crate::media::{MediaBackend, MediaControl, MediaInit, MediaProvider};
+use crate::music::{Music, MusicConfig, MusicControl};
 use crate::reader::Reader;
 use crate::servers::{Servers, ServersConfig, ServersControl};
 use crate::session_end::{SystemEvent, SystemEventHandler};
@@ -69,6 +70,9 @@ pub struct EngineSettings {
     /// Media servers (Jellyfin, Plex) and the Stremio addon (`[stremio]`
     /// in `servers.stremio`); `None`: none at all (tests).
     pub servers: Option<ServersConfig>,
+    /// Live music services (Spotify, Last.fm; Feature 8b); `None`: none
+    /// (tests).
+    pub music: Option<MusicConfig>,
     /// Caps of file imports (Feature 8a; tests use small ones).
     pub import_limits: ImportLimits,
 }
@@ -95,6 +99,7 @@ impl Default for EngineSettings {
             media: MediaConfig::default(),
             media_backend: Some(MediaBackend::System),
             servers: Some(ServersConfig::default()),
+            music: Some(MusicConfig::default()),
             import_limits: ImportLimits::default(),
         }
     }
@@ -113,6 +118,7 @@ impl EngineSettings {
             media: MediaConfig::default(),
             media_backend: None,
             servers: None,
+            music: None,
             import_limits: ImportLimits::default(),
         }
     }
@@ -138,6 +144,7 @@ struct EngineService {
     servers: Option<ServersControl>,
     stremio_config: Arc<Mutex<StremioConfig>>,
     imports: Imports,
+    music: Option<MusicControl>,
 }
 
 impl EngineApi for EngineService {
@@ -191,6 +198,7 @@ impl EngineApi for EngineService {
             }
             Command::GamelobbySyncNow => self.games.gamelobby_sync(false),
             Command::GamelobbyAcceptChanges => self.games.gamelobby_sync(true),
+            Command::GamelobbyCoverFiles { key } => self.games.gamelobby_cover_files(key),
             Command::GetMediaSettings => {
                 let config = *self
                     .media_config
@@ -211,11 +219,15 @@ impl EngineApi for EngineService {
                 self.set_settings(SettingsChange::Media(config))
             }
             Command::MediaStatus => {
-                let status = self
+                let mut status = self
                     .media
                     .as_ref()
                     .map(MediaControl::status)
                     .unwrap_or_default();
+                // Last.fm's "now playing" (Feature 8b; shown, never stored).
+                if let Some(music) = &self.music {
+                    status.now_playing.extend(music.now_playing());
+                }
                 Box::pin(async move { Response::MediaStatus(status) })
             }
             Command::MediaServer(command) => match &self.servers {
@@ -244,6 +256,12 @@ impl EngineApi for EngineService {
                 self.set_settings(SettingsChange::Stremio(config))
             }
             Command::Import(command) => self.imports.request(command),
+            Command::Music(command) => match &self.music {
+                Some(music) => music.request(command),
+                None => Box::pin(async {
+                    Response::error(ErrorCode::Unavailable, "music services are not available")
+                }),
+            },
         }
     }
 }
@@ -471,6 +489,7 @@ struct SystemEvents {
     apps: Option<AppsControl>,
     media: Option<MediaControl>,
     servers: Option<ServersControl>,
+    music: Option<MusicControl>,
     writer: WriterClient,
     clock: Arc<dyn Clock>,
     /// Suspend and resume each run once per sleep, although Windows may
@@ -531,6 +550,9 @@ impl SystemEventHandler for SystemEvents {
                 if let Some(servers) = &self.servers {
                     servers.resume();
                 }
+                if let Some(music) = &self.music {
+                    music.resume();
+                }
             }
             other => {
                 let change = match other {
@@ -556,6 +578,8 @@ pub struct Engine {
     gamelobby: Option<GlImporter>,
     /// Media servers (stopped first: they feed the media provider).
     servers: Option<Servers>,
+    /// Music services (stopped with the media servers).
+    music: Option<Music>,
     /// File imports (stopped before everything else that writes).
     imports: Imports,
     /// Single database writer; owns the read-write connection.
@@ -696,6 +720,17 @@ impl Engine {
             None => None,
         };
         let servers_control = servers.as_ref().map(Servers::control);
+        let music = match settings.music.clone() {
+            Some(config) => match Music::start(config, writer.client(), clock.clone()) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    tracing::error!(error = %e, "could not start the music services");
+                    None
+                }
+            },
+            None => None,
+        };
+        let music_control = music.as_ref().map(Music::control);
 
         // File imports: an import cut off by a crash is marked failed.
         let now = clock.now_ms();
@@ -749,6 +784,7 @@ impl Engine {
             servers: servers_control.clone(),
             stremio_config,
             imports: imports.clone(),
+            music: music_control.clone(),
         });
         let server = IpcServer::serve(listener, api, ServerTimeouts::default());
 
@@ -763,6 +799,7 @@ impl Engine {
             apps,
             media,
             servers: servers_control,
+            music: music_control,
             writer: writer.client(),
             clock,
             suspended: AtomicBool::new(false),
@@ -772,6 +809,7 @@ impl Engine {
             providers,
             gamelobby,
             servers,
+            music,
             imports,
             writer,
             reader,
@@ -818,6 +856,7 @@ impl Engine {
             mut providers,
             gamelobby,
             servers,
+            music,
             imports,
             writer,
             reader,
@@ -829,6 +868,9 @@ impl Engine {
         imports.stop();
         if let Some(mut servers) = servers {
             servers.stop();
+        }
+        if let Some(mut music) = music {
+            music.stop();
         }
         providers.stop_all();
         if let Some(mut gamelobby) = gamelobby {

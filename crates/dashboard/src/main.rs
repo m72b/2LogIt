@@ -23,6 +23,9 @@ use twologit_ipc::model::{
     MediaServerKind, MediaServerRecord, MediaServerTest, PlexPin, PlexPinStatus, SecretString,
     StremioSettings, StremioStatus,
 };
+use twologit_ipc::model::{
+    MusicServiceKind, MusicServiceRecord, MusicServiceTest, SpotifySignIn, SpotifySignInStatus,
+};
 use twologit_ipc::{Client, EngineStatus, ErrorCode, IpcError};
 
 /// Error shape returned to the page: a stable `code` to branch on and a
@@ -476,6 +479,116 @@ async fn import_accept_changes(id: i64) -> CmdResult<ImportRecord> {
     Ok(client.import_accept_changes(id).await?)
 }
 
+// ---- music services (protocol 8) ----
+
+#[tauri::command]
+async fn list_music_services() -> CmdResult<Vec<MusicServiceRecord>> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.music_services().await?)
+}
+
+/// Spotify: `client_id` (of the user's own Spotify app); Last.fm: `username`
+/// and `api_key` (sent once, stored encrypted by the engine).
+#[tauri::command]
+async fn add_music_service(
+    kind: MusicServiceKind,
+    display_name: Option<String>,
+    client_id: Option<String>,
+    username: Option<String>,
+    api_key: Option<SecretString>,
+) -> CmdResult<MusicServiceRecord> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client
+        .add_music_service(kind, display_name, client_id, username, api_key)
+        .await?)
+}
+
+/// Remove an account (its plays stay); returns the remaining list.
+#[tauri::command]
+async fn remove_music_service(service_id: i64) -> CmdResult<Vec<MusicServiceRecord>> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.remove_music_service(service_id).await?)
+}
+
+#[tauri::command]
+async fn set_music_service_enabled(
+    service_id: i64,
+    enabled: bool,
+) -> CmdResult<MusicServiceRecord> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client
+        .set_music_service_enabled(service_id, enabled)
+        .await?)
+}
+
+#[tauri::command]
+async fn configure_music_service(
+    service_id: i64,
+    display_name: Option<String>,
+    client_id: Option<String>,
+    api_key: Option<SecretString>,
+) -> CmdResult<MusicServiceRecord> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client
+        .configure_music_service(service_id, display_name, client_id, api_key)
+        .await?)
+}
+
+/// The only page the dashboard opens for Spotify: its authorization page.
+const SPOTIFY_AUTH_PREFIX: &str = "https://accounts.spotify.com/authorize?";
+
+/// Whether `url` is Spotify's authorization page: the fixed prefix, then
+/// only query characters (no spaces, quotes or controls).
+fn is_spotify_auth_url(url: &str) -> bool {
+    url.len() <= 1024
+        && url.starts_with(SPOTIFY_AUTH_PREFIX)
+        && url[SPOTIFY_AUTH_PREFIX.len()..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~%&=".contains(&b))
+}
+
+/// Spotify sign-in, step 1: the engine prepares the PKCE sign-in and
+/// listens once on 127.0.0.1; this opens Spotify's authorization page in
+/// the default browser. The page then polls `spotify_sign_in_poll` every
+/// 1-2 s. The URL comes from the engine and is checked against the fixed
+/// Spotify prefix; nothing from the page is opened.
+#[tauri::command]
+async fn spotify_sign_in_start(service_id: i64) -> CmdResult<SpotifySignIn> {
+    let mut client = Client::connect_current_user().await?;
+    let sign_in = client.spotify_sign_in_start(service_id).await?;
+    if !is_spotify_auth_url(&sign_in.auth_url) || !open_in_browser(&sign_in.auth_url) {
+        return Err(CommandError {
+            code: "browser_error",
+            message: "the Spotify sign-in page could not be opened in the browser".into(),
+        });
+    }
+    Ok(sign_in)
+}
+
+#[tauri::command]
+async fn spotify_sign_in_poll(service_id: i64, sign_in_id: i64) -> CmdResult<SpotifySignInStatus> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.spotify_sign_in_poll(service_id, sign_in_id).await?)
+}
+
+#[tauri::command]
+async fn test_music_service(service_id: i64) -> CmdResult<MusicServiceTest> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.test_music_service(service_id).await?)
+}
+
+#[tauri::command]
+async fn music_service_sync_now(service_id: i64) -> CmdResult<MusicServiceRecord> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.music_service_sync_now(service_id).await?)
+}
+
+#[tauri::command]
+async fn music_service_status(service_id: i64) -> CmdResult<MusicServiceRecord> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.music_service_status(service_id).await?)
+}
+
 #[tauri::command]
 async fn media_views_daily(query: MediaViewsDailyQuery) -> CmdResult<MediaViewsDaily> {
     let mut client = Client::connect_current_user().await?;
@@ -666,6 +779,16 @@ fn main() {
             remove_import,
             import_accept_changes,
             media_views_daily,
+            list_music_services,
+            add_music_service,
+            remove_music_service,
+            set_music_service_enabled,
+            configure_music_service,
+            spotify_sign_in_start,
+            spotify_sign_in_poll,
+            test_music_service,
+            music_service_sync_now,
+            music_service_status,
             initial_view
         ])
         .run(tauri::generate_context!())
@@ -674,7 +797,24 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_plex_auth_url, parse_view, uri_view};
+    use super::{is_plex_auth_url, is_spotify_auth_url, parse_view, uri_view};
+
+    #[test]
+    fn only_spotify_authorization_pages_are_opened() {
+        assert!(is_spotify_auth_url(
+            "https://accounts.spotify.com/authorize?client_id=0123456789abcdef0123456789abcdef&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A50123%2F2logit%2Fspotify%2Fcallback&code_challenge_method=S256&code_challenge=abc-_x&state=s_t-1&scope=user-read-recently-played"
+        ));
+        for bad in [
+            "https://accounts.spotify.com.evil.example/authorize?x=1",
+            "http://accounts.spotify.com/authorize?x=1",
+            "https://accounts.spotify.com/authorize?x=1 calc.exe",
+            "https://accounts.spotify.com/authorize?x=\"1\"",
+            "https://accounts.spotify.com/login?x=1",
+            "file:///C:/Windows/System32/calc.exe",
+        ] {
+            assert!(!is_spotify_auth_url(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn only_plex_pin_pages_are_opened() {

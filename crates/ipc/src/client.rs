@@ -4,6 +4,7 @@ use std::time::Duration;
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::time::{sleep, timeout};
 use twologit_core::GameSource;
+use twologit_core::query::{ActivityDailyQuery, ReportTotals};
 use twologit_core::query::{
     CandidateAnswer, CategoryRecord, DbInfo, DeviceRecord, GameCandidateRecord, GameLobbyStatus,
     GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, MediaDaily,
@@ -15,6 +16,9 @@ use twologit_core::query::{ImportHint, ImportRecord, MediaViewsDaily, MediaViews
 use twologit_core::query::{
     MediaServerKind, MediaServerRecord, MediaServerTest, PlexPin, PlexPinStatus, StremioSettings,
     StremioStatus,
+};
+use twologit_core::query::{
+    MusicServiceKind, MusicServiceRecord, MusicServiceTest, SpotifySignIn, SpotifySignInStatus,
 };
 use twologit_core::secret::SecretString;
 use windows::Win32::Foundation::HANDLE;
@@ -162,6 +166,20 @@ impl Client {
         }
     }
 
+    pub async fn report_totals(&mut self, query: TotalsQuery) -> Result<ReportTotals> {
+        match roundtrip(&mut self.pipe, &Request::ReportTotals(query)).await? {
+            Response::ReportTotals(totals) => Ok(totals),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn activity_daily(&mut self, query: ActivityDailyQuery) -> Result<Vec<i64>> {
+        match roundtrip(&mut self.pipe, &Request::ActivityDaily(query)).await? {
+            Response::ActivityDaily { durations_ms } => Ok(durations_ms),
+            other => Err(unexpected(other)),
+        }
+    }
+
     // ---- writes and settings (protocol 3) ----
 
     /// Exclude a subject from tracking and totals (or include it again).
@@ -286,6 +304,13 @@ impl Client {
 
     pub async fn gamelobby_accept_changes(&mut self) -> Result<GameLobbyStatus> {
         self.gamelobby(Request::GamelobbyAcceptChanges).await
+    }
+
+    pub async fn gamelobby_cover_files(&mut self, key: String) -> Result<Vec<String>> {
+        match roundtrip(&mut self.pipe, &Request::GamelobbyCoverFiles { key }).await? {
+            Response::GameLobbyCoverFiles { files } => Ok(files),
+            other => Err(unexpected(other)),
+        }
     }
 
     // ---- media (protocol 5) ----
@@ -508,6 +533,124 @@ impl Client {
 
     pub async fn import_accept_changes(&mut self, id: i64) -> Result<ImportRecord> {
         self.import_record(Request::ImportAcceptChanges { id })
+            .await
+    }
+
+    // ---- music services (protocol 8) ----
+
+    async fn music_record(&mut self, request: Request) -> Result<MusicServiceRecord> {
+        match roundtrip(&mut self.pipe, &request).await? {
+            Response::MusicService(r) => Ok(*r),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    async fn music_list(&mut self, request: Request) -> Result<Vec<MusicServiceRecord>> {
+        match roundtrip(&mut self.pipe, &request).await? {
+            Response::MusicServices { items } => Ok(items),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn music_services(&mut self) -> Result<Vec<MusicServiceRecord>> {
+        self.music_list(Request::ListMusicServices).await
+    }
+
+    /// Spotify: `client_id`; Last.fm: `username` and `api_key`.
+    pub async fn add_music_service(
+        &mut self,
+        kind: MusicServiceKind,
+        display_name: Option<String>,
+        client_id: Option<String>,
+        username: Option<String>,
+        api_key: Option<SecretString>,
+    ) -> Result<MusicServiceRecord> {
+        self.music_record(Request::AddMusicService {
+            kind,
+            display_name,
+            client_id,
+            username,
+            api_key,
+        })
+        .await
+    }
+
+    pub async fn remove_music_service(
+        &mut self,
+        service_id: i64,
+    ) -> Result<Vec<MusicServiceRecord>> {
+        self.music_list(Request::RemoveMusicService { service_id })
+            .await
+    }
+
+    pub async fn set_music_service_enabled(
+        &mut self,
+        service_id: i64,
+        enabled: bool,
+    ) -> Result<MusicServiceRecord> {
+        self.music_record(Request::SetMusicServiceEnabled {
+            service_id,
+            enabled,
+        })
+        .await
+    }
+
+    pub async fn configure_music_service(
+        &mut self,
+        service_id: i64,
+        display_name: Option<String>,
+        client_id: Option<String>,
+        api_key: Option<SecretString>,
+    ) -> Result<MusicServiceRecord> {
+        self.music_record(Request::ConfigureMusicService {
+            service_id,
+            display_name,
+            client_id,
+            api_key,
+        })
+        .await
+    }
+
+    pub async fn spotify_sign_in_start(&mut self, service_id: i64) -> Result<SpotifySignIn> {
+        match roundtrip(&mut self.pipe, &Request::SpotifySignInStart { service_id }).await? {
+            Response::SpotifySignIn(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn spotify_sign_in_poll(
+        &mut self,
+        service_id: i64,
+        sign_in_id: i64,
+    ) -> Result<SpotifySignInStatus> {
+        match roundtrip(
+            &mut self.pipe,
+            &Request::SpotifySignInPoll {
+                service_id,
+                sign_in_id,
+            },
+        )
+        .await?
+        {
+            Response::SpotifySignInStatus(s) => Ok(*s),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn test_music_service(&mut self, service_id: i64) -> Result<MusicServiceTest> {
+        match roundtrip(&mut self.pipe, &Request::TestMusicService { service_id }).await? {
+            Response::MusicServiceTest(t) => Ok(t),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn music_service_sync_now(&mut self, service_id: i64) -> Result<MusicServiceRecord> {
+        self.music_record(Request::MusicServiceSyncNow { service_id })
+            .await
+    }
+
+    pub async fn music_service_status(&mut self, service_id: i64) -> Result<MusicServiceRecord> {
+        self.music_record(Request::MusicServiceStatus { service_id })
             .await
     }
 

@@ -221,6 +221,12 @@ pub struct SpanRecord {
     pub effective_subject_id: i64,
     /// Display name of the effective subject.
     pub effective_subject_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_album: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_album_artist: Option<String>,
     pub effective_subject_kind: SubjectKind,
     pub effective_start_utc_ms: UtcMillis,
     pub effective_end_utc_ms: Option<UtcMillis>,
@@ -236,6 +242,9 @@ pub struct SpanRecord {
     pub span_excluded: bool,
     /// The effective subject is excluded.
     pub subject_excluded: bool,
+    /// Exclusion of the parent used by Media, when supported by the engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_subject_excluded: Option<bool>,
     /// `span_excluded || subject_excluded`; excluded spans never count in totals.
     pub excluded: bool,
     pub created_utc_ms: UtcMillis,
@@ -361,6 +370,42 @@ pub struct Totals {
     pub rows: Vec<TotalRow>,
     /// More rows existed than `limit`.
     pub truncated: bool,
+}
+
+/// One activity group in Reports, with its current subject details.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportTotalRow {
+    pub metric: TotalMetric,
+    pub subject_id: Option<i64>,
+    pub subject_name: Option<String>,
+    pub subject_kind: Option<SubjectKind>,
+    pub category_id: Option<i64>,
+    pub total_ms: i64,
+    pub span_count: u64,
+    /// Latest activity end, clipped to the selected period.
+    pub last_active_ms: Option<UtcMillis>,
+}
+
+/// Active-use totals, ordered by duration and capped at the requested limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportTotals {
+    pub rows: Vec<ReportTotalRow>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityDailyView {
+    Calendar,
+    Report,
+}
+
+/// Union of activity in each pair of consecutive local day boundaries.
+/// The caller supplies UTC instants to account for local clock changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityDailyQuery {
+    pub day_boundaries_ms: Vec<UtcMillis>,
+    pub view: ActivityDailyView,
 }
 
 // ---------------------------------------------------------------- settings
@@ -685,6 +730,9 @@ impl MediaType {
 pub struct MediaDailyQuery {
     pub from_ms: UtcMillis,
     pub to_ms: UtcMillis,
+    /// Restrict playback to a service such as `spotify` or `lastfm`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
     /// Only this group (show / movie / video / artist) or item (episode,
     /// track): rows of its group.
     #[serde(default)]
@@ -753,6 +801,8 @@ pub const MAX_MEDIA_DAY_ROWS: usize = 3000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaSessionsQuery {
     pub subject_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
     pub from_ms: UtcMillis,
     pub to_ms: UtcMillis,
     #[serde(default = "default_limit")]
@@ -1213,6 +1263,10 @@ pub struct ImportCounts {
     pub unhidden: u64,
     /// Plays that would be hidden, held back by the guard (`state: guard`).
     pub pending_hide: u64,
+    /// (protocol 8) Last.fm plays hidden because this file has the same play
+    /// (Spotify wins over Last.fm); shown again when the import is removed.
+    #[serde(default)]
+    pub replaced_lastfm: u64,
 }
 
 /// Phase of a running import.
@@ -1304,9 +1358,216 @@ pub struct MediaViewsDaily {
     pub truncated: bool,
 }
 
+// ---------------------------------------------------------------- music services (protocol 8)
+
+/// A live music service account (`add_music_service`, ADR 0008).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicServiceKind {
+    /// Spotify Web API (recently played), through the user's own Spotify
+    /// developer app (Client ID) and a PKCE sign-in.
+    Spotify,
+    /// Last.fm scrobbles (`user.getRecentTracks`), with the user's own API key.
+    Lastfm,
+}
+
+impl MusicServiceKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MusicServiceKind::Spotify => "spotify",
+            MusicServiceKind::Lastfm => "lastfm",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "spotify" => Some(MusicServiceKind::Spotify),
+            "lastfm" => Some(MusicServiceKind::Lastfm),
+            _ => None,
+        }
+    }
+}
+
+/// What a music service account is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicServiceState {
+    /// Switched off (`enabled` false).
+    Off,
+    /// Spotify: not signed in yet (no token). Last.fm: no API key.
+    #[default]
+    SignedOut,
+    /// Waiting for the next sync (`next_sync_utc_ms`).
+    Idle,
+    /// A sync (or the Last.fm backfill) is running.
+    Syncing,
+    /// The service refused the token / API key (`last_error`). Spotify: sign
+    /// in again; Last.fm: enter the API key again.
+    AuthFailed,
+    /// The last sync failed (`last_error`); retried at the next sync.
+    Error,
+    /// Rate limit or quota reached; waiting until `rate_limited_until_utc_ms`.
+    RateLimited,
+    /// Last.fm: the stored Last.fm data reached the usage cap
+    /// (`stored_bytes` / `cap_bytes`); nothing more is imported.
+    Capped,
+}
+
+/// Figures of a music service's imports.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicSyncCounts {
+    /// Plays of this account stored (shown or hidden).
+    pub imported: u64,
+    /// Last sync: plays added; already stored; skipped because live tracking
+    /// on this PC recorded them; skipped because another service (Spotify
+    /// import / Spotify live / another Last.fm account) has the same play;
+    /// Last.fm plays hidden because this Spotify play replaces them; shorter
+    /// than 30 s; invalid.
+    pub last_inserted: u64,
+    pub last_already_present: u64,
+    pub last_skipped_live: u64,
+    pub last_skipped_duplicate: u64,
+    pub last_replaced: u64,
+    pub last_skipped_short: u64,
+    pub last_skipped_invalid: u64,
+    /// Last.fm track lengths looked up (track.getInfo) since the engine started.
+    pub lengths_looked_up: u64,
+}
+
+/// Progress of the one-time Last.fm full-history backfill.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicBackfill {
+    pub done: bool,
+    /// Pages of 200 scrobbles read so far / reported by Last.fm.
+    pub pages_done: u32,
+    pub pages_total: Option<u32>,
+    /// Scrobbles Last.fm reported for the backfill window.
+    pub scrobbles_total: Option<u64>,
+}
+
+/// What Last.fm reports as playing now (not stored until it becomes a dated
+/// scrobble).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicNowPlaying {
+    pub artist: String,
+    pub title: String,
+    pub album: Option<String>,
+    /// When 2LogIt first saw it playing.
+    pub seen_since_utc_ms: UtcMillis,
+}
+
+/// One music service account (`list_music_services` and most answers).
+/// Never contains a token or API key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicServiceRecord {
+    pub id: i64,
+    pub kind: MusicServiceKind,
+    pub display_name: String,
+    /// Spotify: the Client ID of the user's Spotify app (public).
+    pub client_id: Option<String>,
+    /// Last.fm: the profile name.
+    pub username: Option<String>,
+    /// Spotify: the signed-in account's display name.
+    pub account_name: Option<String>,
+    /// Spotify: a token is stored; Last.fm: an API key is stored (both
+    /// encrypted for this Windows user).
+    pub signed_in: bool,
+    pub enabled: bool,
+    pub state: MusicServiceState,
+    /// Last error (no tokens, keys or user names in it).
+    pub last_error: Option<String>,
+    /// Plays go to this source (`spotify.live.<id>` / `lastfm.<id>`).
+    pub source_id: String,
+    /// Spotify: the redirect URI to register in the Spotify app (exactly).
+    pub redirect_uri: Option<String>,
+    pub syncing: bool,
+    pub last_sync_attempt_utc_ms: Option<UtcMillis>,
+    pub last_sync_success_utc_ms: Option<UtcMillis>,
+    /// When the next automatic sync is due (every 30 min).
+    pub next_sync_utc_ms: Option<UtcMillis>,
+    /// Rate limit / quota: no request before this time.
+    pub rate_limited_until_utc_ms: Option<UtcMillis>,
+    /// Spotify answered 429 with `QUOTA_EXCEEDED` (the developer app's quota).
+    pub quota_exceeded: bool,
+    /// Last.fm: the full-history backfill.
+    pub backfill: Option<MusicBackfill>,
+    /// Last.fm: estimated bytes of stored Last.fm data (all accounts) and the
+    /// cap (Last.fm's API terms allow at most 100 MB; 2LogIt stops at 90 MB).
+    pub stored_bytes: Option<u64>,
+    pub cap_bytes: Option<u64>,
+    pub counts: MusicSyncCounts,
+    /// Last.fm: the track playing now, if any.
+    pub now_playing: Option<MusicNowPlaying>,
+}
+
+/// Answer to `spotify_sign_in_start`: open `auth_url` in the browser (the
+/// dashboard does it), then poll `spotify_sign_in_poll`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpotifySignIn {
+    pub service_id: i64,
+    pub sign_in_id: i64,
+    /// `https://accounts.spotify.com/authorize?...` (only this prefix).
+    pub auth_url: String,
+    /// The redirect URI used (`http://127.0.0.1:<port>/2logit/spotify/callback`).
+    pub redirect_uri: String,
+    pub expires_utc_ms: UtcMillis,
+}
+
+/// State of a Spotify sign-in (`spotify_sign_in_poll`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpotifySignInState {
+    /// Waiting for the browser (poll again in 1-2 s).
+    Waiting,
+    /// Signed in: tokens stored; `service` is the updated record.
+    Granted,
+    /// The user declined on Spotify's page.
+    Denied,
+    /// No answer within 5 minutes, or unknown sign-in: start again.
+    Expired,
+    /// The code exchange or the account check failed (`message`).
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpotifySignInStatus {
+    pub state: SpotifySignInState,
+    pub message: Option<String>,
+    pub service: Option<MusicServiceRecord>,
+}
+
+/// Result of `test_music_service`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicServiceTest {
+    pub ok: bool,
+    /// Spotify: the account's display name; Last.fm: the profile name.
+    pub account_name: Option<String>,
+    pub error: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn music_wire_forms() {
+        assert_eq!(
+            serde_json::to_string(&MusicServiceKind::Lastfm).unwrap(),
+            "\"lastfm\""
+        );
+        assert_eq!(
+            MusicServiceKind::parse("spotify"),
+            Some(MusicServiceKind::Spotify)
+        );
+        assert_eq!(
+            serde_json::to_string(&MusicServiceState::RateLimited).unwrap(),
+            "\"rate_limited\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SpotifySignInState::Denied).unwrap(),
+            "\"denied\""
+        );
+    }
 
     #[test]
     fn import_wire_forms() {

@@ -11,10 +11,11 @@ use std::str::FromStr;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
 use twologit_core::query::{
-    CategoryRecord, CorrectionHistoryRecord, DbInfo, DeviceRecord, MAX_HISTORY_ENTRIES,
-    MAX_SEARCH_LEN, Page, SourceRecord, SpanCorrectionRecord, SpanDetail, SpanQuery, SpanRecord,
-    SubjectQuery, SubjectRecord, TableCount, TagRecord, TotalMetric, TotalRow, Totals,
-    TotalsGroupBy, TotalsQuery, check_limit,
+    ActivityDailyQuery, ActivityDailyView, CategoryRecord, CorrectionHistoryRecord, DbInfo,
+    DeviceRecord, MAX_HISTORY_ENTRIES, MAX_SEARCH_LEN, Page, ReportTotalRow, ReportTotals,
+    SourceRecord, SpanCorrectionRecord, SpanDetail, SpanQuery, SpanRecord, SubjectQuery,
+    SubjectRecord, TableCount, TagRecord, TotalMetric, TotalRow, Totals, TotalsGroupBy,
+    TotalsQuery, check_limit,
 };
 use twologit_core::{ActivityKind, UtcMillis, ValidationError};
 
@@ -360,10 +361,20 @@ const SPAN_COLUMNS: &str = "e.id, e.uuid, e.kind, e.device_id, e.source_id, \
      e.subject_id, coalesce(subj.user_name, subj.detected_name), subj.kind, \
      e.start_utc_ms, e.end_utc_ms, e.tracking_method, e.confidence, e.status, e.end_reason, \
      e.external_id, e.parent_span_id, e.corrected, e.span_excluded, e.subject_excluded, \
-     e.excluded, e.created_utc_ms, e.updated_utc_ms";
+     e.excluded, e.created_utc_ms, e.updated_utc_ms, \
+     CASE WHEN subj.kind = 'music_track' AND p.kind = 'artist' THEN coalesce(p.user_name, p.detected_name) END, \
+     json_extract(a.provider_metadata, '$.album'), coalesce(p.excluded, 0), \
+     json_extract(a.provider_metadata, '$.album_artist')";
 
 const SPAN_FROM: &str =
     "FROM activity_effective AS e JOIN subjects AS subj ON subj.id = e.subject_id";
+
+const MEDIA_PARENT_JOIN: &str = "LEFT JOIN subjects AS p ON p.id = subj.parent_subject_id
+    AND subj.kind IN ('tv_episode', 'music_track', 'podcast_episode')
+    AND p.kind IN ('tv_show', 'artist', 'music_album', 'podcast')";
+
+const TRACK_METADATA_JOIN: &str = "LEFT JOIN activity_spans AS a ON a.id = e.id
+    AND subj.kind = 'music_track' AND e.subject_id = e.original_subject_id";
 
 fn span_from_row(r: &Row<'_>) -> rusqlite::Result<Result<SpanRecord>> {
     let need = |v: Option<String>| v.unwrap_or_default();
@@ -395,6 +406,10 @@ fn span_from_row(r: &Row<'_>) -> rusqlite::Result<Result<SpanRecord>> {
     let excluded: bool = r.get(25)?;
     let created: i64 = r.get(26)?;
     let updated: i64 = r.get(27)?;
+    let track_artist = r.get(28)?;
+    let track_album = r.get(29)?;
+    let parent_subject_excluded = r.get(30)?;
+    let track_album_artist = r.get(31)?;
     Ok((|| {
         Ok(SpanRecord {
             id,
@@ -410,6 +425,9 @@ fn span_from_row(r: &Row<'_>) -> rusqlite::Result<Result<SpanRecord>> {
             last_seen_utc_ms: last_seen,
             effective_subject_id: eff_subject,
             effective_subject_name: need(eff_name),
+            track_artist,
+            track_album,
+            track_album_artist,
             effective_subject_kind: parse("subjects.kind", eff_kind)?,
             effective_start_utc_ms: eff_start,
             effective_end_utc_ms: eff_end,
@@ -422,6 +440,7 @@ fn span_from_row(r: &Row<'_>) -> rusqlite::Result<Result<SpanRecord>> {
             corrected,
             span_excluded,
             subject_excluded,
+            parent_subject_excluded: Some(parent_subject_excluded),
             excluded,
             created_utc_ms: created,
             updated_utc_ms: updated,
@@ -465,7 +484,8 @@ fn list_spans_in(conn: &Connection, q: &SpanQuery) -> Result<Page<SpanRecord>> {
         |r| r.get(0),
     )?;
     let sql = format!(
-        "SELECT {SPAN_COLUMNS} {SPAN_FROM} WHERE {SPAN_FILTER}
+        "SELECT {SPAN_COLUMNS} {SPAN_FROM} {MEDIA_PARENT_JOIN} {TRACK_METADATA_JOIN}
+         WHERE {SPAN_FILTER}
          ORDER BY e.start_utc_ms DESC, e.id DESC LIMIT ?8 OFFSET ?9"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -497,7 +517,10 @@ fn list_spans_in(conn: &Connection, q: &SpanQuery) -> Result<Page<SpanRecord>> {
 
 pub fn get_span_record(conn: &Connection, id: i64) -> Result<Option<SpanRecord>> {
     conn.query_row(
-        &format!("SELECT {SPAN_COLUMNS} {SPAN_FROM} WHERE e.id = ?1"),
+        &format!(
+            "SELECT {SPAN_COLUMNS} {SPAN_FROM} {MEDIA_PARENT_JOIN} {TRACK_METADATA_JOIN}
+                  WHERE e.id = ?1"
+        ),
         [id],
         span_from_row,
     )
@@ -597,6 +620,8 @@ const EFFECTIVE_END: &str = "coalesce(e.end_utc_ms, max(?3, e.last_seen_utc_ms))
 /// `[?1, ?2)` after clipping. Shared by the per-kind sums and background
 /// runtime, so zero-length spans are left out of both alike.
 const CLIPPED_POSITIVE: &str = "e.start_utc_ms < ?2 AND min(coalesce(e.end_utc_ms, max(?3, e.last_seen_utc_ms)), ?2) > max(e.start_utc_ms, ?1)";
+
+const ACTIVE_USE: &str = "e.kind NOT IN ('app_running', 'web_open')";
 
 fn check_range(from_ms: UtcMillis, to_ms: UtcMillis) -> Result<()> {
     if to_ms < from_ms {
@@ -714,6 +739,112 @@ fn totals_in(conn: &Connection, q: &TotalsQuery, now: UtcMillis) -> Result<Total
         rows,
         truncated,
     })
+}
+
+/// Reports ranks active use and includes effective metadata for every ranked subject.
+pub fn report_totals(conn: &Connection, q: &TotalsQuery, now: UtcMillis) -> Result<ReportTotals> {
+    check_limit(q.limit)?;
+    check_range(q.from_ms, q.to_ms)?;
+    let subject_columns = format!(
+        "e.subject_id, coalesce(subj.user_name, subj.detected_name), subj.kind, subj.category_id, max(min({EFFECTIVE_END}, ?2))"
+    );
+    let (select_subject, group_subject) = match q.group_by {
+        TotalsGroupBy::Subject => (subject_columns.as_str(), ", e.subject_id"),
+        TotalsGroupBy::Kind => ("NULL, NULL, NULL, NULL, NULL", ""),
+    };
+    let sql = format!(
+        "SELECT e.kind, {select_subject}, sum(min({EFFECTIVE_END}, ?2) - max(e.start_utc_ms, ?1)), count(*)
+         {SPAN_FROM} {MEDIA_PARENT_JOIN}
+         WHERE e.excluded = 0 AND e.status <> 'merged' AND {ACTIVE_USE} AND {CLIPPED_POSITIVE}
+           AND coalesce(p.excluded, 0) = 0
+         GROUP BY e.kind {group_subject}
+         ORDER BY 7 DESC, 1, 2
+         LIMIT ?4"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut raw = stmt.query(params![q.from_ms, q.to_ms, now, q.limit + 1])?;
+    let mut rows = Vec::new();
+    while let Some(row) = raw.next()? {
+        let kind: ActivityKind = parse("activity_spans.kind", row.get(0)?)?;
+        rows.push(ReportTotalRow {
+            metric: kind.into(),
+            subject_id: row.get(1)?,
+            subject_name: row.get(2)?,
+            subject_kind: parse_opt("subjects.kind", row.get(3)?)?,
+            category_id: row.get(4)?,
+            last_active_ms: row.get(5)?,
+            total_ms: row.get(6)?,
+            span_count: row.get::<_, i64>(7)? as u64,
+        });
+    }
+    let truncated = rows.len() > q.limit as usize;
+    rows.truncate(q.limit as usize);
+    Ok(ReportTotals { rows, truncated })
+}
+
+/// One union of active intervals per caller-supplied local day.
+pub fn activity_daily(
+    conn: &Connection,
+    q: &ActivityDailyQuery,
+    now: UtcMillis,
+) -> Result<Vec<i64>> {
+    let days = &q.day_boundaries_ms;
+    let max_days = crate::game_queries::MAX_DAILY_RANGE_DAYS as usize;
+    if !(2..=max_days + 1).contains(&days.len())
+        || days.windows(2).any(|pair| {
+            pair[1]
+                .checked_sub(pair[0])
+                .is_none_or(|width| !(1..=48 * 60 * 60 * 1000).contains(&width))
+        })
+    {
+        return Err(ValidationError::new(
+            "day_boundaries_ms",
+            format!("requires 1 to {max_days} increasing local day intervals"),
+        )
+        .into());
+    }
+
+    let (filter, span_end) = match q.view {
+        ActivityDailyView::Calendar => ("1", "coalesce(e.end_utc_ms, e.last_seen_utc_ms, ?3)"),
+        ActivityDailyView::Report => (ACTIVE_USE, EFFECTIVE_END),
+    };
+    let sql = format!(
+        "SELECT max(e.start_utc_ms, ?1), min({span_end}, ?2)
+         {SPAN_FROM} {MEDIA_PARENT_JOIN}
+         WHERE e.excluded = 0 AND e.status <> 'merged' AND {filter}
+           AND coalesce(p.excluded, 0) = 0
+           AND e.start_utc_ms < ?2 AND min({span_end}, ?2) > max(e.start_utc_ms, ?1)
+         ORDER BY e.start_utc_ms"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut intervals = stmt.query(params![days[0], days[days.len() - 1], now])?;
+    let mut totals = vec![0; days.len() - 1];
+    let mut current: Option<(i64, i64)> = None;
+    while let Some(row) = intervals.next()? {
+        let (start, end) = (row.get(0)?, row.get(1)?);
+        if let Some((from, to)) = current {
+            if start <= to {
+                current = Some((from, to.max(end)));
+                continue;
+            }
+            add_daily_interval(days, &mut totals, from, to);
+        }
+        current = Some((start, end));
+    }
+    if let Some((from, to)) = current {
+        add_daily_interval(days, &mut totals, from, to);
+    }
+    Ok(totals)
+}
+
+fn add_daily_interval(days: &[i64], totals: &mut [i64], mut start: i64, end: i64) {
+    let mut i = days.partition_point(|&boundary| boundary <= start) - 1;
+    while start < end {
+        let next = days[i + 1].min(end);
+        totals[i] += next - start;
+        start = next;
+        i += 1;
+    }
 }
 
 /// Background runtime of one application on one device.

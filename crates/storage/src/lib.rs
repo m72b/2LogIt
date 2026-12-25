@@ -17,6 +17,7 @@ pub mod media_queries;
 pub mod media_servers;
 pub mod meta;
 pub mod migrations;
+pub mod music_services;
 pub mod queries;
 pub mod spans;
 pub mod writer;

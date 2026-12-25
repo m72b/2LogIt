@@ -581,6 +581,7 @@ async fn jellyfin_sign_in_live_sessions_and_history() {
     let daily = h
         .client
         .media_daily(&MediaDailyQuery {
+            service: None,
             from_ms: now - 3 * day_ms,
             to_ms: now,
             subject_id: None,
@@ -594,6 +595,7 @@ async fn jellyfin_sign_in_live_sessions_and_history() {
     let sessions = h
         .client
         .media_sessions(&twologit_core::query::MediaSessionsQuery {
+            service: None,
             subject_id: row.subject_id,
             from_ms: now - 3 * day_ms,
             to_ms: now,

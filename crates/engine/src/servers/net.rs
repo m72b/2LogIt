@@ -404,6 +404,30 @@ impl Drop for Request<'_> {
 pub struct Response {
     pub status: u16,
     pub body: Vec<u8>,
+    /// The few response headers the clients use (lowercase names; see
+    /// [`KEPT_HEADERS`]).
+    pub headers: Vec<(&'static str, String)>,
+}
+
+/// Response headers kept on a [`Response`] (rate limits and HTTP caching).
+pub const KEPT_HEADERS: &[&str] = &[
+    "retry-after",
+    "cache-control",
+    "expires",
+    "etag",
+    "last-modified",
+    "date",
+    "age",
+];
+
+impl Response {
+    /// A kept header's value.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 impl std::fmt::Debug for Response {
@@ -447,26 +471,63 @@ impl ClassifyName for serde_json::Error {
 /// Send `req`; a 2xx answer is returned, anything else is an error
 /// (`Status`, `Redirect`).
 pub async fn send(req: Request<'_>) -> Result<Response, NetError> {
+    let response = send_any(req).await?;
+    match response.status {
+        200..=299 => Ok(response),
+        s => Err(NetError::Status(s)),
+    }
+}
+
+/// Send `req` and return the answer whatever its status (the caller reads
+/// error bodies, e.g. a rate-limit reason), except a redirect, which is
+/// still an error (never followed).
+pub async fn send_any(req: Request<'_>) -> Result<Response, NetError> {
     let deadline = req.timeout;
     let response = timeout(deadline, send_inner(&req))
         .await
         .map_err(|_| NetError::Timeout)??;
     match response.status {
-        200..=299 => Ok(response),
+        // 304 Not Modified answers a conditional request; it is no redirect.
+        304 => Ok(response),
         300..=399 => Err(NetError::Redirect),
-        s => Err(NetError::Status(s)),
+        _ => Ok(response),
     }
+}
+
+/// `application/x-www-form-urlencoded` body of `pairs` (values may be
+/// secrets: the caller's `Request` zeroes the body after sending).
+pub fn form_body(pairs: &[(&str, &str)]) -> Vec<u8> {
+    // Sized for the worst case up front (no reallocation leaves a copy of
+    // a secret behind), and every temporary is zeroed.
+    let capacity = pairs.iter().map(|(k, v)| 3 * (k.len() + v.len()) + 2).sum();
+    let mut out = String::with_capacity(capacity);
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        let mut key = encode_query(k);
+        out.push_str(&key);
+        twologit_core::secret::zero_string(&mut key);
+        out.push('=');
+        let mut value = encode_query(v);
+        out.push_str(&value);
+        twologit_core::secret::zero_string(&mut value);
+    }
+    out.into_bytes()
 }
 
 async fn send_inner(req: &Request<'_>) -> Result<Response, NetError> {
     let mut io = connect(req.base).await?;
+    // The target may hold a secret (the Last.fm API key): zeroed after use.
+    let mut target = req.base.target(&req.path);
     let mut head = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: 2LogIt/{}\r\n",
         req.method,
-        req.base.target(&req.path),
+        target,
         req.base.authority(),
         env!("CARGO_PKG_VERSION")
     );
+    twologit_core::secret::zero_string(&mut target);
     for (k, v) in &req.headers {
         if v.contains(['\r', '\n']) {
             twologit_core::secret::zero_string(&mut head);
@@ -499,7 +560,7 @@ pub async fn read_response<S: AsyncRead + Unpin + ?Sized>(
 ) -> Result<Response, NetError> {
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
     loop {
-        let (status, head_len, length, chunked) = loop {
+        let (status, head_len, length, chunked, headers) = loop {
             if let Some(parsed) = parse_head(&buf)? {
                 break parsed;
             }
@@ -523,11 +584,15 @@ pub async fn read_response<S: AsyncRead + Unpin + ?Sized>(
         } else {
             read_body(io, rest, length, cap).await?
         };
-        return Ok(Response { status, body });
+        return Ok(Response {
+            status,
+            body,
+            headers,
+        });
     }
 }
 
-type Head = (u16, usize, Option<usize>, bool);
+type Head = (u16, usize, Option<usize>, bool, Vec<(&'static str, String)>);
 
 fn parse_head(buf: &[u8]) -> Result<Option<Head>, NetError> {
     let mut headers = [httparse::EMPTY_HEADER; 64];
@@ -537,7 +602,13 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>, NetError> {
             let status = resp.code.unwrap_or(0);
             let mut length = None;
             let mut chunked = false;
+            let mut kept = Vec::new();
             for h in resp.headers.iter() {
+                if let Some(name) = KEPT_HEADERS.iter().find(|k| h.name.eq_ignore_ascii_case(k)) {
+                    if let Ok(v) = std::str::from_utf8(h.value) {
+                        kept.push((*name, v.trim().chars().take(256).collect()));
+                    }
+                }
                 if h.name.eq_ignore_ascii_case("content-length") {
                     let v = std::str::from_utf8(h.value)
                         .ok()
@@ -553,7 +624,7 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>, NetError> {
                         .contains("chunked");
                 }
             }
-            Ok(Some((status, len, length, chunked)))
+            Ok(Some((status, len, length, chunked, kept)))
         }
         Ok(httparse::Status::Partial) => Ok(None),
         Err(_) => Err(NetError::Protocol("not an HTTP response".into())),
