@@ -19,23 +19,3 @@ Status: Feature 1 (project foundation and architecture) is in place. No tracking
 * Windows 10/11 (WebView2 runtime, preinstalled on Windows 11)
 * Rust stable (edition 2024) with the MSVC toolchain and the Visual Studio Build Tools "Desktop development with C++" workload
 * Node is only needed to regenerate the placeholder icon (`node crates/dashboard/scripts/gen-icons.mjs`); the build itself needs no Node and no Tauri CLI
-
-## Build, run, test
-
-```powershell
-cargo build --workspace              # debug build of everything
-cargo build --release -p twologit-engine
-
-cargo run -p twologit-engine         # start the engine (Ctrl+C to stop)
-cargo run -p twologit-dashboard      # open the dashboard (start the engine first)
-
-# Query or stop a running engine from the command line
-cargo run -p twologit-ipc --example engine_ctl -- status
-cargo run -p twologit-ipc --example engine_ctl -- shutdown
-
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-```
-
-Data lives in `%LOCALAPPDATA%\2LogIt` (database, logs) and `%APPDATA%\2LogIt` (`config.toml`). Set `TWOLOGIT_HOME=<dir>` to put everything under one directory instead (used by the tests; handy for trying things without touching your real data).
