@@ -3,6 +3,7 @@ import { api, describeError } from "../api.js";
 import { formatDuration } from "../format.js";
 import { calendarActivity, dateKey, dayFill, groupedActivity, heatLevel, mergeIntervals } from "./activity-data.js";
 import { musicBrainzPicker, savedRelease } from "./musicbrainz-picker.js";
+import { customCoverPicker } from "./custom-cover-picker.js";
 
 const weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const ink = "#f4f5f7";
@@ -23,11 +24,17 @@ const highlightKey = (id, item) => id === "album" ? albumKey(item)
 const placeholders = { song: "Track", artist: "Artist", album: "Album", game: "Game" };
 const artistPhotoKey = (item) => JSON.stringify(["artist-photo", normalize(item.name)]);
 
-function coverFor(covers, id, item, inRanking = false) {
+function coverFor(covers, custom, id, item, inRanking = false) {
   if (id === "artist" && inRanking) return covers.get(artistPhotoKey(item));
-  const album = id === "song" && item.cover ? covers.get(albumKey(item.cover)) : null;
+  const key = highlightKey(id, item);
+  const album = id === "song" && item.cover ? albumCover(covers, custom, item.cover) : null;
   const photo = id === "artist" ? covers.get(artistPhotoKey(item)) : null;
-  return album || covers.get(highlightKey(id, item)) || photo;
+  return custom.get(key) || album || covers.get(key) || photo;
+}
+
+function albumCover(covers, custom, album) {
+  const key = albumKey(album);
+  return custom.get(key) || covers.get(key);
 }
 
 function playedTime(ms) {
@@ -175,7 +182,7 @@ function chart(ctx, mode, cells, offset, y, colors, inside) {
   return y + 36 + 52 * Math.ceil((cells.length + offset) / 7);
 }
 
-function paint(canvas, { mode, title, cells, offset, size }, highlights, rankings, albums, covers) {
+function paint(canvas, { mode, title, cells, offset, size }, highlights, rankings, albums, covers, custom) {
   const ctx = canvas.getContext("2d");
   const wide = size === "wide";
   const { width, height } = exportSizes[size];
@@ -230,8 +237,8 @@ function paint(canvas, { mode, title, cells, offset, size }, highlights, ranking
     const top = y + Math.floor(i / musicColumns) * highlightRow;
     ctx.fillStyle = "#141922";
     ctx.fillRect(x, top, card, highlightRow - gap);
-    const album = id === "artist" && item.cover ? covers.get(albumKey(item.cover)) : null;
-    artworkTile(ctx, coverFor(covers, id, item) || album, placeholders[id], x + 12, top + 12, 120);
+    const album = id === "artist" && item.cover ? albumCover(covers, custom, item.cover) : null;
+    artworkTile(ctx, coverFor(covers, custom, id, item) || album, placeholders[id], x + 12, top + 12, 120);
     const textX = x + 148;
     text(ctx, label, textX, top + 25, 17, amber);
     text(ctx, item.name, textX, top + 53, 24, ink, true, card - 164);
@@ -259,30 +266,27 @@ function paint(canvas, { mode, title, cells, offset, size }, highlights, ranking
   for (const [column, { id, label, items }] of rankings.entries()) {
     const x = wide ? margin + column * (rankingWidth + gap) : margin;
     const rowHeight = rankingRow(id);
-    const height = rankingHeader + rowHeight * items.length;
-    ctx.fillStyle = "#141922";
-    ctx.fillRect(x, rankingY, rankingWidth, height);
     const timeX = x + rankingWidth - 108;
     text(ctx, label, x + 18, rankingY + 13, 25, ink, true);
     text(ctx, "Time spent", timeX, rankingY + 18, 17, muted);
     for (const [index, item] of items.entries()) {
       const rowY = rankingY + rankingHeader + index * rowHeight;
       const middle = rowY + rowHeight / 2;
-      ctx.fillStyle = "#29313d";
+      ctx.fillStyle = "rgba(245, 166, 35, 0.28)";
       ctx.fillRect(x + 18, rowY, rankingWidth - 36, 1);
       text(ctx, String(index + 1), x + 18, middle - 11, 19, amber, true);
-      const cover = coverFor(covers, id, item, true);
+      const cover = coverFor(covers, custom, id, item, true);
       const ratio = cover ? cover.naturalWidth / cover.naturalHeight : id === "game" ? 2 / 3 : 1;
       const posterWidth = Math.min(id === "game" ? 148 : 84, (rowHeight - 16) * ratio);
       const posterHeight = Math.min(rowHeight - 16, posterWidth / ratio);
-      artworkTile(ctx, cover, "", x + 48, middle - posterHeight / 2, posterWidth, posterHeight);
+      if (cover) ctx.drawImage(cover, x + 48, middle - posterHeight / 2, posterWidth, posterHeight);
       const nameX = x + 66 + (id === "game" ? posterWidth : 84);
       const nameWidth = timeX - nameX - 14;
       text(ctx, item.name, nameX, middle - (item.artist ? 25 : 12), 22, ink, true, nameWidth);
       if (item.artist) text(ctx, item.artist, nameX, middle + 5, 17, muted, false, nameWidth);
       text(ctx, formatDuration(item.duration), timeX, middle - 12, 20, ink);
     }
-    if (!wide) rankingY += height + gap;
+    if (!wide) rankingY += rankingHeight({ id, items });
   }
   y += rankingsHeight;
 
@@ -292,7 +296,7 @@ function paint(canvas, { mode, title, cells, offset, size }, highlights, ranking
     albums.forEach((album, i) => {
       const x = margin + i % columnCount * (tile + gap);
       const top = y + Math.floor(i / columnCount) * albumRow;
-      artworkTile(ctx, covers.get(albumKey(album)), "Cover unavailable", x, top, tile);
+      artworkTile(ctx, albumCover(covers, custom, album), "Cover unavailable", x, top, tile);
       ctx.fillStyle = "#141922";
       ctx.fillRect(x, top + tile, tile, 60);
       text(ctx, album.name, x + 10, top + tile + 9, 19, ink, true, tile - 20);
@@ -334,6 +338,9 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
     covers.set(key, image);
     redraw();
   });
+  const custom = customCoverPicker(() => {
+    if (dialog.open) redraw();
+  });
   const localGames = new Map();
   const load = el("button", { type: "button", onclick: loadArtwork }, "Fetch artwork");
   online.append(el("p", { class: "muted" }, "Sends track, artist, album and game names from the selected parts of the export to MusicBrainz, Wikidata or Steam as needed."), load, progress);
@@ -349,7 +356,7 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
       options, el("label", {}, grid, ranks.albums.length ? "Album grid" : "Album grid · no data")),
     el("fieldset", {}, el("legend", {}, "Rankings by time spent"),
       rankings.map(({ label, input, items }) => el("label", {}, input, items.length ? label : label + " · no data"))),
-    online, picker.panel, save, message),
+    custom.panel, online, picker.panel, save, message),
     canvas));
   container.append(dialog);
   dialog.showModal();
@@ -361,14 +368,21 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
     const entries = [...highlights, ...rankingEntries(activeRankings)];
     online.hidden = !grid.checked && !entries.length;
     const targets = new Map();
+    const customTargets = new Map();
     const addAlbum = (album) => {
       const key = albumKey(album);
-      targets.set(key, { key, title: album.name, artist: album.artist,
-        label: [album.name, album.artist].filter(Boolean).join(" · ") });
+      const label = [album.name, album.artist].filter(Boolean).join(" · ");
+      targets.set(key, { key, title: album.name, artist: album.artist, label });
+      customTargets.set(key, { key, label: "Album · " + label });
     };
     for (const { id, item, inRanking } of entries) {
       if (id === "game") continue;
       if (id === "artist" && inRanking) continue;
+      if (id === "song") {
+        const key = highlightKey(id, item);
+        const label = [item.name, item.artist].filter(Boolean).join(" · ");
+        customTargets.set(key, { key, label: "Song · " + label });
+      }
       if (id === "album") addAlbum(item);
       else if (id === "song" && item.cover) addAlbum(item.cover);
       else {
@@ -379,13 +393,14 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
     }
     if (grid.checked) ranks.albums.forEach(addAlbum);
     picker.setTargets([...targets.values()]);
+    custom.setTargets([...customTargets.values()]);
     for (const { id, item } of entries) {
       if (id !== "game" || !item.fromGameLobby) continue;
       const key = highlightKey(id, item);
       if (!localGames.has(key)) localGames.set(key, loadLocalGame(item));
     }
     paint(canvas, { mode, title, cells, offset: start.getDay(), size: size.value },
-      highlights, activeRankings, grid.checked ? ranks.albums : [], covers);
+      highlights, activeRankings, grid.checked ? ranks.albums : [], covers, custom.images);
   }
 
   function rankingEntries(activeRankings) {
@@ -417,9 +432,11 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
   async function albumImage(album) {
     if (!album || !dialog.open) return;
     const key = albumKey(album);
+    const cover = albumCover(covers, custom.images, album);
+    if (cover) return cover;
     const releaseId = savedRelease(key);
     if (!releaseId && !album.artist) return;
-    return covers.get(key) || remember(key, await api.calendarAlbumCover(album.name, album.artist || "", null, releaseId));
+    return remember(key, await api.calendarAlbumCover(album.name, album.artist || "", null, releaseId));
   }
 
   async function highlightImage(id, item, input, inRanking) {
@@ -427,7 +444,7 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
     const key = highlightKey(id, item);
     if (id === "game") await localGames.get(key);
     const releaseId = inRanking && id === "artist" ? null : savedRelease(key);
-    const cover = id === "artist" && releaseId ? covers.get(key) : coverFor(covers, id, item, inRanking);
+    const cover = id === "artist" && releaseId ? covers.get(key) : coverFor(covers, custom.images, id, item, inRanking);
     if (cover || !dialog.open || !input.checked) return cover;
     if (releaseId) return remember(key, await api.calendarAlbumCover(null, "", null, releaseId));
     if (id === "artist") return remember(artistPhotoKey(item), await api.calendarHighlightArt(id, item.name));
@@ -442,6 +459,7 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
   async function loadArtwork() {
     load.disabled = true;
     save.disabled = true;
+    await custom.ready();
     const jobs = selected.filter(({ input }) => input.checked);
     jobs.push(...rankingEntries(rankings.filter(({ input }) => input.checked)));
     if (grid.checked) jobs.push(...ranks.albums.map((item) => ({ id: "album", item, input: grid })));
@@ -473,7 +491,7 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
     save.disabled = true;
     try {
       const games = [...selected, ...rankingEntries(rankings)].filter(({ id, input }) => id === "game" && input.checked);
-      await Promise.all(games.map(({ item }) => localGames.get(highlightKey("game", item))));
+      await Promise.all([custom.ready(), ...games.map(({ item }) => localGames.get(highlightKey("game", item)))]);
       if (!dialog.open) return;
       const png = canvas.toDataURL("image/png").split(",")[1];
       const suffix = size.value === "auto" ? "" : "-" + size.value;
