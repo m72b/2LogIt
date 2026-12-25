@@ -81,6 +81,10 @@ export function heatLevel(ms) {
   return ms <= 0 ? 0 : ms < 1800000 ? 1 : ms < 7200000 ? 2 : ms < 14400000 ? 3 : 4;
 }
 
+export function dayFill(ms) {
+  return Math.min(1, Math.max(0, ms / 86_400_000));
+}
+
 export function missingCalendarParentStatus(span) {
   return span.parent_subject_excluded == null
     && (span.kind === "media_playback" || ["music_track", "tv_episode", "podcast_episode"].includes(span.effective_subject_kind));

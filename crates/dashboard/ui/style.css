@@ -345,8 +345,10 @@ nav { position: sticky; top: 0; height: 100vh; align-self: flex-start; overflow-
 .month-card, .year-card { display: flex; flex-direction: column; }
 .calendar-grid { display: grid; grid-template-columns: repeat(7, minmax(2.1rem, 1fr)); gap: 0.35rem; }
 .calendar-weekday { padding: 0.3rem; color: var(--muted); text-align: center; font-size: 0.72rem; }
-.calendar-day { min-height: 2.5rem; padding: 0.3rem; border-radius: 8px; border-color: transparent; color: var(--muted); background: #1b2029; }
-.calendar-day:not(.heat-0, .is-empty) { background: var(--activity-fill); color: #171718; }
+.calendar-day { position: relative; overflow: hidden; min-height: 3.1rem; padding: 0.3rem; border-radius: 8px; border-color: transparent; background: #1b2029; }
+.calendar-day-fill { position: absolute; inset: auto 0 0; background: var(--activity-fill); }
+.calendar-day-number { position: relative; display: inline-block; min-width: 1.65em; padding: .15em .25em; border-radius: .25em; color: var(--text); background: #141922; }
+.calendar-fill-label { font-size: .8rem; margin-block: 0 .6rem; }
 .calendar-day.is-selected, .heatmap-cell.is-selected { outline: 2px solid var(--accent-bright); outline-offset: 2px; }
 .calendar-day.is-empty { visibility: hidden; }
 .year-heatmap-wrap { display: flex; gap: 0.45rem; overflow-x: auto; padding: 0.3rem 0 0.8rem; }

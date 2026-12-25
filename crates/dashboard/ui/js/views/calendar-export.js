@@ -1,7 +1,7 @@
 import { el, labeled, select } from "../dom.js";
 import { api, describeError } from "../api.js";
 import { formatDuration } from "../format.js";
-import { calendarActivity, dateKey, groupedActivity, heatLevel, mergeIntervals } from "./activity-data.js";
+import { calendarActivity, dateKey, dayFill, groupedActivity, heatLevel, mergeIntervals } from "./activity-data.js";
 import { musicBrainzPicker, savedRelease } from "./musicbrainz-picker.js";
 
 const weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -148,10 +148,9 @@ function chart(ctx, mode, cells, offset, y, colors, inside) {
   const step = inside / 7;
   weekdays.forEach((day, i) => text(ctx, day, margin + i * step + 10, y, 20, muted));
   if (mode === "Week") {
-    const peak = Math.max(1, ...cells.map((cell) => cell.ms));
     cells.forEach(({ ms }, i) => {
       const x = margin + i * step + 10;
-      const bar = Math.round(ms / peak * 145);
+      const bar = dayFill(ms) * 145;
       ctx.fillStyle = colors[0];
       ctx.fillRect(x, y + 36, step - 20, 145);
       ctx.fillStyle = colors[heatLevel(ms)];
@@ -164,10 +163,14 @@ function chart(ctx, mode, cells, offset, y, colors, inside) {
     const index = i + offset;
     const x = margin + index % 7 * step;
     const row = y + 36 + Math.floor(index / 7) * 52;
-    const level = heatLevel(ms);
-    ctx.fillStyle = colors[level];
+    const fill = dayFill(ms) * 46;
+    ctx.fillStyle = colors[0];
     ctx.fillRect(x, row, step - 6, 46);
-    text(ctx, String(date.getDate()), x + 12, row + 10, 22, level > 0 ? "#171718" : ink, true);
+    ctx.fillStyle = colors[heatLevel(ms)];
+    ctx.fillRect(x, row + 46 - fill, step - 6, fill);
+    ctx.fillStyle = "#141922";
+    ctx.fillRect(x + 8, row + 7, 34, 30);
+    text(ctx, String(date.getDate()), x + 13, row + 10, 22, ink, true);
   });
   return y + 36 + 52 * Math.ceil((cells.length + offset) / 7);
 }
@@ -201,7 +204,7 @@ function paint(canvas, { mode, title, cells, offset, size }, highlights, ranking
     + (albums.length ? 54 + Math.ceil(albums.length / columnCount) * albumRow : 0));
   canvas.width = width;
   canvas.height = height ?? contentHeight;
-  ctx.fillStyle = "#0c0f14";
+  ctx.fillStyle = "#050506";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   const scale = Math.min(1, canvas.height / contentHeight);
   ctx.translate((canvas.width - width * scale) / 2, (canvas.height - contentHeight * scale) / 2);
@@ -218,6 +221,7 @@ function paint(canvas, { mode, title, cells, offset, size }, highlights, ranking
     ctx.fillRect(margin + 50 + 24 * i, y, 17, 17);
   });
   text(ctx, "More", margin + 172, y, 17, muted);
+  if (mode !== "Year") text(ctx, "Full bar = 24 hours", margin + 255, y, 17, muted);
   y += 44;
 
   const card = (inside - (musicColumns - 1) * gap) / musicColumns;

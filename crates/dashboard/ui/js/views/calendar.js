@@ -1,7 +1,7 @@
 import { describeError } from "../api.js";
 import { el } from "../dom.js";
 import { formatDuration } from "../format.js";
-import { calendarActivity, dailyTotals, dateKey, heatLevel, spansBetween } from "./activity-data.js";
+import { calendarActivity, dailyTotals, dateKey, dayFill, heatLevel, spansBetween } from "./activity-data.js";
 import { activityEntries, activityList } from "./activity-list.js";
 import { openCalendarExport } from "./calendar-export.js";
 import { mountView } from "../view.js";
@@ -63,7 +63,6 @@ export function calendar(container) {
     const days = await dailyTotals(+start, +end, "calendar");
     const yearView = mode === "Year";
     const weekView = mode === "Week";
-    const peak = weekView ? Math.max(1, ...days.values()) : 1;
     const title = yearView ? String(start.getFullYear()) : mode === "Month"
       ? start.toLocaleDateString(undefined, { month: "long", year: "numeric" })
       : new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" }).formatRange(start, addDays(end, -1));
@@ -126,12 +125,17 @@ export function calendar(container) {
       const cellClass = (weekView ? "calendar-bar-day" : yearView ? "heatmap-cell" : "calendar-day")
         + " heat-" + heatLevel(total);
       const cell = el("button", { type: "button", class: cellClass,
-        title: label, "aria-label": label, "aria-pressed": "false", onclick: () => { selected = date; showDay(date, cell); } },
-        mode === "Month" ? String(date.getDate()) : null);
+        title: label, "aria-label": label, "aria-pressed": "false", onclick: () => { selected = date; showDay(date, cell); } });
+      const height = dayFill(total) * 100 + "%";
       if (weekView) {
         cell.append(el("span", { class: "calendar-bar-track" },
-          el("span", { class: "calendar-bar-fill", style: "height:" + total / peak * 100 + "%" })),
+          el("span", { class: "calendar-bar-fill", style: "height:" + height })),
           el("span", {}, weekdays[date.getDay()]), el("small", { class: "mono" }, formatDuration(total)));
+      } else if (!yearView) {
+        cell.append(
+          el("span", { class: "calendar-day-fill", style: "height:" + height, "aria-hidden": "true" }),
+          el("span", { class: "calendar-day-number" }, String(date.getDate())),
+        );
       }
       cells.push(cell);
       if (+date === +chosen) showDay(date, cell);
@@ -141,6 +145,7 @@ export function calendar(container) {
       el("section", { class: "surface-card" }, el("div", { class: "section-heading" }, el("h2", {}, title),
         el("div", { class: "calendar-export-actions" }, controls, exportButton)),
         exportStatus,
+        yearView ? null : el("p", { class: "muted calendar-fill-label" }, "Full bar = 24 hours"),
         yearView ? el("div", { class: "year-heatmap-wrap" }, el("div", { class: "heatmap-weekdays" },
           weekdays.map((day, i) => el("span", {}, i % 2 ? day[0] : ""))), grid) : grid,
         weekView ? null : el("div", { class: "heatmap-legend" }, "Less", ...[1, 2, 3, 4].map((level) => el("span", { class: "heatmap-cell heat-" + level })), "More")),
