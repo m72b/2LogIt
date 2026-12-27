@@ -102,6 +102,10 @@ pub struct MediaConfig {
     /// must be switched on in the player.
     pub mpc_web: bool,
     pub mpc_web_port: u16,
+    /// Keep the cover a music app hands to Windows' media controls for a
+    /// track that counted (on by default). Covers from the Spotify app are
+    /// only kept in memory. Switching it off deletes every kept cover.
+    pub song_covers: bool,
 }
 
 impl Default for MediaConfig {
@@ -111,6 +115,7 @@ impl Default for MediaConfig {
             local_players: true,
             mpc_web: false,
             mpc_web_port: DEFAULT_MPC_WEB_PORT,
+            song_covers: true,
         }
     }
 }
@@ -889,6 +894,12 @@ mod tests {
         assert!(unknown.is_empty(), "{unknown:?}");
         assert!(!c.media.media_controls && c.media.local_players && c.media.mpc_web);
         assert_eq!(c.media.mpc_web_port, 8080);
+        assert!(
+            d.song_covers && c.media.song_covers,
+            "song covers default on"
+        );
+        let (c, _) = Config::parse("[media]\nsong_covers = false\n").unwrap();
+        assert!(!c.media.song_covers && c.media.media_controls);
         for bad in [
             "[media]\nmpc_web_port = 80\n",
             "[media]\nmpc_web_port = 70000\n",

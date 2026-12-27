@@ -862,6 +862,12 @@ pub struct MediaSettings {
     pub mpc_web: bool,
     /// Its port (1024..=65535, default 13579).
     pub mpc_web_port: u16,
+    /// Song covers from Windows' media controls (protocol 10). Always set
+    /// in answers. Optional in `set_media_settings`: absent (a page that
+    /// does not know the field) keeps the current value, so an older
+    /// settings page can never switch covers off (or on) by accident.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_covers: Option<bool>,
 }
 
 impl MediaSettings {
@@ -871,17 +877,91 @@ impl MediaSettings {
             local_players: c.local_players,
             mpc_web: c.mpc_web,
             mpc_web_port: c.mpc_web_port,
+            song_covers: Some(c.song_covers),
         }
     }
 
+    /// The config these settings ask for; an absent `song_covers` means
+    /// the default (on). Use [`MediaSettings::apply_to`] for a change.
     pub fn to_config(&self) -> crate::config::MediaConfig {
+        self.apply_to(&crate::config::MediaConfig::default())
+    }
+
+    /// `current` changed as these settings ask (an absent `song_covers`
+    /// keeps `current.song_covers`).
+    pub fn apply_to(&self, current: &crate::config::MediaConfig) -> crate::config::MediaConfig {
         crate::config::MediaConfig {
             media_controls: self.media_controls,
             local_players: self.local_players,
             mpc_web: self.mpc_web,
             mpc_web_port: self.mpc_web_port,
+            song_covers: self.song_covers.unwrap_or(current.song_covers),
         }
     }
+}
+
+/// At most this many subjects per `get_song_covers` request.
+pub const MAX_SONG_COVER_IDS: usize = 8;
+/// Data URIs of one `song_covers` answer stay below this many bytes in
+/// total (the IPC frame is 1 MiB); covers past it are listed in
+/// `deferred` and must be asked for again. The first cover always fits: a
+/// 512 KiB image is about 683 KiB as a data URI.
+pub const SONG_COVERS_RESPONSE_BUDGET: usize = 900 * 1024;
+
+/// `get_song_covers {subject_ids}` (protocol 10): 1..=8 `music_track`
+/// subject ids; duplicates are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SongCoversQuery {
+    pub subject_ids: Vec<i64>,
+}
+
+/// Where a song cover came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SongCoverSource {
+    /// A music app's thumbnail in Windows' media controls, kept in the
+    /// database.
+    Windows,
+    /// The Spotify app's thumbnail: held in engine memory only (Spotify's
+    /// terms forbid keeping copies of its artwork); never put it in an
+    /// export.
+    Spotify,
+}
+
+/// One song cover, ready for an `<img src>` (CSP `img-src 'self' data:`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SongCover {
+    /// `image/png` | `image/jpeg` | `image/webp` (by magic bytes).
+    pub mime: String,
+    /// `data:<mime>;base64,...`.
+    pub data_uri: String,
+    pub source: SongCoverSource,
+    /// `false` for Spotify covers: show them, never export them (PNG/JPEG
+    /// calendar exports, saved files).
+    pub exportable: bool,
+    /// The album the track was playing under when the cover was captured,
+    /// as the app reported it (`None` if it named none). The cover is the
+    /// art of that release: use it for an album only if the names match.
+    /// A track keeps its first cover even when later played under another
+    /// album.
+    pub album: Option<String>,
+}
+
+/// The answer for one asked subject; `cover` is `None` when there is none
+/// (or the track, its artist or the app it came from is excluded).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SongCoverEntry {
+    pub subject_id: i64,
+    pub cover: Option<SongCover>,
+}
+
+/// `song_covers` (protocol 10). `items` keeps the order of the request
+/// (without duplicates and without the deferred ids); `deferred` lists ids
+/// whose cover did not fit into this answer: ask for them again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SongCovers {
+    pub items: Vec<SongCoverEntry>,
+    pub deferred: Vec<i64>,
 }
 
 /// Something playing (or paused) right now (`media_status`).
@@ -1632,9 +1712,50 @@ mod tests {
         let s = MediaSettings::from_config(&crate::config::MediaConfig::default());
         assert_eq!(
             serde_json::to_string(&s).unwrap(),
-            r#"{"media_controls":true,"local_players":true,"mpc_web":false,"mpc_web_port":13579}"#
+            r#"{"media_controls":true,"local_players":true,"mpc_web":false,"mpc_web_port":13579,"song_covers":true}"#
         );
         assert_eq!(s.to_config(), crate::config::MediaConfig::default());
+        // A page that does not know `song_covers` keeps the current value.
+        let old: MediaSettings = serde_json::from_str(
+            r#"{"media_controls":true,"local_players":true,"mpc_web":false,"mpc_web_port":13579}"#,
+        )
+        .unwrap();
+        assert_eq!(old.song_covers, None);
+        let off = crate::config::MediaConfig {
+            song_covers: false,
+            ..crate::config::MediaConfig::default()
+        };
+        assert!(!old.apply_to(&off).song_covers);
+        assert!(
+            old.apply_to(&crate::config::MediaConfig::default())
+                .song_covers
+        );
+        let explicit = MediaSettings {
+            song_covers: Some(false),
+            ..old.clone()
+        };
+        assert!(
+            !explicit
+                .apply_to(&crate::config::MediaConfig::default())
+                .song_covers
+        );
+        let cover = SongCovers {
+            items: vec![SongCoverEntry {
+                subject_id: 4,
+                cover: Some(SongCover {
+                    mime: "image/png".into(),
+                    data_uri: "data:image/png;base64,AA==".into(),
+                    source: SongCoverSource::Spotify,
+                    exportable: false,
+                    album: Some("Album".into()),
+                }),
+            }],
+            deferred: vec![5],
+        };
+        assert_eq!(
+            serde_json::to_string(&cover).unwrap(),
+            r#"{"items":[{"subject_id":4,"cover":{"mime":"image/png","data_uri":"data:image/png;base64,AA==","source":"spotify","exportable":false,"album":"Album"}}],"deferred":[5]}"#
+        );
     }
 
     #[test]

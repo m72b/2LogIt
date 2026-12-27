@@ -867,3 +867,201 @@ fn the_same_playback_seen_by_a_server_and_the_media_controls_is_one_span() {
     assert_eq!(h.spans().len(), 2);
     assert!(h.spans()[1].3.is_some(), "ended at the suspend");
 }
+
+// ---------------------------------------------------------------- song covers
+
+fn requested(h: &mut H) -> Vec<(u64, String, Option<String>, String)> {
+    h.t.take_cover_requests()
+        .into_iter()
+        .map(|r| (r.session, r.key, r.release.album, r.app))
+        .collect()
+}
+
+#[test]
+fn a_song_cover_is_asked_for_once_when_the_watch_counts() {
+    let mut h = H::default();
+    h.sessions(vec![song(1, Playing, "Track", "Band")]);
+    h.at(29);
+    assert_eq!(requested(&mut h), [], "not before 30 s");
+    h.at(30);
+    assert_eq!(
+        requested(&mut h),
+        [(
+            1,
+            "band|track".to_owned(),
+            Some("Album".to_owned()),
+            "spotify.exe".to_owned()
+        )]
+    );
+    h.at(90);
+    assert_eq!(requested(&mut h), [], "once per watch, no polling");
+    // Pause and resume: the same watch, not asked again.
+    h.sessions(vec![song(1, PlayStatus::Paused, "Track", "Band")]);
+    h.at(100);
+    h.sessions(vec![song(1, Playing, "Track", "Band")]);
+    h.at(200);
+    assert_eq!(requested(&mut h), []);
+    // The next song is asked for at its own 30 s point.
+    h.sessions(vec![song(1, Playing, "Next", "Band")]);
+    h.at(229);
+    assert_eq!(requested(&mut h), []);
+    h.at(230);
+    assert_eq!(requested(&mut h)[0].1, "band|next");
+}
+
+#[test]
+fn no_song_covers_for_video_short_plays_paused_items_excluded_apps_or_when_off() {
+    // Video (also a music-typed browser video) and plays under 30 s.
+    let mut h = H::default();
+    h.sessions(vec![
+        session(1, "Chrome", Playing, "Holiday Clip"),
+        session(
+            2,
+            "Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo",
+            Playing,
+            "Show S01E02",
+        ),
+    ]);
+    h.at(10);
+    h.sessions(vec![
+        session(1, "Chrome", Playing, "Holiday Clip"),
+        session(
+            2,
+            "Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo",
+            Playing,
+            "Show S01E02",
+        ),
+        song(3, Playing, "Short", "Band"),
+    ]);
+    h.at(25);
+    h.sessions(vec![
+        session(1, "Chrome", Playing, "Holiday Clip"),
+        session(
+            2,
+            "Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo",
+            Playing,
+            "Show S01E02",
+        ),
+    ]);
+    h.at(120);
+    assert_eq!(requested(&mut h), []);
+    assert_eq!(h.spans().len(), 2, "the videos were recorded");
+
+    // A song that reaches 30 s only when it ends (superseded) is not asked:
+    // the session already plays something else.
+    let mut h = H::default();
+    h.sessions(vec![song(1, Playing, "Track", "Band")]);
+    h.at(20);
+    h.sessions(vec![song(1, PlayStatus::Paused, "Track", "Band")]);
+    h.at(25);
+    h.sessions(vec![song(1, Playing, "Track", "Band")]);
+    h.at(34);
+    h.os.0.lock().unwrap().now = s(35);
+    h.sessions(vec![song(1, Playing, "Other", "Band")]);
+    assert_eq!(
+        h.spans(),
+        [
+            closed("controls", "band|track", 0, 20, Paused),
+            closed("controls", "band|track", 25, 35, Superseded),
+        ],
+        "it counted"
+    );
+    assert_eq!(requested(&mut h), []);
+
+    // Excluded app.
+    let mut h = H::default();
+    h.t.set_excluded_apps(["spotify.exe".to_owned()]);
+    h.sessions(vec![song(1, Playing, "Track", "Band")]);
+    h.at(60);
+    assert_eq!(requested(&mut h), []);
+
+    // Song covers off; switched on mid-watch it is asked for at the next
+    // event.
+    let mut h = H::new(MediaConfig {
+        song_covers: false,
+        ..MediaConfig::default()
+    });
+    h.sessions(vec![song(1, Playing, "Track", "Band")]);
+    h.at(60);
+    assert_eq!(requested(&mut h), []);
+    h.t.set_settings(MediaConfig::default());
+    assert_eq!(requested(&mut h).len(), 1);
+    // Off again: pending requests are dropped.
+    h.sessions(vec![song(1, Playing, "Next", "Band")]);
+    h.at(100);
+    h.t.set_settings(MediaConfig {
+        song_covers: false,
+        ..MediaConfig::default()
+    });
+    assert_eq!(requested(&mut h), []);
+}
+
+// ---------------------------------------------------------------- session refreshes
+
+#[test]
+fn a_session_list_change_gets_two_follow_up_looks_that_end_by_themselves() {
+    use super::{FOLLOW_UPS, Refreshes, SETTLE, WakeReason};
+    use std::time::{Duration, Instant};
+    let t0 = Instant::now();
+    let mut r = Refreshes::default();
+    assert_eq!(r.next(), None, "idle: no timer");
+    r.woken(WakeReason::Sessions, t0);
+    // A burst does not add more looks.
+    r.woken(WakeReason::Properties, t0 + Duration::from_millis(10));
+    r.woken(WakeReason::Sessions, t0 + Duration::from_millis(20));
+    assert_eq!(r.next(), Some(t0 + SETTLE));
+    let mut looks = Vec::new();
+    while let Some(at) = r.next() {
+        assert!(r.take_due(at));
+        looks.push(at - t0);
+        assert!(looks.len() < 10, "never ends");
+    }
+    let ms = Duration::from_millis(20);
+    assert_eq!(looks, [SETTLE, FOLLOW_UPS[0] + ms, FOLLOW_UPS[1] + ms]);
+    assert_eq!(r.next(), None, "idle again: no timer left");
+    // A property change alone: just the settle look.
+    r.woken(WakeReason::Properties, t0);
+    assert!(r.take_due(t0 + SETTLE));
+    assert_eq!(r.next(), None);
+    // Suspend / switching off / stop cancel everything pending.
+    r.woken(WakeReason::Sessions, t0);
+    r.set_retry(Some(t0 + Duration::from_secs(30)));
+    r.cancel();
+    assert_eq!(r.next(), None);
+    assert!(!r.take_due(t0 + Duration::from_secs(60)));
+}
+
+#[test]
+fn subscription_retries_are_bounded() {
+    use super::{Backoff, SUBSCRIBE_RETRIES};
+    use std::time::Instant;
+    let t0 = Instant::now();
+    let mut b = Backoff::default();
+    for wait in SUBSCRIBE_RETRIES {
+        b.failed(t0);
+        assert_eq!(b.next(), Some(t0 + wait));
+    }
+    b.failed(t0);
+    assert_eq!(b.next(), None, "gives up until the next notification");
+    b.succeeded();
+    b.failed(t0);
+    assert_eq!(b.next(), Some(t0 + SUBSCRIBE_RETRIES[0]));
+}
+
+#[test]
+fn extra_looks_at_the_same_sessions_neither_double_spans_nor_restart_the_30_s() {
+    let mut h = H::default();
+    let list = vec![song(1, Playing, "Track", "Band")];
+    h.sessions(list.clone());
+    // The follow-up looks and retries re-read the same list.
+    for t in [1, 5, 6, 31, 35] {
+        h.at(t);
+        h.sessions(list.clone());
+    }
+    h.at(60);
+    assert_eq!(
+        h.spans(),
+        [open("controls", "band|track", 0)],
+        "counted from 0 s, once"
+    );
+}

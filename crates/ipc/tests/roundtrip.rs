@@ -19,7 +19,7 @@ impl EngineApi for FakeEngine {
             engine_version: "9.9.9-test".into(),
             uptime_secs: 42,
             pid: std::process::id(),
-            db_schema_version: 7,
+            db_schema_version: 8,
             provider_count: 3,
         }
     }
@@ -53,7 +53,7 @@ async fn ping_status_shutdown_roundtrip() {
     let status = client.status().await.unwrap();
     assert_eq!(status.uptime_secs, 42);
     assert_eq!(status.pid, std::process::id());
-    assert_eq!(status.db_schema_version, 7);
+    assert_eq!(status.db_schema_version, 8);
     assert_eq!(status.provider_count, 3);
 
     client.shutdown().await.unwrap();

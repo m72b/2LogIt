@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-song-cover"
+description = "Enables the song_cover command without any pre-configured scope."
+commands.allow = ["song_cover"]
+
+[[permission]]
+identifier = "deny-song-cover"
+description = "Denies the song_cover command without any pre-configured scope."
+commands.deny = ["song_cover"]

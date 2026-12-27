@@ -24,6 +24,8 @@ use std::time::Duration;
 use rusqlite::InterruptHandle;
 use tokio::sync::oneshot;
 use twologit_ipc::{DataQuery, ErrorCode, QueryFuture, Response};
+
+use crate::media::covers::CoverCache;
 use twologit_storage::{
     Clock, Error as StorageError, ReadOnlyDatabase, game_queries, media_queries, queries,
 };
@@ -84,13 +86,25 @@ impl Drop for CancelOnDrop {
 }
 
 impl Reader {
+    /// Without in-memory song covers (tests).
+    #[cfg(test)]
     pub fn start(db_path: PathBuf, clock: Arc<dyn Clock>) -> std::io::Result<Arc<Self>> {
+        Self::start_with_covers(db_path, clock, Arc::new(CoverCache::new(false)))
+    }
+
+    /// Like [`Reader::start`]; `get_song_covers` also answers from the
+    /// in-memory (Spotify) covers of `covers`.
+    pub fn start_with_covers(
+        db_path: PathBuf,
+        clock: Arc<dyn Clock>,
+        covers: Arc<CoverCache>,
+    ) -> std::io::Result<Arc<Self>> {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Shared::default());
         let thread_shared = shared.clone();
         let thread = std::thread::Builder::new()
             .name("2logit-db-reader".into())
-            .spawn(move || run(rx, db_path, clock, thread_shared))?;
+            .spawn(move || run(rx, db_path, (clock, covers), thread_shared))?;
         Ok(Arc::new(Self {
             tx: Mutex::new(Some(tx)),
             thread: Mutex::new(Some(thread)),
@@ -182,7 +196,12 @@ fn unavailable() -> Response {
     )
 }
 
-fn run(rx: Receiver<Job>, db_path: PathBuf, clock: Arc<dyn Clock>, shared: Arc<Shared>) {
+fn run(
+    rx: Receiver<Job>,
+    db_path: PathBuf,
+    (clock, covers): (Arc<dyn Clock>, Arc<CoverCache>),
+    shared: Arc<Shared>,
+) {
     let mut db: Option<ReadOnlyDatabase> = None;
     loop {
         // While a connection is open, wait at most IDLE_CLOSE for the next
@@ -223,7 +242,8 @@ fn run(rx: Receiver<Job>, db_path: PathBuf, clock: Arc<dyn Clock>, shared: Arc<S
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) =
                     Some((id, db.connection().get_interrupt_handle()));
-                let (response, interrupted) = guarded(|| answer(db, query, clock.as_ref()));
+                let (response, interrupted) =
+                    guarded(|| answer(db, query, clock.as_ref(), &covers));
                 *shared
                     .running
                     .lock()
@@ -256,7 +276,12 @@ fn guarded(f: impl FnOnce() -> (Response, bool)) -> (Response, bool) {
 }
 
 /// Answer one query; the flag says whether it was interrupted.
-fn answer(db: &ReadOnlyDatabase, query: DataQuery, clock: &dyn Clock) -> (Response, bool) {
+fn answer(
+    db: &ReadOnlyDatabase,
+    query: DataQuery,
+    clock: &dyn Clock,
+    covers: &CoverCache,
+) -> (Response, bool) {
     let conn = db.connection();
     let result = match query {
         DataQuery::DbInfo => queries::db_info(conn, db.path()).map(Response::DbInfo),
@@ -294,6 +319,9 @@ fn answer(db: &ReadOnlyDatabase, query: DataQuery, clock: &dyn Clock) -> (Respon
         }
         DataQuery::MediaViewsDaily(q) => {
             media_queries::media_views_daily(conn, &q).map(Response::MediaViewsDaily)
+        }
+        DataQuery::SongCovers(q) => {
+            crate::media::covers::answer(conn, &q, covers).map(Response::SongCovers)
         }
     };
     match result {

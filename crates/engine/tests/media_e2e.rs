@@ -72,7 +72,8 @@ async fn media_status_settings_and_views_over_ipc() {
             media_controls: true,
             local_players: true,
             mpc_web: false,
-            mpc_web_port: 13579
+            mpc_web_port: 13579,
+            song_covers: Some(true),
         }
     );
 
@@ -279,6 +280,93 @@ async fn no_media_provider_without_a_backend() {
     let s = client.media_status().await.unwrap();
     assert!(!s.running && !s.media_controls_active);
     assert_eq!(client.status().await.unwrap().provider_count, 0);
+    client.shutdown().await.unwrap();
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn media_controls_that_fail_at_start_are_tried_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pipe_name = format!(r"\\.\pipe\2LogIt.test.media-retry.{}", std::process::id());
+    let fake = FakeSessions::new();
+    // Windows does not answer the first time (seen right after sign-in).
+    fake.fail_start("Windows media controls did not answer");
+    let engine = Engine::start(EngineOptions {
+        paths: AppPaths::under_root(tmp.path()),
+        pipe_name: pipe_name.clone(),
+        settings: EngineSettings {
+            media_backend: Some(MediaBackend::Fake(fake.clone())),
+            ..EngineSettings::without_tracking()
+        },
+    })
+    .unwrap();
+    let mut client = Client::connect(&pipe_name).await.unwrap();
+    wait_for(&mut client, "the start error", |s| {
+        s.media_controls_error.is_some() && !s.media_controls_active
+    })
+    .await;
+    // Tried again after 2 s, without any setting change.
+    for _ in 0..200 {
+        if client.media_status().await.unwrap().media_controls_active {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let s = client.media_status().await.unwrap();
+    assert!(
+        s.media_controls_active && s.media_controls_error.is_none(),
+        "{s:?}"
+    );
+    // Sessions that were already there are read once it listens.
+    fake.set(vec![clip(PlayStatus::Playing)]);
+    wait_for(&mut client, "the clip", |s| s.now_playing.len() == 1).await;
+    client.shutdown().await.unwrap();
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_session_listed_late_or_subscribed_late_is_still_seen_and_the_looks_stop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pipe_name = format!(r"\\.\pipe\2LogIt.test.media-late.{}", std::process::id());
+    let fake = FakeSessions::new();
+    let engine = Engine::start(EngineOptions {
+        paths: AppPaths::under_root(tmp.path()),
+        pipe_name: pipe_name.clone(),
+        settings: EngineSettings {
+            media_backend: Some(MediaBackend::Fake(fake.clone())),
+            ..EngineSettings::without_tracking()
+        },
+    })
+    .unwrap();
+    let mut client = Client::connect(&pipe_name).await.unwrap();
+    wait_for(&mut client, "listening", |s| s.media_controls_active).await;
+    // Announced, but listed only on the second look (the +1 s follow-up).
+    fake.unlisted_for(1, 1);
+    fake.set(vec![clip(PlayStatus::Playing)]);
+    let started = std::time::Instant::now();
+    for _ in 0..100 {
+        if client.media_status().await.unwrap().now_playing.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(client.media_status().await.unwrap().now_playing.len(), 1);
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "seen at the follow-up look"
+    );
+    // A second session whose subscription fails once: the retry finds it.
+    let mut other = clip(PlayStatus::Playing);
+    other.id = 2;
+    other.media.title = "Other Clip".into();
+    fake.subscription_fails(2, 1);
+    fake.set(vec![clip(PlayStatus::Playing), other]);
+    wait_for(&mut client, "both sessions", |s| s.now_playing.len() == 2).await;
+    // The follow-ups end by themselves: no more looks without news.
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    let looks = fake.looks();
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert_eq!(fake.looks(), looks, "no timer left once idle");
     client.shutdown().await.unwrap();
     engine.shutdown().await;
 }

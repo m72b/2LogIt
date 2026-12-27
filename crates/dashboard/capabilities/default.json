@@ -42,6 +42,7 @@
     "allow-get-media-settings",
     "allow-set-media-settings",
     "allow-media-status",
+    "allow-song-cover",
     "allow-list-media-servers",
     "allow-add-media-server",
     "allow-remove-media-server",

@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 use crate::meta::AppMeta;
 use crate::migrations;
 
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Page cache of the read-only connection (KiB), kept small: it only
 /// serves the occasional dashboard query.
 const READER_CACHE_KIB: i64 = 1024;
@@ -185,6 +185,7 @@ mod tests {
                 "file_imports",
                 "game_candidates",
                 "game_executables",
+                "generic_cover_images",
                 "import_hidden",
                 "media_server_secrets",
                 "media_servers",
@@ -194,6 +195,7 @@ mod tests {
                 "music_service_secrets",
                 "music_services",
                 "music_track_lengths",
+                "song_covers",
                 "sources",
                 "span_corrections",
                 "span_tags",

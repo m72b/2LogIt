@@ -112,6 +112,22 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### App icon (2026-12-28)
+
+* `crates/dashboard/ui/icon.svg` is the master: "2L" in Roboto Bold outlines with one yellow-orange-red gradient on a transparent background. `icons/icon.ico` (16 to 256 px) and `icons/icon.png` are rendered from it. The sidebar uses the SVG. Every Calendar export shows `wordmark.svg`, "2LogIt" in the same font and gradient.
+
+### Song covers (2026-12-28)
+
+See [adr/0005-media-tracking.md](adr/0005-media-tracking.md).
+
+* **From Windows.** After a song counts (30 s), the engine reads the cover its app shows in Windows' media controls: music only, one read per counted song, PNG/JPEG/WebP up to 512 KiB, checked against the session before and after. Covers are stored in `song_covers` (64 MiB cap, oldest first) with their album. Covers from the Spotify app stay in engine memory only (24 entries, 4 MiB, 24 h) and are never exported. `[media] song_covers` is on by default; switching it off deletes saved covers. Excluding a song, artist or app deletes theirs.
+* **Wrong-picture protection.** A picture kept for one song is refused for another unless both name the same album by the same artist. Browser pictures with transparency (Chrome's logo) are refused; other stand-in pictures are recognised after three artists across at least two albums, for 30 days.
+* **Online lookup** (`artwork.rs`). Ignores "feat." and remaster wording, retries when MusicBrainz is busy, falls back to Apple in the Calendar export, and refuses partial artist names. On 24 public titles Overview found 16 (13 before) and the export 20.
+* **Dashboard.** Overview shows saved covers without online artwork; Spotify covers are uncropped and credited. The Calendar export uses the owner's cover, then a picked release, the saved cover, and the online one.
+* **Media tracking fix.** After the list of players changes, the engine looks again at about 1 s and 5 s and retries failed subscriptions, so a player Windows lists late is no longer missed.
+* **Checks.** 527 workspace tests passed, 7 ignored; formatting and Clippy clean. Independently reviewed; the fixes from the last review were tested but not reviewed again. A live Chrome run gave two songs their own covers.
+* **Still open.** Not tested live: the final code, the real Spotify app, Edge, and the dashboard changes in the installed app. Firefox may report songs without an album; those count as video and get no cover. Spotify's web player cannot be told apart from other sites, so its covers are stored and can be exported. One live run recorded no songs; the media tracking fix covers the likely cause, but that is unproven. Installing this version updates the database, and 0.1.9 is not expected to open it afterwards, so back up first.
+
 ## Pending features
 
 2. Core activity data model: dashboard inspection UI (developer, against IPC protocol 2)

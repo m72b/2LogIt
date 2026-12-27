@@ -19,6 +19,7 @@ pub mod meta;
 pub mod migrations;
 pub mod music_services;
 pub mod queries;
+pub mod song_covers;
 pub mod spans;
 pub mod trakt;
 pub mod writer;

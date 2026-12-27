@@ -104,6 +104,33 @@ pub fn is_browser(app_key: &str) -> bool {
     BROWSERS.contains(&app_key)
 }
 
+/// The Spotify app (installer, Microsoft Store package or anything else
+/// whose application key names Spotify; fail-closed). Its artwork is never
+/// written to disk (Spotify's terms). Spotify's web player in a browser
+/// cannot be told apart from other music sites.
+pub fn is_spotify(app_key: &str) -> bool {
+    app_key.to_lowercase().contains("spotify")
+}
+
+/// The release a music item plays under: the album as reported (cleaned),
+/// the album artist only if the app reported one, and the track's artist
+/// (both lowercase).
+pub fn release_of(item: &MediaItem) -> twologit_core::cover::CoverRelease {
+    let text = |k: MetaKey| match item.metadata.get(k) {
+        Some(twologit_core::MetaValue::Text(t)) if !t.trim().is_empty() => Some(t.clone()),
+        _ => None,
+    };
+    twologit_core::cover::CoverRelease {
+        album: text(MetaKey::Album),
+        album_artist: text(MetaKey::AlbumArtist).map(|a| a.to_lowercase()),
+        artist: item
+            .subject
+            .parent
+            .as_ref()
+            .map(|p| p.canonical_key.clone()),
+    }
+}
+
 fn is_music_app(app_key: &str) -> bool {
     MUSIC_APPS.iter().any(|m| app_key.starts_with(m))
 }

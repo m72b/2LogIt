@@ -190,6 +190,21 @@ struct Watch {
     idle_paused: bool,
     /// A command-line watch reached the item's known length.
     capped: bool,
+    /// Its song cover was asked for (once per watch).
+    cover_asked: bool,
+}
+
+/// A song cover the media thread should read now: the music item of
+/// media-controls session `session` counted and is playing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverRequest {
+    pub session: u64,
+    /// `music_track` key of the item.
+    pub key: String,
+    /// Its album as reported and the album's owner.
+    pub release: twologit_core::cover::CoverRelease,
+    /// Application key of the session.
+    pub app: String,
 }
 
 impl Watch {
@@ -248,6 +263,8 @@ pub struct MediaTracker<O: MediaOs> {
     /// Last check that saw full screen while there was no input: an idle
     /// end is never backdated before it.
     fullscreen_seen: Option<UtcMillis>,
+    /// Song covers to read (see [`MediaTracker::take_cover_requests`]).
+    cover_requests: Vec<CoverRequest>,
 }
 
 impl<O: MediaOs> MediaTracker<O> {
@@ -284,6 +301,50 @@ impl<O: MediaOs> MediaTracker<O> {
             idle_threshold_ms: i64::from(twologit_core::config::DEFAULT_IDLE_THRESHOLD_SECS) * 1000,
             idle_check_at: None,
             fullscreen_seen: None,
+            cover_requests: Vec::new(),
+        }
+    }
+
+    /// Song covers to read now. One request per watch: a music item of a
+    /// media-controls session that counted (30 s) and still plays, while
+    /// song covers and the media controls are on. Excluded apps have no
+    /// watches, so they never ask.
+    pub fn take_cover_requests(&mut self) -> Vec<CoverRequest> {
+        std::mem::take(&mut self.cover_requests)
+    }
+
+    fn collect_cover_requests(&mut self) {
+        if !(self.settings.song_covers && self.settings.media_controls) || self.suspended {
+            return;
+        }
+        for (id, w) in self.watches.iter_mut() {
+            let TrackId::Session(session) = *id else {
+                continue;
+            };
+            let playing_now = self
+                .sessions
+                .get(&session)
+                .is_some_and(|s| s.status == PlayStatus::Playing);
+            if w.cover_asked
+                || !w.counted
+                || w.seg_start.is_none()
+                || !playing_now
+                || w.item.media_type != MediaType::Music
+                || w.item.subject.kind != SubjectKind::MusicTrack
+            {
+                continue;
+            }
+            let Some(app) = w.app.clone() else { continue };
+            if self.excluded.contains(&app) {
+                continue;
+            }
+            w.cover_asked = true;
+            self.cover_requests.push(CoverRequest {
+                session,
+                key: w.item.subject.canonical_key.clone(),
+                release: classify::release_of(&w.item),
+                app,
+            });
         }
     }
 
@@ -443,6 +504,9 @@ impl<O: MediaOs> MediaTracker<O> {
         let web_changed = settings.mpc_web != self.settings.mpc_web
             || settings.mpc_web_port != self.settings.mpc_web_port;
         self.settings = settings;
+        if !settings.song_covers {
+            self.cover_requests.clear();
+        }
         if web_changed {
             self.mpc_reachable = None;
             self.mpc_poll_at = None;
@@ -530,6 +594,7 @@ impl<O: MediaOs> MediaTracker<O> {
         self.count_due(now);
         self.retry_blocked(now);
         self.schedule_idle_check(now);
+        self.collect_cover_requests();
         self.publish();
     }
 
@@ -814,6 +879,7 @@ impl<O: MediaOs> MediaTracker<O> {
                 last_end: 0,
                 idle_paused: false,
                 capped: false,
+                cover_asked: false,
             });
             w.detection = d.detection;
             w.confidence = d.confidence;
@@ -835,6 +901,7 @@ impl<O: MediaOs> MediaTracker<O> {
         }
         self.count_due(now);
         self.retry_blocked(now);
+        self.collect_cover_requests();
         self.publish();
     }
 

@@ -408,6 +408,16 @@ export function settings(container, technicalViews, openView) {
         toggle("local_players", "Local player tracking is on.", "Local player tracking is off."),
       ),
     );
+    // An engine without song covers sends no such field, so there is nothing to switch.
+    if (typeof current.song_covers === "boolean") {
+      parts.push(mediaToggle(
+        "media-song-covers-switch",
+        "Save song covers",
+        "Keeps the cover your music apps show in Windows, for songs played on this PC. Covers stay on this PC. Spotify covers are only kept in memory for up to a day and are left out of exported images. Turning this off deletes saved covers.",
+        current.song_covers,
+        toggle("song_covers", "Song covers are on.", "Song covers are off and saved covers were deleted."),
+      ));
+    }
 
     const port = el("input", {
       type: "number",

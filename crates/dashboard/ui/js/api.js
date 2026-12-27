@@ -47,6 +47,11 @@ export const api = {
   mediaSettings: () => invoke("get_media_settings"),
   setMediaSettings: (settings) => invoke("set_media_settings", { settings }),
   mediaStatus: () => invoke("media_status"),
+  // Song cover of one music_track subject (protocol 10): null, or
+  // {mime, data_uri, source: "windows" | "spotify", exportable}. Use
+  // data_uri as an <img> src. exportable is false for Spotify covers:
+  // show them, never put them in an export or a saved file.
+  songCover: (subjectId) => invoke("song_cover", { subjectId }),
   // media servers (protocol 6). Records never contain tokens or passwords.
   mediaServers: () => invoke("list_media_servers"),
   addMediaServer: (kind, baseUrl, displayName) =>

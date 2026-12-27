@@ -4,6 +4,7 @@
 
 pub mod activity;
 pub mod config;
+pub mod cover;
 pub mod error;
 pub mod logging;
 pub mod media_name;

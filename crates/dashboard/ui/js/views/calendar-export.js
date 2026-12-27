@@ -24,12 +24,31 @@ const highlightKey = (id, item) => id === "album" ? albumKey(item)
 const placeholders = { song: "Track", artist: "Artist", album: "Album", game: "Game" };
 const artistPhotoKey = (item) => JSON.stringify(["artist-photo", normalize(item.name)]);
 
+// `covers` is a layered store: picked (a release the user chose), local (exportable
+// covers kept by 2LogIt) and online (fetched on request). get() answers in that order.
+function layeredCovers() {
+  const picked = new Map();
+  const local = new Map();
+  const online = new Map();
+  return {
+    picked, local, online,
+    get: (key) => picked.get(key) || local.get(key) || online.get(key),
+  };
+}
+
 function coverFor(covers, custom, id, item, inRanking = false) {
   if (id === "artist" && inRanking) return covers.get(artistPhotoKey(item));
   const key = highlightKey(id, item);
-  const album = id === "song" && item.cover ? albumCover(covers, custom, item.cover) : null;
-  const photo = id === "artist" ? covers.get(artistPhotoKey(item)) : null;
-  return custom.get(key) || album || covers.get(key) || photo;
+  const keys = [key];
+  if (id === "song" && item.cover) keys.push(albumKey(item.cover));
+  if (id === "artist") keys.push(artistPhotoKey(item));
+  // The user's own cover beats a picked release, which beats a local cover, which beats an online one.
+  for (const tier of [custom, covers.picked, covers.local, covers.online]) {
+    for (const candidate of keys) {
+      const found = tier.get(candidate);
+      if (found) return found;
+    }
+  }
 }
 
 function albumCover(covers, custom, album) {
@@ -44,20 +63,34 @@ function playedTime(ms) {
   return (hours ? hours + "h " : "") + minutes % 60 + "m played";
 }
 
+// Track subject ids behind a ranked item, most played first. They only locate local
+// covers; they never change how anything is ranked.
+function trackTime(tracks, group) {
+  const id = group.span.effective_subject_id;
+  if (id == null || group.span.effective_subject_kind !== "music_track") return;
+  tracks.set(id, (tracks.get(id) || 0) + (group.duration || 0));
+}
+
+function sortedTrackIds(tracks) {
+  return [...tracks].sort((a, b) => b[1] - a[1]).map(([id]) => id);
+}
+
 function rank(groups, identity) {
   const entries = new Map();
   for (const group of groups) {
     const item = identity(group.span, group);
     if (!item?.name) continue;
     const key = JSON.stringify([normalize(item.name), normalize(item.artist || ""), item.subjectId ?? null]);
-    if (!entries.has(key)) entries.set(key, { ...item, intervals: [] });
+    if (!entries.has(key)) entries.set(key, { ...item, intervals: [], tracks: new Map() });
     const entry = entries.get(key);
     entry.cover ||= item.cover;
     entry.fromGameLobby ||= item.fromGameLobby;
     entry.intervals.push(...group.intervals);
+    trackTime(entry.tracks, group);
   }
-  return [...entries.values()].map(({ intervals, ...item }) => ({
+  return [...entries.values()].map(({ intervals, tracks, ...item }) => ({
     ...item,
+    trackIds: sortedTrackIds(tracks),
     duration: mergeIntervals(intervals).reduce((total, [start, end]) => total + end - start, 0),
   })).sort((a, b) => b.duration - a.duration || a.name.localeCompare(b.name));
 }
@@ -84,6 +117,15 @@ export function calendarHighlights(spans, start, end) {
     artist: span.track_album_artist?.trim() || span.artist,
   });
   const albums = rank(songs, albumOf);
+  const albumTracks = new Map();
+  for (const group of songs) {
+    const album = albumOf(group.span);
+    if (!album.name) continue;
+    const key = albumKey({ name: album.name, artist: album.artist });
+    if (!albumTracks.has(key)) albumTracks.set(key, new Map());
+    trackTime(albumTracks.get(key), group);
+  }
+  for (const [key, tracks] of albumTracks) albumTracks.set(key, sortedTrackIds(tracks));
   const coverOf = (span) => {
     const album = albumOf(span);
     return album.name && album.artist ? album : null;
@@ -101,6 +143,7 @@ export function calendarHighlights(spans, start, end) {
     album: albums[0],
     game: top.game[0],
     albums: albums.slice(0, 25),
+    albumTracks,
     top,
   };
 }
@@ -121,6 +164,11 @@ function artworkTile(ctx, image, label, x, y, tileWidth, tileHeight = tileWidth)
     ctx.fillText(label, x + tileWidth / 2, y + tileHeight / 2);
   }
 }
+
+// "2LogIt" in the style of the app icon, drawn in every export.
+const logo = new Image();
+logo.src = "wordmark.svg";
+const logoReady = logo.decode().catch(() => {});
 
 function text(ctx, value, x, y, size, color, bold = false, max = Infinity) {
   ctx.font = (bold ? "600 " : "") + size + "px Inter, Segoe UI, sans-serif";
@@ -218,9 +266,12 @@ function paint(canvas, { mode, title, cells, offset, size }, highlights, ranking
   ctx.scale(scale, scale);
   ctx.fillStyle = amber;
   ctx.fillRect(margin, 52, 28, 4);
-  text(ctx, mode + " in activity", margin, 70, 45, ink, true, inside - 160);
+  text(ctx, mode + " in activity", margin, 70, 45, ink, true, inside - 220);
   text(ctx, title, margin, 126, 24, muted);
-  text(ctx, "2LogIt", width - 189, 80, 31, amber, true, 130);
+  if (logo.naturalWidth) {
+    const logoWidth = 176;
+    ctx.drawImage(logo, width - margin - logoWidth, 74, logoWidth, logoWidth * logo.naturalHeight / logo.naturalWidth);
+  }
   let y = chart(ctx, mode, cells, offset, 164, colors, inside) + 20;
   text(ctx, "Less", margin, y, 17, muted);
   colors.forEach((color, i) => {
@@ -331,13 +382,21 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
   const progress = el("p", { class: "muted", role: "status" });
   const message = el("p", { class: "muted", role: "status" });
   const canvas = el("canvas", { role: "img", "aria-label": "Calendar export preview for " + title });
-  const covers = new Map();
+  const covers = layeredCovers();
   const picked = new Set();
   const picker = musicBrainzPicker((key, image) => {
     picked.add(key);
-    covers.set(key, image);
+    covers.picked.set(key, image);
     redraw();
   });
+  // Local song covers: only exportable ones are ever kept here. A cover that is not
+  // exportable (Spotify) is treated as absent, so it can never reach the canvas.
+  const localTried = new Set();
+  const localById = new Map();
+  const pendingLocal = new Set();
+  const localQueue = [];
+  let localRunning = 0;
+  let localUnavailable = false;
   const custom = customCoverPicker(() => {
     if (dialog.open) redraw();
   });
@@ -361,6 +420,7 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
   container.append(dialog);
   dialog.showModal();
   redraw();
+  if (!logo.naturalWidth) logoReady.then(() => { if (dialog.open) redraw(); });
 
   function redraw() {
     const highlights = selected.filter(({ input }) => input.checked);
@@ -399,21 +459,111 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
       const key = highlightKey(id, item);
       if (!localGames.has(key)) localGames.set(key, loadLocalGame(item));
     }
+    for (const { id, item, inRanking } of entries) {
+      // A song uses its own track's cover whatever album it was captured under;
+      // an album only accepts a cover captured under that album's title.
+      if (id === "song") {
+        requestLocal(highlightKey(id, item), item.trackIds);
+        if (item.cover) requestAlbumLocal(item.cover);
+      } else if (id === "album") requestAlbumLocal(item);
+      else if (id === "artist" && !inRanking && item.cover) requestAlbumLocal(item.cover);
+    }
+    if (grid.checked) ranks.albums.forEach(requestAlbumLocal);
     paint(canvas, { mode, title, cells, offset: start.getDay(), size: size.value },
       highlights, activeRankings, grid.checked ? ranks.albums : [], covers, custom.images);
   }
 
+  function requestAlbumLocal(album) {
+    const key = albumKey(album);
+    requestLocal(key, ranks.albumTracks.get(key), album.name);
+  }
+
+  // albumName is set for album covers: the cover must have been captured under that title.
+  function requestLocal(key, ids, albumName = null) {
+    if (localUnavailable || !ids?.length || localTried.has(key) || custom.images.get(key)) return;
+    localTried.add(key);
+    const job = new Promise((resolve) => localQueue.push({ key, ids, albumName, resolve }));
+    pendingLocal.add(job);
+    job.then(() => pendingLocal.delete(job));
+    pumpLocal();
+  }
+
+  function pumpLocal() {
+    while (localRunning < 3 && localQueue.length) {
+      const job = localQueue.shift();
+      localRunning++;
+      findLocal(job).catch(() => {}).finally(() => {
+        localRunning--;
+        job.resolve();
+        pumpLocal();
+      });
+    }
+  }
+
+  async function findLocal({ key, ids, albumName }) {
+    let failed = false;
+    for (const id of ids.slice(0, 5)) {
+      if (!dialog.open || localUnavailable) return;
+      if (!localById.has(id)) localById.set(id, localImage(id));
+      const found = await localById.get(id);
+      if (!dialog.open) return;
+      if (found?.failed) {
+        failed = true;
+        continue;
+      }
+      if (!found) continue;
+      if (albumName !== null) {
+        const wanted = normalize(albumName);
+        if (!wanted || !found.album || normalize(found.album) !== wanted) continue;
+      }
+      covers.local.set(key, found.image);
+      redraw();
+      return;
+    }
+    // A transient failure may be retried by a later redraw.
+    if (failed) localTried.delete(key);
+  }
+
+  const unsupportedCodes = ["engine_not_running", "engine_not_found", "protocol_mismatch", "untrusted_engine"];
+  let localFailures = 0;
+
+  async function localImage(id) {
+    let cover;
+    try {
+      cover = await api.songCover(id);
+      localFailures = 0;
+    } catch (error) {
+      localById.delete(id); // Failures are never cached as "no cover".
+      // No code at all is what an engine or dashboard without the command gives; stop asking.
+      // Anything else (busy, timeout) may pass, so only give up after repeated failures.
+      if (!error?.code || unsupportedCodes.includes(error.code) || ++localFailures >= 3) localUnavailable = true;
+      return { failed: true };
+    }
+    if (cover?.exportable !== true || !cover.data_uri?.startsWith("data:image/") || !dialog.open) return null;
+    try {
+      const image = new Image();
+      image.src = cover.data_uri;
+      await image.decode();
+      return { image, album: typeof cover.album === "string" ? cover.album : "" };
+    } catch {
+      return null;
+    }
+  }
   function rankingEntries(activeRankings) {
     return activeRankings.flatMap(({ id, items, input }) => items.map((item) => ({ id, item, input, inRanking: true })));
   }
 
-  async function remember(key, url) {
+  async function remember(key, url, saved = false) {
     if (!url || !dialog.open) return;
     const image = new Image();
     image.src = url;
     await image.decode();
-    if (picked.has(key)) return covers.get(key);
-    covers.set(key, image);
+    if (picked.has(key)) return covers.picked.get(key);
+    // A release the user saved earlier outranks local and online covers.
+    if (saved && dialog.open) {
+      picked.add(key);
+      covers.picked.set(key, image);
+    } else covers.online.set(key, image);
     if (dialog.open) redraw();
     return image;
   }
@@ -433,10 +583,10 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
     if (!album || !dialog.open) return;
     const key = albumKey(album);
     const cover = albumCover(covers, custom.images, album);
-    if (cover) return cover;
     const releaseId = savedRelease(key);
-    if (!releaseId && !album.artist) return;
-    return remember(key, await api.calendarAlbumCover(album.name, album.artist || "", null, releaseId));
+    if (cover && !(releaseId && !custom.images.get(key) && !covers.picked.get(key))) return cover;
+    if (!releaseId && !album.artist) return cover;
+    return (await remember(key, await api.calendarAlbumCover(album.name, album.artist || "", null, releaseId), !!releaseId)) || cover;
   }
 
   async function highlightImage(id, item, input, inRanking) {
@@ -445,8 +595,10 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
     if (id === "game") await localGames.get(key);
     const releaseId = inRanking && id === "artist" ? null : savedRelease(key);
     const cover = id === "artist" && releaseId ? covers.get(key) : coverFor(covers, custom.images, id, item, inRanking);
-    if (cover || !dialog.open || !input.checked) return cover;
-    if (releaseId) return remember(key, await api.calendarAlbumCover(null, "", null, releaseId));
+    const overridable = releaseId && !custom.images.get(key) && !covers.picked.get(key);
+    if ((cover && !overridable) || !dialog.open || !input.checked) return cover;
+    if (releaseId) return (await remember(key, await api.calendarAlbumCover(null, "", null, releaseId), true)) || cover;
+    if (cover) return cover;
     if (id === "artist") return remember(artistPhotoKey(item), await api.calendarHighlightArt(id, item.name));
     if (id !== "song") return remember(key, await api.calendarHighlightArt(id, item.name));
     const album = await albumImage(item.cover);
@@ -459,39 +611,44 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
   async function loadArtwork() {
     load.disabled = true;
     save.disabled = true;
-    await custom.ready();
-    const jobs = selected.filter(({ input }) => input.checked);
-    jobs.push(...rankingEntries(rankings.filter(({ input }) => input.checked)));
-    if (grid.checked) jobs.push(...ranks.albums.map((item) => ({ id: "album", item, input: grid })));
-    let found = 0;
-    let finished = 0;
-    const attempts = new Map();
-    for (const { id, item, input, inRanking } of jobs) {
-      if (!dialog.open) break;
-      finished++;
-      if (!input.checked) continue;
-      progress.textContent = "Checking " + finished + " of " + jobs.length + " artworks…";
-      try {
-        const key = id === "artist" && (inRanking || !savedRelease(highlightKey(id, item)))
-          ? artistPhotoKey(item) : highlightKey(id, item);
-        if (!attempts.has(key)) attempts.set(key, highlightImage(id, item, input, inRanking));
-        const image = await attempts.get(key);
-        const fallback = !image && id === "artist" && !inRanking && input.checked && await albumImage(item.cover);
-        if (image || fallback) found++;
-      } catch {
-        // Leave the labeled tile when the catalog has no usable image.
+    try {
+      await Promise.all([custom.ready(), ...pendingLocal]);
+      if (!dialog.open) return;
+      const jobs = selected.filter(({ input }) => input.checked);
+      jobs.push(...rankingEntries(rankings.filter(({ input }) => input.checked)));
+      if (grid.checked) jobs.push(...ranks.albums.map((item) => ({ id: "album", item, input: grid })));
+      let found = 0;
+      let finished = 0;
+      const attempts = new Map();
+      for (const { id, item, input, inRanking } of jobs) {
+        if (!dialog.open) break;
+        finished++;
+        if (!input.checked) continue;
+        progress.textContent = "Checking " + finished + " of " + jobs.length + " artworks…";
+        try {
+          const key = id === "artist" && (inRanking || !savedRelease(highlightKey(id, item)))
+            ? artistPhotoKey(item) : highlightKey(id, item);
+          if (!attempts.has(key)) attempts.set(key, highlightImage(id, item, input, inRanking));
+          const image = await attempts.get(key);
+          const fallback = !image && id === "artist" && !inRanking && input.checked && await albumImage(item.cover);
+          if (image || fallback) found++;
+        } catch {
+          // Leave the labeled tile when the catalog has no usable image.
+        }
       }
+      progress.textContent = found + " of " + jobs.length + " artwork slots filled.";
+    } catch (error) {
+      progress.textContent = describeError(error).text;
+    } finally {
+      load.disabled = false;
+      save.disabled = false;
     }
-    load.disabled = false;
-    save.disabled = false;
-    progress.textContent = found + " of " + jobs.length + " artwork slots filled.";
   }
-
   async function saveImage() {
     save.disabled = true;
     try {
       const games = [...selected, ...rankingEntries(rankings)].filter(({ id, input }) => id === "game" && input.checked);
-      await Promise.all([custom.ready(), ...games.map(({ item }) => localGames.get(highlightKey("game", item)))]);
+      await Promise.all([custom.ready(), logoReady, ...pendingLocal, ...games.map(({ item }) => localGames.get(highlightKey("game", item)))]);
       if (!dialog.open) return;
       const png = canvas.toDataURL("image/png").split(",")[1];
       const suffix = size.value === "auto" ? "" : "-" + size.value;

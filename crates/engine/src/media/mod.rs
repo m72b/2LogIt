@@ -15,13 +15,18 @@
 //!   ([`mpc_web`]).
 //! * The logic is in [`tracker`] (unit-tested with fakes), names in
 //!   [`classify`].
+//! * Song covers ([`covers`]): read once per counted music watch, on this
+//!   thread, within one bounded budget, after the tracker has handled the
+//!   event that made it count.
 
 pub mod classify;
 pub mod cmdline;
+pub mod covers;
 pub mod gsmtc;
 pub mod mpc_web;
 pub mod tracker;
 
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -38,6 +43,7 @@ use windows::Win32::UI::Shell::{
 };
 
 use crate::apps::{PlayerHooks, ProcId};
+use covers::{MediaCovers, ThumbRead};
 use tracker::{MediaOs, MediaTracker, SessionInfo, WebStatus};
 
 pub use tracker::RemoteSession;
@@ -52,8 +58,120 @@ const SETTLE: Duration = Duration::from_millis(150);
 /// How long a suspend waits for the media thread to end its spans.
 pub const SUSPEND_ACK_TIMEOUT: Duration = Duration::from_millis(300);
 
+/// What woke the media thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeReason {
+    /// The list of sessions changed (`SessionsChanged`,
+    /// `CurrentSessionChanged`): a new session may not be listed at once.
+    Sessions,
+    /// One session's play state or item changed.
+    Properties,
+}
+
 /// Wakes the media thread (called from WinRT pool threads).
-pub type Wake = Arc<dyn Fn() + Send + Sync>;
+pub type Wake = Arc<dyn Fn(WakeReason) + Send + Sync>;
+
+/// Extra looks after the session list changed: Windows may list a new
+/// session only a moment after announcing it. They end by themselves.
+pub const FOLLOW_UPS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(5)];
+/// Waits before trying again to subscribe to a listed session whose events
+/// could not be subscribed (or that had no identity); then it gives up until
+/// the next notification.
+pub const SUBSCRIBE_RETRIES: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+];
+
+/// When the media thread re-reads the sessions: after a notification (with
+/// a short settle delay), a few follow-ups after the list changed, and a
+/// backend's subscription retry. Nothing is pending once those have run, so
+/// an idle engine has no timer.
+#[derive(Debug, Default)]
+pub(crate) struct Refreshes {
+    settle: Option<Instant>,
+    follow_ups: Vec<Instant>,
+    retry: Option<Instant>,
+}
+
+impl Refreshes {
+    pub(crate) fn woken(&mut self, reason: WakeReason, now: Instant) {
+        self.settle.get_or_insert(now + SETTLE);
+        if reason == WakeReason::Sessions {
+            // Restarted, not added: a burst of notifications gives one set.
+            self.follow_ups = FOLLOW_UPS.iter().map(|d| now + *d).collect();
+        }
+    }
+
+    /// Re-read at once (start, resume).
+    pub(crate) fn now(&mut self, now: Instant) {
+        self.settle = Some(now);
+    }
+
+    /// The backend's next subscription retry, if any.
+    pub(crate) fn set_retry(&mut self, at: Option<Instant>) {
+        self.retry = at;
+    }
+
+    pub(crate) fn next(&self) -> Option<Instant> {
+        self.settle
+            .into_iter()
+            .chain(self.follow_ups.iter().copied())
+            .chain(self.retry)
+            .min()
+    }
+
+    /// Whether a re-read is due at `now`; consumes everything due.
+    pub(crate) fn take_due(&mut self, now: Instant) -> bool {
+        let mut due = false;
+        if self.settle.is_some_and(|at| at <= now) {
+            self.settle = None;
+            due = true;
+        }
+        let before = self.follow_ups.len();
+        self.follow_ups.retain(|at| *at > now);
+        due |= self.follow_ups.len() != before;
+        if self.retry.is_some_and(|at| at <= now) {
+            self.retry = None;
+            due = true;
+        }
+        due
+    }
+
+    /// Nothing more (suspend, media controls off, stop).
+    pub(crate) fn cancel(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Bounded retries for sessions that could not be subscribed.
+#[derive(Debug, Default, Clone)]
+pub struct Backoff {
+    tries: usize,
+    next: Option<Instant>,
+}
+
+impl Backoff {
+    /// A look found sessions it could not subscribe to.
+    pub fn failed(&mut self, now: Instant) {
+        self.next = SUBSCRIBE_RETRIES.get(self.tries).map(|d| now + *d);
+        self.tries += 1;
+    }
+
+    /// A look subscribed to everything listed.
+    pub fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+
+    /// A new notification: start the retries over.
+    pub fn restart(&mut self) {
+        self.tries = 0;
+    }
+
+    pub fn next(&self) -> Option<Instant> {
+        self.next
+    }
+}
 
 /// Where media-controls sessions come from.
 pub trait SessionBackend {
@@ -63,6 +181,20 @@ pub trait SessionBackend {
     fn sessions(&mut self) -> Vec<SessionInfo>;
     /// Stop listening. Idempotent.
     fn stop(&mut self);
+    /// When the backend wants another look (a subscription retry).
+    fn retry_at(&self) -> Option<Instant> {
+        None
+    }
+    /// Re-read one session now (waiting at most `timeout`); `None` if it is
+    /// gone or did not answer.
+    fn session_now(&mut self, _session: u64, _timeout: Duration) -> Option<SessionInfo> {
+        None
+    }
+    /// The bytes of one session's thumbnail, at most `max` bytes, waiting at
+    /// most `timeout` in total (song covers).
+    fn read_thumbnail(&mut self, _session: u64, _max: usize, _timeout: Duration) -> ThumbRead {
+        ThumbRead::Unavailable
+    }
 }
 
 /// Which media-controls backend the provider uses.
@@ -86,6 +218,26 @@ struct FakeInner {
     list: Vec<SessionInfo>,
     wake: Option<Wake>,
     fail: Option<String>,
+    thumbs: HashMap<u64, FakeThumb>,
+    thumb_reads: usize,
+    /// Session id -> looks it is still not listed in (Windows announcing a
+    /// session before listing it).
+    unlisted: HashMap<u64, usize>,
+    /// Session id -> looks its subscription still fails in.
+    unsubscribable: HashMap<u64, usize>,
+    backoff: Backoff,
+    looks: usize,
+}
+
+/// A test session's thumbnail.
+#[derive(Debug, Clone, Default)]
+pub struct FakeThumb {
+    pub bytes: Vec<u8>,
+    /// The read never answers (a hung app): it waits out its timeout.
+    pub hang: bool,
+    /// Sessions that replace the list while the image is read (the app
+    /// moved to the next track meanwhile).
+    pub then: Option<Vec<SessionInfo>>,
 }
 
 impl std::fmt::Debug for FakeSessions {
@@ -107,8 +259,29 @@ impl FakeSessions {
             inner.wake.clone()
         };
         if let Some(wake) = wake {
-            wake();
+            wake(WakeReason::Sessions);
         }
+    }
+
+    /// Session `id` is listed only from the `looks + 1`-th look on.
+    pub fn unlisted_for(&self, id: u64, looks: usize) {
+        self.lock().unlisted.insert(id, looks);
+    }
+
+    /// Subscribing to session `id` fails for the next `looks` looks (it is
+    /// not reported meanwhile and a retry is scheduled, like the real
+    /// backend).
+    pub fn subscription_fails(&self, id: u64, looks: usize) {
+        self.lock().unsubscribable.insert(id, looks);
+    }
+
+    /// How many times the sessions were read.
+    pub fn looks(&self) -> usize {
+        self.lock().looks
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FakeInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Make the next `start` fail with this message.
@@ -117,6 +290,33 @@ impl FakeSessions {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .fail = Some(message.to_owned());
+    }
+
+    /// Set (or with `None` remove) the thumbnail of session `id`.
+    pub fn set_thumbnail(&self, id: u64, thumb: Option<FakeThumb>) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        match thumb {
+            Some(t) => inner.thumbs.insert(id, t),
+            None => inner.thumbs.remove(&id),
+        };
+    }
+
+    /// The thumbnail session `id` hands out now (tests).
+    pub fn thumbnail(&self, id: u64) -> Option<Vec<u8>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .thumbs
+            .get(&id)
+            .map(|t| t.bytes.clone())
+    }
+
+    /// How many thumbnails were read so far.
+    pub fn thumbnail_reads(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .thumb_reads
     }
 }
 
@@ -133,12 +333,41 @@ impl SessionBackend for FakeBackend {
     }
 
     fn sessions(&mut self) -> Vec<SessionInfo> {
-        self.0
-            .inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .list
-            .clone()
+        let mut inner = self.0.lock();
+        inner.looks += 1;
+        let FakeInner {
+            list,
+            unlisted,
+            unsubscribable,
+            ..
+        } = &mut *inner;
+        let mut failed = false;
+        let out = list
+            .iter()
+            .filter(|s| {
+                if let Some(n) = unlisted.get_mut(&s.id).filter(|n| **n > 0) {
+                    *n -= 1;
+                    return false;
+                }
+                if let Some(n) = unsubscribable.get_mut(&s.id).filter(|n| **n > 0) {
+                    *n -= 1;
+                    failed = true;
+                    return false;
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        if failed {
+            inner.backoff.failed(Instant::now());
+        } else {
+            inner.backoff.succeeded();
+        }
+        out
+    }
+
+    fn retry_at(&self) -> Option<Instant> {
+        self.0.lock().backoff.next()
     }
 
     fn stop(&mut self) {
@@ -147,6 +376,41 @@ impl SessionBackend for FakeBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .wake = None;
+    }
+
+    fn session_now(&mut self, session: u64, _timeout: Duration) -> Option<SessionInfo> {
+        let inner = self.0.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.list.iter().find(|s| s.id == session).cloned()
+    }
+
+    fn read_thumbnail(&mut self, session: u64, max: usize, timeout: Duration) -> ThumbRead {
+        let thumb = {
+            let mut inner = self.0.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.thumb_reads += 1;
+            inner.thumbs.get(&session).cloned()
+        };
+        let Some(thumb) = thumb else {
+            return ThumbRead::Unavailable;
+        };
+        if thumb.hang {
+            std::thread::sleep(timeout);
+            return ThumbRead::TimedOut;
+        }
+        if let Some(list) = thumb.then {
+            // Like Windows: the list changes, then the app notifies.
+            let wake = {
+                let mut inner = self.0.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                inner.list = list;
+                inner.wake.clone()
+            };
+            if let Some(wake) = wake {
+                wake(WakeReason::Properties);
+            }
+        }
+        if thumb.bytes.len() > max {
+            return ThumbRead::TooLarge;
+        }
+        ThumbRead::Bytes(thumb.bytes)
     }
 }
 
@@ -196,7 +460,7 @@ impl MediaOs for WinMediaOs {
 /// What the media thread reacts to.
 enum MediaInput {
     /// A media-controls notification.
-    Wake,
+    Wake(WakeReason),
     PlayerStarted {
         exe_key: String,
         proc: ProcId,
@@ -327,6 +591,7 @@ pub struct MediaProvider {
     backend: MediaBackend,
     video_hook: Option<VideoHook>,
     init: MediaInit,
+    covers: Option<MediaCovers>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -355,8 +620,16 @@ impl MediaProvider {
                 excluded_apps: Vec::new(),
                 idle_threshold_secs: twologit_core::config::DEFAULT_IDLE_THRESHOLD_SECS,
             },
+            covers: None,
             thread: None,
         }
+    }
+
+    /// Read song covers and hand them to `covers` (without it, none are
+    /// read).
+    pub fn with_covers(mut self, covers: MediaCovers) -> Self {
+        self.covers = Some(covers);
+        self
     }
 
     /// Excluded apps and the idle threshold at start-up.
@@ -399,9 +672,10 @@ impl Provider for MediaProvider {
         let backend = self.backend.clone();
         let hook = self.video_hook.take();
         let init = self.init.clone();
+        let covers = self.covers.take();
         let thread = std::thread::Builder::new()
             .name("2logit-media".into())
-            .spawn(move || run(rx, control, settings, backend, (hook, init), ctx))
+            .spawn(move || run(rx, control, settings, backend, (hook, init, covers), ctx))
             .map_err(|e| twologit_core::Error::Provider {
                 id: PROVIDER_ID.into(),
                 message: format!("spawning the media thread: {e}"),
@@ -433,7 +707,20 @@ struct Backend {
     system: bool,
     winrt: bool,
     on: bool,
+    /// After a failed start: when to try again and how many tries were made
+    /// (Windows' media controls can be slow to answer right after sign-in).
+    retry: Option<(Instant, usize)>,
 }
+
+/// Waits before the next start attempt after a failure (then it gives up
+/// until the setting changes).
+const START_RETRIES: [Duration; 5] = [
+    Duration::from_secs(2),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(300),
+];
 
 impl Backend {
     /// Start or stop listening per the setting; returns whether the
@@ -443,6 +730,7 @@ impl Backend {
             return false;
         }
         if !wanted {
+            self.retry = None;
             self.inner.stop();
             self.on = false;
             t.set_backend_state(false, None);
@@ -457,6 +745,7 @@ impl Backend {
         match self.inner.start(wake.clone()) {
             Ok(()) => {
                 self.on = true;
+                self.retry = None;
                 t.set_backend_state(true, None);
                 tracing::info!("Windows media controls: listening");
                 true
@@ -464,6 +753,10 @@ impl Backend {
             Err(e) => {
                 tracing::warn!(error = %e, "Windows media controls are not available");
                 t.set_backend_state(false, Some(e));
+                let tries = self.retry.map_or(0, |(_, n)| n);
+                self.retry = START_RETRIES
+                    .get(tries)
+                    .map(|wait| (Instant::now() + *wait, tries + 1));
                 false
             }
         }
@@ -475,7 +768,7 @@ fn run(
     control: MediaControl,
     settings: MediaConfig,
     choice: MediaBackend,
-    (hook, init): (Option<VideoHook>, MediaInit),
+    (hook, init, mut covers): (Option<VideoHook>, MediaInit, Option<MediaCovers>),
     ctx: ProviderContext,
 ) {
     let mut tracker = MediaTracker::new(
@@ -498,34 +791,42 @@ fn run(
         system,
         winrt: false,
         on: false,
+        retry: None,
     };
     let wake: Wake = {
         let tx = control.tx.clone();
         let tx = Mutex::new(tx);
-        Arc::new(move || {
+        Arc::new(move |reason| {
             let _ = tx
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .send(MediaInput::Wake);
+                .send(MediaInput::Wake(reason));
         })
     };
     tracker.on_timer();
-    let mut refresh_at: Option<Instant> = None;
+    let mut refresh = Refreshes::default();
     if backend.apply(settings.media_controls, &wake, &mut tracker) {
-        refresh_at = Some(Instant::now());
+        refresh.now(Instant::now());
     }
     tracing::debug!("media tracking started");
     loop {
-        let refresh_in = refresh_at.map(|at| at.saturating_duration_since(Instant::now()));
+        let refresh_in = refresh
+            .next()
+            .map(|at| at.saturating_duration_since(Instant::now()));
         let timer_in = tracker.next_wake_in_ms().map(Duration::from_millis);
-        let timeout = [refresh_in, timer_in].into_iter().flatten().min();
+        let retry_in = backend
+            .retry
+            .map(|(at, _)| at.saturating_duration_since(Instant::now()));
+        let timeout = [refresh_in, timer_in, retry_in].into_iter().flatten().min();
         let input = match timeout {
             Some(t) => rx.recv_timeout(t),
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         match input {
-            Ok(MediaInput::Wake) => {
-                refresh_at.get_or_insert_with(|| Instant::now() + SETTLE);
+            Ok(MediaInput::Wake(reason)) => {
+                if backend.on {
+                    refresh.woken(reason, Instant::now());
+                }
             }
             Ok(MediaInput::PlayerStarted { exe_key, proc }) => {
                 tracker.player_started(&exe_key, proc);
@@ -533,9 +834,17 @@ fn run(
             Ok(MediaInput::PlayerExited { proc, at_ms }) => tracker.player_exited(proc, at_ms),
             Ok(MediaInput::Settings(s)) => {
                 let wanted = s.media_controls;
+                if !(s.song_covers && wanted) {
+                    if let Some(c) = covers.as_mut() {
+                        c.reset();
+                    }
+                }
                 tracker.set_settings(s);
                 if backend.apply(wanted, &wake, &mut tracker) {
-                    refresh_at = Some(Instant::now());
+                    refresh.now(Instant::now());
+                }
+                if !backend.on {
+                    refresh.cancel();
                 }
             }
             Ok(MediaInput::IdleThreshold(secs)) => tracker.set_idle_threshold(secs),
@@ -544,11 +853,12 @@ fn run(
             }
             Ok(MediaInput::Suspend { at_ms, done }) => {
                 tracker.suspend(at_ms);
+                refresh.cancel();
                 let _ = done.send(());
             }
             Ok(MediaInput::Resume { at_ms }) => {
                 tracker.resume(at_ms);
-                refresh_at = Some(Instant::now());
+                refresh.now(Instant::now());
             }
             Ok(MediaInput::Remote {
                 source,
@@ -559,14 +869,34 @@ fn run(
             Ok(MediaInput::Stop) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
-        if refresh_at.is_some_and(|at| at <= Instant::now()) {
-            refresh_at = None;
-            if backend.on {
-                let sessions = backend.inner.sessions();
-                tracker.sessions_changed(sessions);
+        if backend.retry.is_some_and(|(at, _)| at <= Instant::now()) {
+            let wanted = tracker.settings().media_controls;
+            if !wanted {
+                backend.retry = None;
+            } else if backend.apply(wanted, &wake, &mut tracker) {
+                tracing::info!("Windows media controls answered on a later try");
+                refresh.now(Instant::now());
             }
         }
+        // Always consumed, so nothing due stays pending while switched off.
+        let due = refresh.take_due(Instant::now());
+        if due && backend.on {
+            let sessions = backend.inner.sessions();
+            refresh.set_retry(backend.inner.retry_at());
+            if let Some(c) = covers.as_mut() {
+                let live: Vec<u64> = sessions.iter().map(|s| s.id).collect();
+                c.retain_sessions(&live);
+            }
+            tracker.sessions_changed(sessions);
+        }
         tracker.on_timer();
+        // Song covers last: the spans of this event are already queued.
+        let requests = tracker.take_cover_requests();
+        if !requests.is_empty() && backend.on {
+            if let Some(c) = covers.as_mut() {
+                c.process(backend.inner.as_mut(), requests);
+            }
+        }
     }
     backend.inner.stop();
     drop(backend.inner);

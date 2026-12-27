@@ -54,6 +54,14 @@ async function wallArtwork(item, allowOnline) {
       if (icon) return icon;
     }
   }
+  if (subjectKind === "music_track" && subjectId != null) {
+    // Local and free of network access, so it ignores the online-artwork switch.
+    // An older engine without the command, or any failure, falls through quietly.
+    try {
+      const cover = await api.songCover(subjectId);
+      if (cover?.data_uri?.startsWith("data:image/")) return { url: cover.data_uri, source: cover.source };
+    } catch {}
+  }
   if (!allowOnline()) return null;
   switch (subjectKind) {
     case "application": return api.artwork("app", name);
@@ -74,13 +82,23 @@ async function wallArtwork(item, allowOnline) {
 }
 
 function wallCard(title, item, allowOnline, modifier) {
-  const art = el("div", { class: "wall-art" }, el("span", { class: "wall-fallback", "aria-hidden": "true" }, item?.type === "Music" ? "♫" : item?.type === "Games" ? "⌘" : item?.type === "Shows & movies" ? "▶" : "▦"), el("span", { class: "wall-art-caption" }, item ? item.type : "2LogIt"));
+  const caption = el("span", { class: "wall-art-caption" }, item ? item.type : "2LogIt");
+  const art = el("div", { class: "wall-art" }, el("span", { class: "wall-fallback", "aria-hidden": "true" }, item?.type === "Music" ? "♫" : item?.type === "Games" ? "⌘" : item?.type === "Shows & movies" ? "▶" : "▦"), caption);
+  const meta = el("div", { class: "wall-meta" }, el("span", { class: "mono" }, item ? formatDuration(item.duration) : "—"), el("span", { class: "muted" }, item ? `${item.sessions} sessions` : "Your activity appears here"));
   if (item) {
-    wallArtwork(item, allowOnline).then((url) => {
+    wallArtwork(item, allowOnline).then((found) => {
+      const url = typeof found === "string" ? found : found?.url;
       if (!url?.startsWith("data:image/")) return;
+      const spotify = found?.source === "spotify";
       const image = el("img", { class: "wall-image", alt: "", loading: "lazy" });
       image.addEventListener("load", () => {
         art.classList.add("has-image");
+        if (spotify) {
+          // Spotify artwork is shown whole, with nothing laid over it and a credit beside it.
+          art.classList.add("wall-art-whole");
+          caption.remove();
+          meta.append(el("span", { class: "muted" }, item.type), el("span", { class: "wall-credit" }, "Cover from Spotify"));
+        }
         const card = art.closest(".wall-card");
         const ratio = image.naturalWidth / image.naturalHeight;
         if (card && Number.isFinite(ratio)) {
@@ -95,7 +113,7 @@ function wallCard(title, item, allowOnline, modifier) {
   return el("article", { class: `wall-card ${modifier || ""}` },
     art,
     el("div", { class: "wall-copy" }, el("p", { class: "eyebrow" }, title), el("h2", {}, item ? item.name : "Waiting for activity"),
-      el("div", { class: "wall-meta" }, el("span", { class: "mono" }, item ? formatDuration(item.duration) : "—"), el("span", { class: "muted" }, item ? `${item.sessions} sessions` : "Your activity appears here"))),
+      meta),
   );
 }
 

@@ -197,7 +197,41 @@ fn current_correction(conn: &Connection, span_id: i64) -> Result<Option<SpanCorr
 }
 
 /// Exclude a subject (all its spans) from totals, or include it again.
+/// Excluding also deletes the song covers it hides; both happen in one
+/// savepoint (all or nothing, also inside a caller's transaction).
 pub fn set_subject_excluded(
+    conn: &Connection,
+    subject_id: i64,
+    excluded: bool,
+    now: UtcMillis,
+) -> Result<()> {
+    // Outermost (no caller transaction): RELEASE commits, and a failed
+    // commit must not leave the transaction open.
+    let outermost = conn.is_autocommit();
+    conn.execute_batch("SAVEPOINT set_subject_excluded")?;
+    let undo = |conn: &Connection| {
+        let _ =
+            conn.execute_batch("ROLLBACK TO set_subject_excluded; RELEASE set_subject_excluded");
+        if outermost && !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+    };
+    match set_subject_excluded_inner(conn, subject_id, excluded, now) {
+        Ok(()) => match conn.execute_batch("RELEASE set_subject_excluded") {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                undo(conn);
+                Err(e.into())
+            }
+        },
+        Err(e) => {
+            undo(conn);
+            Err(e)
+        }
+    }
+}
+
+fn set_subject_excluded_inner(
     conn: &Connection,
     subject_id: i64,
     excluded: bool,
@@ -211,6 +245,11 @@ pub fn set_subject_excluded(
         return Err(Error::NotFound(format!(
             "subject {subject_id} does not exist"
         )));
+    }
+    if excluded {
+        // Song covers of an excluded track, artist or application go too
+        // (they are also never returned while excluded).
+        crate::song_covers::forget_excluded(conn, subject_id)?;
     }
     Ok(())
 }

@@ -225,6 +225,7 @@ impl EngineApi for FakeData {
                 rows: vec![],
                 truncated: false,
             }),
+            DataQuery::SongCovers(q) => song_covers_at_the_budget(&q.subject_ids),
         };
         Box::pin(async move { response })
     }
@@ -242,6 +243,39 @@ impl EngineApi for FakeData {
             }
         })
     }
+}
+
+/// The largest answer the engine may give: data URIs filling the whole
+/// response budget, spread over the maximum number of subjects.
+fn song_covers_at_the_budget(ids: &[i64]) -> Response {
+    use twologit_ipc::model::{
+        MAX_SONG_COVER_IDS, SONG_COVERS_RESPONSE_BUDGET, SongCover, SongCoverEntry,
+        SongCoverSource, SongCovers,
+    };
+    assert_eq!(ids.len(), MAX_SONG_COVER_IDS);
+    let each = SONG_COVERS_RESPONSE_BUDGET / ids.len();
+    let prefix = "data:image/jpeg;base64,";
+    let items = ids
+        .iter()
+        .map(|&subject_id| SongCoverEntry {
+            subject_id,
+            cover: Some(SongCover {
+                mime: "image/jpeg".into(),
+                data_uri: format!("{prefix}{}", "A".repeat(each - prefix.len())),
+                source: if subject_id % 2 == 0 {
+                    SongCoverSource::Spotify
+                } else {
+                    SongCoverSource::Windows
+                },
+                exportable: subject_id % 2 != 0,
+                album: Some("Album".into()),
+            }),
+        })
+        .collect();
+    Response::SongCovers(SongCovers {
+        items,
+        deferred: vec![],
+    })
 }
 
 fn unique_pipe() -> String {
@@ -323,6 +357,24 @@ async fn every_data_request_roundtrips() {
         c.gamelobby_cover_files("steam:620".into()).await.unwrap(),
         ["cover.png"]
     );
+    // Song covers (protocol 10): an answer filling the whole budget still
+    // fits into one frame.
+    let covers = c.song_covers((1..=8).collect()).await.unwrap();
+    assert_eq!(covers.items.len(), 8);
+    let total: usize = covers
+        .items
+        .iter()
+        .map(|e| e.cover.as_ref().unwrap().data_uri.len())
+        .sum();
+    assert!(total <= twologit_ipc::model::SONG_COVERS_RESPONSE_BUDGET);
+    assert!(
+        serde_json::to_vec(&Response::SongCovers(covers.clone()))
+            .unwrap()
+            .len()
+            < twologit_ipc::MAX_FRAME_LEN
+    );
+    let spotify = &covers.items[1].cover.as_ref().unwrap();
+    assert!(!spotify.exportable);
 
     // The connection stays usable after an error.
     c.ping().await.unwrap();

@@ -73,7 +73,8 @@ fn usage(problem: &str) -> ! {
          set-game-source engine|gamelobby|gl-status|gl-sync|gl-accept|media-status|\
          media-settings|set-media controls|players|mpc-web on|off|set-media-port <port>|\
          media-daily [days] [types]|media-sessions <id> [days]|import <path> [kind]|imports|\
-         import-status <id>|cancel-import <id>|remove-import <id>|import-accept <id>|views-daily [days]"
+         import-status <id>|cancel-import <id>|remove-import <id>|import-accept <id>|views-daily [days]|\
+         song-covers <search>"
     );
     std::process::exit(64);
 }
@@ -149,6 +150,32 @@ async fn run(command: &str, args: &[String]) -> Result<(), IpcError> {
                 ..SubjectQuery::default()
             };
             print_json(&client.subjects(&query).await?);
+        }
+        "song-covers" => {
+            // Song covers of the music tracks matching a search (protocol
+            // 10): [{key, subject_id, cover}] (cover with its data URI).
+            let search = args
+                .first()
+                .cloned()
+                .unwrap_or_else(|| usage("song-covers needs a search"));
+            let query = SubjectQuery {
+                kind: Some(twologit_ipc::model::SubjectKind::MusicTrack),
+                search: Some(search),
+                limit: 50,
+                ..SubjectQuery::default()
+            };
+            let subjects = client.subjects(&query).await?.items;
+            let mut out = Vec::new();
+            for chunk in subjects.chunks(1) {
+                let answer = client.song_covers(vec![chunk[0].id]).await?;
+                let cover = answer.items.into_iter().next().and_then(|e| e.cover);
+                out.push(serde_json::json!({
+                    "key": chunk[0].canonical_key,
+                    "subject_id": chunk[0].id,
+                    "cover": cover,
+                }));
+            }
+            print_json(&out);
         }
         "spans" => {
             let query = SpanQuery {

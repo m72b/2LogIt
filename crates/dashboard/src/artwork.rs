@@ -1,4 +1,8 @@
-use std::{collections::VecDeque, sync::Mutex, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
@@ -23,13 +27,26 @@ fn cached_artwork(key: &ArtworkKey) -> Option<String> {
         .find_map(|(candidate, data)| (candidate == key).then(|| data.clone()))
 }
 
+const CACHE_MAX_ENTRIES: usize = 64;
+const CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Drop the oldest entries until one more of `incoming` bytes fits both bounds.
+fn evict_for(cache: &mut VecDeque<(ArtworkKey, String)>, incoming: usize) {
+    let mut total: usize = cache.iter().map(|(_, data)| data.len()).sum();
+    while cache.len() >= CACHE_MAX_ENTRIES || total + incoming > CACHE_MAX_BYTES {
+        let Some((_, old)) = cache.pop_front() else {
+            break;
+        };
+        total -= old.len();
+    }
+}
+
 fn cache_artwork(key: ArtworkKey, data: String) -> String {
-    if let Ok(mut cache) = ARTWORK_CACHE.lock()
+    if data.len() <= CACHE_MAX_BYTES
+        && let Ok(mut cache) = ARTWORK_CACHE.lock()
         && !cache.iter().any(|(candidate, _)| candidate == &key)
     {
-        if cache.len() == 12 {
-            cache.pop_front();
-        }
+        evict_for(&mut cache, data.len());
         cache.push_back((key, data.clone()));
     }
     data
@@ -331,6 +348,220 @@ fn normalized(value: &str) -> String {
         .collect()
 }
 
+fn title_words(value: &str) -> Vec<String> {
+    value
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// True when every word is edition noise ("2015 Remaster", "Deluxe Edition")
+/// and at least one word is a real edition marker. Words that change the
+/// recording ("Live", "Karaoke", "Remix") are never in these lists.
+fn edition_only(words: &[String]) -> bool {
+    const ANCHORS: [&str; 11] = [
+        "remaster",
+        "remastered",
+        "remastering",
+        "deluxe",
+        "edition",
+        "expanded",
+        "anniversary",
+        "mono",
+        "stereo",
+        "version",
+        "bonus",
+    ];
+    const FILLER: [&str; 12] = [
+        "the", "original", "album", "single", "track", "digital", "explicit", "super", "special",
+        "limited", "complete", "and",
+    ];
+    words.iter().any(|w| ANCHORS.contains(&w.as_str()))
+        && words.iter().all(|w| {
+            ANCHORS.contains(&w.as_str())
+                || FILLER.contains(&w.as_str())
+                || w.starts_with(|c: char| c.is_ascii_digit())
+        })
+}
+
+fn is_feature_word(word: &str) -> bool {
+    matches!(word, "feat" | "ft" | "featuring")
+}
+
+/// Normalized credited names (whole and per credited artist) used to tell
+/// "(with Someone)" from "(With Me)".
+fn credited_names(artists: &[&str]) -> Vec<String> {
+    artists
+        .iter()
+        .flat_map(|artist| std::iter::once(normalized(artist)).chain(artist_parts(artist)))
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// True when `rest` is one credited artist or a list made only of them.
+fn names_credited(rest: &str, credited: &[String]) -> bool {
+    let whole = normalized(rest);
+    !whole.is_empty()
+        && (credited.contains(&whole)
+            || artist_parts(rest)
+                .iter()
+                .all(|part| credited.contains(part)))
+}
+
+fn removable_group(inner: &str, credited: &[String]) -> bool {
+    let words = title_words(inner);
+    match words.first().map(String::as_str) {
+        Some(word) if is_feature_word(word) => true,
+        Some("with") => {
+            let rest = inner.trim_start();
+            let rest = rest.get(4..).unwrap_or_default();
+            names_credited(rest, credited)
+        }
+        _ => edition_only(&words),
+    }
+}
+
+/// Remove credits and edition noise from a title, keeping words that identify
+/// a different recording. `credited` (see `credited_names`) lets "(with X)" and
+/// a bare "feat. X" go only when X really is a credited artist.
+fn clean_title(value: &str, credited: &[String]) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut stripped = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let close = match chars[i] {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            _ => None,
+        };
+        if let Some(close) = close
+            && let Some(len) = chars[i + 1..].iter().position(|&c| c == close)
+        {
+            let inner: String = chars[i + 1..i + 1 + len].iter().collect();
+            if removable_group(&inner, credited) {
+                i += len + 2;
+                stripped.push(' ');
+                continue;
+            }
+        }
+        stripped.push(chars[i]);
+        i += 1;
+    }
+    let text = stripped.replace(" – ", " - ").replace(" — ", " - ");
+    let mut kept = Vec::new();
+    for (index, segment) in text.split(" - ").enumerate() {
+        let words = title_words(segment);
+        if index > 0
+            && (edition_only(&words)
+                || words.first().is_some_and(|w| is_feature_word(w))
+                || matches!(words.as_slice(), [w] if w == "single" || w == "ep"))
+        {
+            continue;
+        }
+        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        let cut = tokens.iter().enumerate().position(|(position, word)| {
+            position > 0
+                && is_feature_word(&word.trim_end_matches('.').to_lowercase())
+                && names_credited(&tokens[position + 1..].join(" "), credited)
+        });
+        let segment = tokens[..cut.unwrap_or(tokens.len())].join(" ");
+        if !segment.is_empty() {
+            kept.push(segment);
+        }
+    }
+    kept.join(" - ")
+}
+
+/// Comparison key: letters and digits of the cleaned title. A title made only
+/// of removed words falls back to its own letters, never to an empty key.
+fn core_title(value: &str, credited: &[String]) -> String {
+    let core = normalized(&clean_title(value, credited));
+    if core.is_empty() {
+        normalized(value)
+    } else {
+        core
+    }
+}
+
+/// `Some(0)` for an exact match, `Some(1)` for one that differs only by credits
+/// or edition words, `None` otherwise.
+fn title_rank(candidate: &str, wanted: &str, credited: &[String]) -> Option<u8> {
+    let (exact_candidate, exact_wanted) = (normalized(candidate), normalized(wanted));
+    if exact_candidate.is_empty() || exact_wanted.is_empty() {
+        return None;
+    }
+    if exact_candidate == exact_wanted {
+        Some(0)
+    } else {
+        (core_title(candidate, credited) == core_title(wanted, credited)).then_some(1)
+    }
+}
+
+fn split_names(value: &str, separators: &[&str]) -> Vec<String> {
+    let mut text = value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    for separator in separators {
+        text = text.replace(separator, "\u{1}");
+    }
+    text.split('\u{1}')
+        .map(normalized)
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// Explicit credit markers: the names around them are separate artists.
+const CREDIT_MARKERS: [&str; 8] = [
+    " feat. ",
+    " feat ",
+    " ft. ",
+    " ft ",
+    " featuring ",
+    " with ",
+    " x ",
+    ";",
+];
+
+/// Every separator, including the ones that also occur inside a single name
+/// ("Earth, Wind & Fire", "Tyler, The Creator").
+fn artist_parts(value: &str) -> Vec<String> {
+    let mut separators = vec![" & ", " and ", " × ", " + ", ",", "،", "、"];
+    separators.extend(CREDIT_MARKERS);
+    split_names(value, &separators)
+}
+
+/// Equal artists, or one side is a credit-marker list (feat./ft./with/x/;)
+/// naming the other, or both are the same list of names. A fragment of a
+/// name never matches: "Earth" is not "Earth, Wind & Fire". Structured
+/// provider credits are compared one by one by the caller.
+fn artist_matches(candidate: &str, wanted: &str) -> bool {
+    let (full_candidate, full_wanted) = (normalized(candidate), normalized(wanted));
+    if full_candidate.is_empty() || full_wanted.is_empty() {
+        return false;
+    }
+    if full_candidate == full_wanted {
+        return true;
+    }
+    let (marked_candidate, marked_wanted) = (
+        split_names(candidate, &CREDIT_MARKERS),
+        split_names(wanted, &CREDIT_MARKERS),
+    );
+    if (marked_candidate.len() > 1 && marked_candidate.contains(&full_wanted))
+        || (marked_wanted.len() > 1 && marked_wanted.contains(&full_candidate))
+    {
+        return true;
+    }
+    let (mut candidates, mut wanteds) = (artist_parts(candidate), artist_parts(wanted));
+    candidates.sort();
+    candidates.dedup();
+    wanteds.sort();
+    wanteds.dedup();
+    candidates.len() > 1 && candidates == wanteds
+}
+
 async fn wikidata_artwork(
     client: &reqwest::Client,
     kind: &str,
@@ -451,7 +682,12 @@ pub async fn find_artwork(
     steam_id: Option<String>,
 ) -> Option<String> {
     let name = name.trim();
-    if !valid_artwork_name(name) {
+    if !valid_artwork_name(name)
+        || !matches!(
+            kind.as_str(),
+            "music" | "game" | "movie" | "show" | "app" | "website" | "artist"
+        )
+    {
         return None;
     }
     let artist = artist
@@ -469,10 +705,12 @@ pub async fn find_artwork(
         return Some(data);
     }
     let client = artwork_client()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
     let data = tokio::time::timeout(Duration::from_secs(10), async {
         match kind.as_str() {
             "music" => {
-                let url = apple_artwork(client, "song", name, Some(artist?), None).await?;
+                let url =
+                    apple_artwork(client, "song", name, Some(artist?), None, deadline).await?;
                 fetch_online_image(client, &url).await
             }
             "game" if steam_id.is_some() => {
@@ -490,7 +728,7 @@ pub async fn find_artwork(
                     "show" => "tvSeason",
                     _ => return None,
                 };
-                let url = apple_artwork(client, entity, title, None, Some(year)).await?;
+                let url = apple_artwork(client, entity, title, None, Some(year), deadline).await?;
                 fetch_online_image(client, &url).await
             }
             "app" | "website" | "artist" => {
@@ -545,6 +783,50 @@ async fn artwork_json(request: reqwest::RequestBuilder) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// How well an Apple result matches: `Some(0)` exact, `Some(1)` relaxed.
+/// Songs and albums use relaxed titles and credited-artist lists; films and
+/// shows keep their strict matching.
+fn apple_match_rank(
+    item: &Value,
+    entity: &str,
+    title: &str,
+    artist: Option<&str>,
+    year: Option<&str>,
+) -> Option<u8> {
+    match entity {
+        "song" | "album" => {
+            let key = if entity == "album" {
+                "collectionName"
+            } else {
+                "trackName"
+            };
+            let artist = artist?;
+            let name = item["artistName"].as_str()?;
+            let rank = title_rank(item[key].as_str()?, title, &credited_names(&[name, artist]))?;
+            artist_matches(name, artist).then_some(rank)
+        }
+        _ => {
+            let title_key = if entity == "tvSeason" {
+                "collectionName"
+            } else {
+                "trackName"
+            };
+            (item[title_key]
+                .as_str()
+                .is_some_and(|name| same_artwork_name(name, title))
+                && matches!(entity, "movie" | "tvSeason")
+                && year.is_some_and(|year| {
+                    item["releaseDate"]
+                        .as_str()
+                        .and_then(|date| date.split_once('-'))
+                        .is_some_and(|(release_year, _)| release_year == year)
+                }))
+            .then_some(0)
+        }
+    }
+}
+
+#[cfg(test)]
 fn apple_artwork_matches(
     item: &Value,
     entity: &str,
@@ -552,24 +834,134 @@ fn apple_artwork_matches(
     artist: Option<&str>,
     year: Option<&str>,
 ) -> bool {
-    let title_key = if entity == "tvSeason" {
-        "collectionName"
-    } else {
-        "trackName"
-    };
-    item[title_key]
-        .as_str()
-        .is_some_and(|name| same_artwork_name(name, title))
-        && match (entity, artist, year) {
-            ("song", Some(artist), _) => item["artistName"]
-                .as_str()
-                .is_some_and(|name| same_artwork_name(name, artist)),
-            ("movie" | "tvSeason", _, Some(year)) => item["releaseDate"]
-                .as_str()
-                .and_then(|date| date.split_once('-'))
-                .is_some_and(|(release_year, _)| release_year == year),
-            _ => false,
+    apple_match_rank(item, entity, title, artist, year).is_some()
+}
+
+/// Pick the best result (exact before relaxed, then Apple's order) and return
+/// its 600 px artwork address.
+fn select_apple_artwork(
+    response: &Value,
+    entity: &str,
+    title: &str,
+    artist: Option<&str>,
+    year: Option<&str>,
+) -> Option<String> {
+    let item = response["results"]
+        .as_array()?
+        .iter()
+        .filter_map(|item| Some((apple_match_rank(item, entity, title, artist, year)?, item)))
+        .min_by_key(|(rank, _)| *rank)?
+        .1;
+    Some(
+        item["artworkUrl100"]
+            .as_str()?
+            .replace("100x100bb", "600x600bb"),
+    )
+}
+
+const APPLE_BURST: usize = 5;
+const APPLE_WINDOW: Duration = Duration::from_secs(15);
+const APPLE_MAX_WAIT: Duration = Duration::from_secs(12);
+
+/// How long a new request must wait so that at most `burst` requests start in
+/// any `window` (5 per 15 s is Apple's roughly 20 per minute).
+fn throttle_delay(
+    history: &VecDeque<Instant>,
+    now: Instant,
+    burst: usize,
+    window: Duration,
+) -> Duration {
+    if history.len() < burst {
+        return Duration::ZERO;
+    }
+    (history[history.len() - burst] + window).saturating_duration_since(now)
+}
+
+/// Time the caller still needs after its wait: the request itself and the image.
+const APPLE_REQUEST_ALLOWANCE: Duration = Duration::from_secs(3);
+
+static APPLE_HISTORY: Mutex<VecDeque<Instant>> = Mutex::new(VecDeque::new());
+
+/// A reserved slot that is given back if the caller is cancelled while waiting.
+struct AppleSlot {
+    at: Instant,
+    used: bool,
+}
+
+impl Drop for AppleSlot {
+    fn drop(&mut self) {
+        if !self.used
+            && let Ok(mut history) = APPLE_HISTORY.lock()
+            && let Some(index) = history.iter().position(|start| *start == self.at)
+        {
+            history.remove(index);
         }
+    }
+}
+
+/// Whether a wait fits in the time the caller has left.
+fn wait_fits(wait: Duration, remaining: Duration) -> bool {
+    wait <= APPLE_MAX_WAIT && wait + APPLE_REQUEST_ALLOWANCE <= remaining
+}
+
+/// Reserve a slot in the shared Apple budget and wait for it. False, without
+/// reserving anything, when the wait would not leave the caller enough time.
+async fn apple_throttle(deadline: Instant) -> bool {
+    let now = Instant::now();
+    let (wait, mut slot) = {
+        let Ok(mut history) = APPLE_HISTORY.lock() else {
+            return false;
+        };
+        while history
+            .front()
+            .is_some_and(|start| now.saturating_duration_since(*start) > APPLE_WINDOW)
+        {
+            history.pop_front();
+        }
+        let wait = throttle_delay(&history, now, APPLE_BURST, APPLE_WINDOW);
+        if !wait_fits(wait, deadline.saturating_duration_since(now)) {
+            return false;
+        }
+        history.push_back(now + wait);
+        // Stale ones are pruned above; keep only what the burst check reads.
+        while history.len() > APPLE_BURST + 8 {
+            history.pop_front();
+        }
+        (
+            wait,
+            AppleSlot {
+                at: now + wait,
+                used: false,
+            },
+        )
+    };
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+    }
+    slot.used = true;
+    true
+}
+
+async fn apple_search(
+    client: &reqwest::Client,
+    entity: &str,
+    search: &str,
+    title: &str,
+    artist: Option<&str>,
+    year: Option<&str>,
+    deadline: Instant,
+) -> Option<String> {
+    let terms = artist.map_or_else(|| search.to_owned(), |artist| format!("{artist} {search}"));
+    if !apple_throttle(deadline).await {
+        return None;
+    }
+    let response = artwork_json(client.get("https://itunes.apple.com/search").query(&[
+        ("term", terms.as_str()),
+        ("entity", entity),
+        ("limit", "20"),
+    ]))
+    .await?;
+    select_apple_artwork(&response, entity, title, artist, year)
 }
 
 async fn apple_artwork(
@@ -578,23 +970,18 @@ async fn apple_artwork(
     title: &str,
     artist: Option<&str>,
     year: Option<&str>,
+    deadline: Instant,
 ) -> Option<String> {
-    let terms = artist.map_or_else(|| title.to_owned(), |artist| format!("{artist} {title}"));
-    let response = artwork_json(client.get("https://itunes.apple.com/search").query(&[
-        ("term", terms.as_str()),
-        ("entity", entity),
-        ("limit", "20"),
-    ]))
-    .await?;
-    let item = response["results"]
-        .as_array()?
-        .iter()
-        .find(|item| apple_artwork_matches(item, entity, title, artist, year))?;
-    Some(
-        item["artworkUrl100"]
-            .as_str()?
-            .replace("100x100bb", "600x600bb"),
-    )
+    if let Some(url) = apple_search(client, entity, title, title, artist, year, deadline).await {
+        return Some(url);
+    }
+    if matches!(entity, "song" | "album") {
+        let cleaned = clean_title(title, &credited_names(artist.as_slice()));
+        if !cleaned.is_empty() && !same_artwork_name(&cleaned, title) {
+            return apple_search(client, entity, &cleaned, title, artist, year, deadline).await;
+        }
+    }
+    None
 }
 
 fn approved_image_url(url: &str) -> Option<reqwest::Url> {
@@ -653,73 +1040,175 @@ pub async fn calendar_album_cover(
 ) -> Option<String> {
     let client = musicbrainz_client()?;
     if let Some(id) = release_id {
-        return musicbrainz_cover(&client, "release", &id).await;
+        let key = cover_key("calendar-release", id.trim(), None);
+        if let Some(data) = cached_artwork(&key) {
+            return Some(data);
+        }
+        let data = musicbrainz_cover(&client, "release", &id).await?;
+        return Some(cache_artwork(key, data));
     }
-    let (field, response_key, url, title) = if let Some(album) = album.as_deref() {
+    let is_album = album.is_some();
+    let title = album.as_deref().or(track.as_deref())?.trim();
+    let artist = artist.trim();
+    if title.is_empty() || artist.is_empty() || !valid_musicbrainz_terms(title, artist) {
+        return None;
+    }
+    let key = cover_key(
+        if is_album {
+            "calendar-album"
+        } else {
+            "calendar-track"
+        },
+        title,
+        Some(artist),
+    );
+    if let Some(data) = cached_artwork(&key) {
+        return Some(data);
+    }
+    let found = tokio::time::timeout(
+        MUSICBRAINZ_BUDGET,
+        musicbrainz_lookup(&client, is_album, title, artist),
+    )
+    .await
+    .ok()
+    .flatten();
+    let data = match found {
+        Some(data) => data,
+        None => {
+            let apple = artwork_client()?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let entity = if is_album { "album" } else { "song" };
+                let url = apple_artwork(apple, entity, title, Some(artist), None, deadline).await?;
+                fetch_online_image(apple, &url).await
+            })
+            .await
+            .ok()??
+        }
+    };
+    Some(cache_artwork(key, data))
+}
+
+fn cover_key(kind: &str, name: &str, artist: Option<&str>) -> ArtworkKey {
+    ArtworkKey::Online {
+        kind: kind.to_owned(),
+        name: name.to_owned(),
+        artist: artist.map(str::to_owned),
+        steam_id: None,
+    }
+}
+
+/// MusicBrainz entries whose title and credited artist match, exact titles first.
+fn musicbrainz_matches<'a>(
+    response: &'a Value,
+    response_key: &str,
+    title: &str,
+    artist: &str,
+) -> Vec<&'a Value> {
+    let mut ranked: Vec<(u8, &Value)> = response[response_key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let mut names = vec![artist];
+            names.extend(
+                entry["artist-credit"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|credit| credit["name"].as_str()),
+            );
+            let rank = title_rank(entry["title"].as_str()?, title, &credited_names(&names))?;
+            credits_match(entry, artist).then_some((rank, entry))
+        })
+        .collect();
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.into_iter().map(|(_, entry)| entry).collect()
+}
+
+fn credits_match(entry: &Value, wanted: &str) -> bool {
+    let Some(credits) = entry["artist-credit"].as_array() else {
+        return false;
+    };
+    let joined: String = credits
+        .iter()
+        .map(|credit| {
+            format!(
+                "{}{}",
+                credit["name"]
+                    .as_str()
+                    .or(credit["artist"]["name"].as_str())
+                    .unwrap_or_default(),
+                credit["joinphrase"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    artist_matches(&joined, wanted)
+        || credits.iter().any(|credit| {
+            [credit["name"].as_str(), credit["artist"]["name"].as_str()]
+                .into_iter()
+                .flatten()
+                .any(|name| artist_matches(name, wanted))
+        })
+}
+
+async fn musicbrainz_lookup(
+    client: &reqwest::Client,
+    is_album: bool,
+    title: &str,
+    artist: &str,
+) -> Option<String> {
+    let (field, response_key, url) = if is_album {
         (
             "releasegroup",
             "release-groups",
             "https://musicbrainz.org/ws/2/release-group/",
-            album.trim(),
         )
     } else {
         (
             "recording",
             "recordings",
             "https://musicbrainz.org/ws/2/recording/",
-            track.as_deref()?.trim(),
         )
     };
-    let artist = artist.trim();
-    if title.is_empty() || artist.is_empty() || !valid_musicbrainz_terms(title, artist) {
-        return None;
+    let cleaned = clean_title(title, &credited_names(&[artist]));
+    let mut searches = vec![title];
+    if !cleaned.is_empty() && !same_artwork_name(&cleaned, title) {
+        searches.push(&cleaned);
     }
-    let query = format!(
-        "{field}:\"{}\" AND artistname:\"{}\"",
-        musicbrainz_term(title),
-        musicbrainz_term(artist)
-    );
-    let response = musicbrainz_search(&client, url, &query, "10").await?;
-    let title_key = normalized(title);
-    let artist_key = normalized(artist);
-    let entry = response[response_key]
-        .as_array()?
-        .iter()
-        .filter(|entry| {
-            entry["title"]
-                .as_str()
-                .is_some_and(|title| normalized(title) == title_key)
-                && entry["artist-credit"].as_array().is_some_and(|credits| {
-                    credits.iter().any(|credit| {
-                        [credit["name"].as_str(), credit["artist"]["name"].as_str()]
-                            .into_iter()
-                            .flatten()
-                            .any(|name| normalized(name) == artist_key)
-                    })
-                })
-        })
-        .take(2);
-    for group in entry {
-        let releases = group["releases"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|release| release["id"].as_str().map(|id| ("release", id)))
-            .take(2);
-        let group_id = if field == "releasegroup" {
-            group["id"].as_str()
-        } else {
-            None
-        };
-        for (kind, id) in group_id
-            .map(|id| ("release-group", id))
-            .into_iter()
-            .chain(releases)
-        {
-            if let Some(data) = musicbrainz_cover(&client, kind, id).await {
-                return Some(data);
+    for search in searches {
+        if !valid_musicbrainz_terms(search, artist) {
+            continue;
+        }
+        let query = format!(
+            "{field}:\"{}\" AND artistname:\"{}\"",
+            musicbrainz_term(search),
+            musicbrainz_term(artist)
+        );
+        let response = musicbrainz_search(client, url, &query, "10").await?;
+        let entries = musicbrainz_matches(&response, response_key, title, artist);
+        if entries.is_empty() {
+            continue;
+        }
+        for group in entries.into_iter().take(2) {
+            let releases = group["releases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|release| release["id"].as_str().map(|id| ("release", id)))
+                .take(2);
+            let group_id = if is_album { group["id"].as_str() } else { None };
+            for (kind, id) in group_id
+                .map(|id| ("release-group", id))
+                .into_iter()
+                .chain(releases)
+            {
+                if let Some(data) = musicbrainz_cover(client, kind, id).await {
+                    return Some(data);
+                }
             }
         }
+        return None;
     }
     None
 }
@@ -742,13 +1231,18 @@ pub async fn calendar_musicbrainz_releases(
         return None;
     }
     let query = release_search_query(title, artist);
-    let response = musicbrainz_search(
-        &musicbrainz_client()?,
-        "https://musicbrainz.org/ws/2/release/",
-        &query,
-        "25",
+    let client = musicbrainz_client()?;
+    let response = tokio::time::timeout(
+        MUSICBRAINZ_BUDGET,
+        musicbrainz_search(
+            &client,
+            "https://musicbrainz.org/ws/2/release/",
+            &query,
+            "25",
+        ),
     )
-    .await?;
+    .await
+    .ok()??;
     Some(release_choices(&response))
 }
 
@@ -879,19 +1373,72 @@ async fn musicbrainz_search(
     use tokio::{sync::Mutex, time::Instant};
     static NEXT_SEARCH: Mutex<Option<Instant>> = Mutex::const_new(None);
 
-    let mut next = NEXT_SEARCH.lock().await;
-    if let Some(when) = *next {
-        tokio::time::sleep_until(when).await;
+    let started = Instant::now();
+    let mut retries = 0;
+    loop {
+        let mut next = NEXT_SEARCH.lock().await;
+        if let Some(when) = *next {
+            tokio::time::sleep_until(when).await;
+        }
+        // Set before sending so a cancelled caller cannot shorten the gap.
+        *next = Some(Instant::now() + MUSICBRAINZ_MIN_GAP);
+        let result = client
+            .get(url)
+            .query(&[("query", query), ("fmt", "json"), ("limit", limit)])
+            .send()
+            .await;
+        *next = Some(Instant::now() + MUSICBRAINZ_MIN_GAP);
+        let response = result.ok()?;
+        if !response.status().is_success() {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok());
+            let delay = retry_delay(
+                retries,
+                response.status().as_u16(),
+                retry_after,
+                started.elapsed(),
+            )?;
+            // Back every search off, not only this one, through the same gate.
+            *next = Some(Instant::now() + delay.max(MUSICBRAINZ_MIN_GAP));
+            retries += 1;
+            continue;
+        }
+        drop(next);
+        let bytes = artwork_response_bytes(response).await?;
+        return serde_json::from_slice(&bytes).ok();
     }
-    let result = client
-        .get(url)
-        .query(&[("query", query), ("fmt", "json"), ("limit", limit)])
-        .send()
-        .await;
-    *next = Some(Instant::now() + Duration::from_secs(1));
-    drop(next);
-    let bytes = artwork_response_bytes(result.ok()?).await?;
-    serde_json::from_slice(&bytes).ok()
+}
+
+const MUSICBRAINZ_MIN_GAP: Duration = Duration::from_secs(1);
+const MUSICBRAINZ_BUDGET: Duration = Duration::from_secs(15);
+const MUSICBRAINZ_MAX_RETRIES: usize = 2;
+const MUSICBRAINZ_MAX_RETRY_AFTER: Duration = Duration::from_secs(5);
+
+/// `Retry-After` in whole seconds, capped. Dates and junk are ignored.
+fn parse_retry_after(value: Option<&str>) -> Option<Duration> {
+    let seconds: u64 = value?.trim().parse().ok()?;
+    Some(Duration::from_secs(seconds).min(MUSICBRAINZ_MAX_RETRY_AFTER))
+}
+
+/// How long to wait before retrying, or `None` to give up. Only a busy server
+/// (503) or rate limit (429) is retried, at most twice, within the budget.
+fn retry_delay(
+    retries_done: usize,
+    status: u16,
+    retry_after: Option<&str>,
+    elapsed: Duration,
+) -> Option<Duration> {
+    if !matches!(status, 429 | 503) || retries_done >= MUSICBRAINZ_MAX_RETRIES {
+        return None;
+    }
+    let delay = parse_retry_after(retry_after).unwrap_or(if retries_done == 0 {
+        Duration::from_millis(1500)
+    } else {
+        Duration::from_secs(3)
+    });
+    (elapsed + delay + MUSICBRAINZ_MIN_GAP <= MUSICBRAINZ_BUDGET).then_some(delay)
 }
 
 #[tauri::command]
@@ -1038,6 +1585,362 @@ mod artwork_tests {
             .decode(data.strip_prefix("data:image/png;base64,").unwrap())
             .unwrap();
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+}
+
+#[cfg(test)]
+mod cover_lookup_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn rank(candidate: &str, wanted: &str) -> Option<u8> {
+        title_rank(candidate, wanted, &[])
+    }
+
+    fn rank_with(candidate: &str, wanted: &str, artists: &[&str]) -> Option<u8> {
+        title_rank(candidate, wanted, &credited_names(artists))
+    }
+
+    #[test]
+    fn with_and_bare_feat_only_go_when_a_credited_artist_follows() {
+        let artists = ["Singer", "Someone"];
+        assert!(rank_with("Song (with Someone)", "Song", &artists).is_some());
+        assert!(rank_with("Song feat. Someone", "Song", &artists).is_some());
+        assert!(rank_with("Song (with Someone) [Live]", "Song [Live]", &artists).is_some());
+        assert_eq!(rank_with("Dance (With Me)", "Dance", &artists), None);
+        assert_eq!(rank_with("Stay (With Me)", "Stay", &["Singer"]), None);
+        assert_eq!(
+            rank_with("Dance (With Me)", "Dance (With Me)", &artists),
+            Some(0)
+        );
+        assert_eq!(rank_with("Song (with X)", "Song", &["Singer"]), None);
+        assert_eq!(rank("The Ft. Worth Song", "The"), None);
+        assert_eq!(clean_title("The Ft. Worth Song", &[]), "The Ft. Worth Song");
+        assert_eq!(
+            clean_title("Song Feat. Someone", &credited_names(&["Someone"])),
+            "Song"
+        );
+        assert_eq!(
+            clean_title("The Ft. Worth Song", &credited_names(&["Singer"])),
+            "The Ft. Worth Song"
+        );
+    }
+
+    #[test]
+    fn credits_and_edition_words_do_not_block_a_title_match() {
+        for candidate in [
+            "Song (feat. Someone)",
+            "Song [ft. Someone]",
+            "Song - 2015 Remaster",
+            "Song - Remastered 2011",
+            "Song (Remastered)",
+            "Song (2013 Remaster)",
+            "Song (Deluxe Edition)",
+            "Song (feat. A) - 2015 Remaster",
+            "SONG",
+        ] {
+            assert!(rank(candidate, "Song").is_some(), "{candidate}");
+            assert!(rank("Song", candidate).is_some(), "{candidate}");
+        }
+        assert_eq!(rank("Song", "song"), Some(0));
+        assert_eq!(rank("Song (Remastered)", "Song"), Some(1));
+    }
+
+    #[test]
+    fn arabic_and_japanese_titles_survive_cleaning() {
+        assert_eq!(rank("تملي معاك", "تملي معاك"), Some(0));
+        assert_eq!(rank("تملي معاك (Remastered)", "تملي معاك"), Some(1));
+        assert_eq!(rank("うっせぇわ", "うっせぇわ"), Some(0));
+        assert_eq!(rank("うっせぇわ - 2020 Remaster", "うっせぇわ"), Some(1));
+        assert_eq!(rank("うっせぇわ", "うっせぇ"), None);
+        assert!(!core_title("تملي معاك", &[]).is_empty());
+    }
+
+    #[test]
+    fn identity_words_are_never_dropped() {
+        for variant in [
+            "Song (Live)",
+            "Song - Live",
+            "Song (Acoustic)",
+            "Song (Remix)",
+            "Song (Instrumental)",
+            "Song (Cover)",
+            "Song (Karaoke Version)",
+            "Song (Sped Up)",
+            "Song - Live at Wembley",
+        ] {
+            assert_eq!(rank(variant, "Song"), None, "{variant}");
+            assert_eq!(rank("Song", variant), None, "{variant}");
+            assert!(rank(variant, variant).is_some(), "{variant}");
+        }
+        assert!(rank("Song (Live) (Remastered)", "Song (Live)").is_some());
+    }
+
+    #[test]
+    fn a_title_of_only_removed_words_matches_nothing_else() {
+        assert_eq!(rank("(Remastered)", "Song"), None);
+        assert_eq!(rank("(Deluxe Edition)", "(Remastered)"), None);
+        assert_eq!(rank("(feat. A)", "Song"), None);
+        assert_eq!(rank("Song", ""), None);
+        assert_eq!(rank("!!!", "???"), None);
+        assert!(!core_title("(Remastered)", &[]).is_empty());
+    }
+
+    #[test]
+    fn artists_match_whole_names_or_one_credited_name() {
+        assert!(artist_matches("Bruno Mars", "bruno mars"));
+        assert!(artist_matches(
+            "Mark Ronson feat. Bruno Mars",
+            "Mark Ronson"
+        ));
+        assert!(artist_matches("Mark Ronson feat. Bruno Mars", "Bruno Mars"));
+        assert!(artist_matches("A ft. B", "B"));
+        assert!(artist_matches("A feat. B", "A"));
+        assert!(artist_matches("A with B", "A"));
+        assert!(artist_matches("A x B", "B"));
+        assert!(artist_matches("A; B", "A"));
+        assert!(artist_matches(
+            "Mark Ronson & Bruno Mars",
+            "Bruno Mars, Mark Ronson"
+        ));
+        assert!(artist_matches("Simon & Garfunkel", "Simon & Garfunkel"));
+        assert!(artist_matches("AC/DC", "ac/dc"));
+        assert!(artist_matches("أصالة; آخر", "أصالة"));
+        assert!(!artist_matches("Abu Bakr", "Abu"));
+        assert!(!artist_matches("Abu", "Abu Bakr"));
+        assert!(!artist_matches("", ""));
+        assert!(!artist_matches("A, B", "A, C"));
+        // A fragment of a name is never the artist, in either direction.
+        for (full, fragment) in [
+            ("Earth, Wind & Fire", "Earth"),
+            ("Tyler, The Creator", "Tyler"),
+            ("Florence and the Machine", "Florence"),
+            ("Simon & Garfunkel", "Simon"),
+            ("Mark Ronson & Bruno Mars", "Mark Ronson"),
+            ("Mark Ronson & Bruno Mars", "Bruno Mars"),
+            ("Mark Ronson & Bruno Mars", "Bruno"),
+            ("A, B", "B"),
+            ("Prince + The Revolution", "Prince"),
+        ] {
+            assert!(!artist_matches(full, fragment), "{full} / {fragment}");
+            assert!(!artist_matches(fragment, full), "{fragment} / {full}");
+        }
+    }
+
+    #[test]
+    fn strict_matching_for_other_names_is_unchanged() {
+        assert!(same_artwork_name(" Dune ", "dune"));
+        assert!(!same_artwork_name("Dune (feat. X)", "Dune"));
+        let movie =
+            json!({"trackName": "Dune (Remastered)", "releaseDate": "1984-12-14T08:00:00Z"});
+        assert!(!apple_artwork_matches(
+            &movie,
+            "movie",
+            "Dune",
+            None,
+            Some("1984")
+        ));
+    }
+
+    #[test]
+    fn busy_responses_are_retried_twice_within_the_budget() {
+        let start = Duration::ZERO;
+        assert_eq!(
+            retry_delay(0, 503, None, start),
+            Some(Duration::from_millis(1500))
+        );
+        assert_eq!(
+            retry_delay(1, 503, None, start),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(retry_delay(2, 503, None, start), None);
+        assert_eq!(
+            retry_delay(0, 429, Some("2"), start),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            retry_delay(0, 429, Some("120"), start),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(retry_delay(0, 404, None, start), None);
+        assert_eq!(retry_delay(0, 500, None, start), None);
+        assert_eq!(retry_delay(0, 200, None, start), None);
+        assert_eq!(retry_delay(1, 503, None, Duration::from_secs(12)), None);
+        assert!(retry_delay(1, 503, None, Duration::from_secs(10)).is_some());
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_only() {
+        assert_eq!(parse_retry_after(Some(" 3 ")), Some(Duration::from_secs(3)));
+        assert_eq!(parse_retry_after(Some("0")), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after(Some("99")), Some(Duration::from_secs(5)));
+        assert_eq!(
+            parse_retry_after(Some("Wed, 21 Oct 2026 07:28:00 GMT")),
+            None
+        );
+        assert_eq!(parse_retry_after(Some("-1")), None);
+        assert_eq!(parse_retry_after(None), None);
+    }
+
+    #[test]
+    fn apple_requests_are_spread_out_under_load() {
+        let base = Instant::now();
+        let window = Duration::from_secs(15);
+        let mut history = VecDeque::new();
+        assert_eq!(throttle_delay(&history, base, 5, window), Duration::ZERO);
+        for _ in 0..4 {
+            history.push_back(base);
+        }
+        assert_eq!(throttle_delay(&history, base, 5, window), Duration::ZERO);
+        history.push_back(base);
+        assert_eq!(throttle_delay(&history, base, 5, window), window);
+        assert_eq!(
+            throttle_delay(&history, base + Duration::from_secs(10), 5, window),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            throttle_delay(&history, base + Duration::from_secs(20), 5, window),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn the_cover_cache_is_bounded_by_count_and_bytes() {
+        let key = |n: usize| ArtworkKey::Icon(n.to_string());
+        let mut cache = VecDeque::new();
+        for n in 0..CACHE_MAX_ENTRIES {
+            evict_for(&mut cache, 10);
+            cache.push_back((key(n), "x".repeat(10)));
+        }
+        evict_for(&mut cache, 10);
+        assert_eq!(cache.len(), CACHE_MAX_ENTRIES - 1);
+        assert!(cache.iter().all(|(k, _)| k != &key(0)));
+
+        let mut cache = VecDeque::new();
+        cache.push_back((key(1), "x".repeat(CACHE_MAX_BYTES - 5)));
+        cache.push_back((key(2), "x".repeat(3)));
+        evict_for(&mut cache, 10);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.iter().all(|(k, _)| k == &key(2)));
+    }
+
+    fn apple_song_fixture() -> Value {
+        json!({"results": [
+            {"trackName": "Song (Karaoke Version)", "artistName": "Karaoke Hits",
+             "artworkUrl100": "https://is1-ssl.mzstatic.com/karaoke/100x100bb.jpg"},
+            {"trackName": "Song (Live)", "artistName": "Singer",
+             "artworkUrl100": "https://is1-ssl.mzstatic.com/live/100x100bb.jpg"},
+            {"trackName": "Song - 2015 Remaster", "artistName": "Other feat. Singer",
+             "artworkUrl100": "https://is1-ssl.mzstatic.com/relaxed/100x100bb.jpg"},
+            {"trackName": "Song", "artistName": "Singer feat. Guest",
+             "artworkUrl100": "https://is1-ssl.mzstatic.com/exact/100x100bb.jpg"},
+            {"trackName": "Song", "artistName": "Singer Junior",
+             "artworkUrl100": "https://is1-ssl.mzstatic.com/wrong/100x100bb.jpg"},
+        ]})
+    }
+
+    #[test]
+    fn apple_songs_prefer_exact_titles_and_reject_other_recordings() {
+        let response = apple_song_fixture();
+        assert_eq!(
+            select_apple_artwork(&response, "song", "Song", Some("Singer"), None).as_deref(),
+            Some("https://is1-ssl.mzstatic.com/exact/600x600bb.jpg")
+        );
+        let relaxed = json!({"results": [response["results"][0], response["results"][2]]});
+        assert_eq!(
+            select_apple_artwork(&relaxed, "song", "Song (feat. X)", Some("Singer"), None)
+                .as_deref(),
+            Some("https://is1-ssl.mzstatic.com/relaxed/600x600bb.jpg")
+        );
+        let only_variants = json!({"results": [response["results"][0], response["results"][1]]});
+        assert_eq!(
+            select_apple_artwork(&only_variants, "song", "Song", Some("Singer"), None),
+            None
+        );
+        assert_eq!(
+            select_apple_artwork(&response, "song", "Song", None, None),
+            None
+        );
+    }
+
+    #[test]
+    fn apple_albums_match_on_the_collection_name() {
+        let response = json!({"results": [
+            {"collectionName": "Other Album", "artistName": "Singer",
+             "artworkUrl100": "https://is1-ssl.mzstatic.com/other/100x100bb.jpg"},
+            {"collectionName": "Album (Deluxe Edition)", "artistName": "Singer",
+             "artworkUrl100": "https://is1-ssl.mzstatic.com/deluxe/100x100bb.jpg"},
+        ]});
+        assert_eq!(
+            select_apple_artwork(&response, "album", "Album", Some("Singer"), None).as_deref(),
+            Some("https://is1-ssl.mzstatic.com/deluxe/600x600bb.jpg")
+        );
+        assert_eq!(
+            select_apple_artwork(&response, "album", "Album", Some("Nobody"), None),
+            None
+        );
+        assert_eq!(
+            select_apple_artwork(&response, "song", "Album", Some("Singer"), None),
+            None
+        );
+    }
+
+    #[test]
+    fn musicbrainz_entries_match_credit_lists_and_exact_titles_come_first() {
+        let response = json!({"recordings": [
+            {"id": "relaxed", "title": "Song (2015 Remaster)", "artist-credit": [
+                {"name": "Singer", "joinphrase": " & ", "artist": {"name": "Singer"}},
+                {"name": "Guest", "artist": {"name": "Guest"}}]},
+            {"id": "karaoke", "title": "Song (Karaoke)", "artist-credit": [
+                {"name": "Singer", "artist": {"name": "Singer"}}]},
+            {"id": "wrong", "title": "Song", "artist-credit": [
+                {"name": "Singer Junior", "artist": {"name": "Singer Junior"}}]},
+            {"id": "exact", "title": "Song", "artist-credit": [
+                {"name": "Guest", "joinphrase": ", ", "artist": {"name": "Guest"}},
+                {"artist": {"name": "Singer"}}]},
+        ]});
+        let ids: Vec<_> = musicbrainz_matches(&response, "recordings", "Song", "Singer")
+            .into_iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["exact", "relaxed"]);
+    }
+
+    #[test]
+    fn cleaned_titles_drop_credits_but_keep_identity() {
+        assert_eq!(clean_title("Song (feat. X) - 2015 Remaster", &[]), "Song");
+        assert_eq!(clean_title("Song - Live", &[]), "Song - Live");
+        assert_eq!(clean_title("(Remastered)", &[]), "");
+    }
+
+    #[test]
+    fn apple_waits_must_fit_the_callers_remaining_time() {
+        let s = Duration::from_secs;
+        assert!(wait_fits(Duration::ZERO, s(3)));
+        assert!(!wait_fits(Duration::ZERO, s(2)));
+        assert!(wait_fits(s(5), s(8)));
+        assert!(!wait_fits(s(5), s(7)));
+        assert!(!wait_fits(s(13), s(60)));
+    }
+
+    #[test]
+    fn a_dropped_apple_slot_is_given_back_and_a_used_one_is_kept() {
+        let at = Instant::now() + Duration::from_secs(3600);
+        APPLE_HISTORY.lock().unwrap().push_back(at);
+        drop(AppleSlot { at, used: false });
+        assert!(!APPLE_HISTORY.lock().unwrap().contains(&at));
+        APPLE_HISTORY.lock().unwrap().push_back(at);
+        drop(AppleSlot { at, used: true });
+        let mut history = APPLE_HISTORY.lock().unwrap();
+        assert!(history.contains(&at));
+        history.retain(|start| *start != at);
+    }
+
+    #[test]
+    fn unknown_kinds_are_rejected_before_any_cache_lookup() {
+        let result =
+            tauri::async_runtime::block_on(find_artwork("bogus".into(), "Name".into(), None, None));
+        assert_eq!(result, None);
     }
 }
 

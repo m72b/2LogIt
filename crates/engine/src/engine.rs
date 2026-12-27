@@ -29,6 +29,7 @@ use crate::games::gamelobby::{self, GlConfig, GlControl, GlImporter};
 use crate::games::toast::Notifier;
 use crate::games::{EngineGameHooks, GamesService};
 use crate::imports::{Imports, Limits as ImportLimits};
+use crate::media::covers::{CoverCache, CoverStore, MediaCovers};
 use crate::media::{MediaBackend, MediaControl, MediaInit, MediaProvider};
 use crate::music::{Music, MusicConfig, MusicControl};
 use crate::reader::Reader;
@@ -145,6 +146,8 @@ struct EngineService {
     stremio_config: Arc<Mutex<StremioConfig>>,
     imports: Imports,
     music: Option<MusicControl>,
+    /// Song covers (exclusions forget them).
+    covers: CoverStore,
 }
 
 impl EngineApi for EngineService {
@@ -209,7 +212,13 @@ impl EngineApi for EngineService {
                 )
             }
             Command::SetMediaSettings(settings) => {
-                let config = settings.to_config();
+                // An absent `song_covers` (an older page) keeps the current
+                // value.
+                let current = *self
+                    .media_config
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let config = settings.apply_to(&current);
                 if let Err(e) = config.validate() {
                     let message = e.to_string();
                     return Box::pin(
@@ -287,9 +296,14 @@ impl EngineService {
         let now = self.clock.now_ms();
         let apps = self.apps.clone();
         let media = self.media.clone();
+        let covers = self.covers.cache.clone();
         let queued = self.writer.exec(move |conn| {
             let result = edits::set_subject_excluded(conn, subject_id, excluded, now)
                 .and_then(|()| queries::get_subject(conn, subject_id));
+            if excluded && result.is_ok() {
+                // Stored covers went with the edit; memory ones go now.
+                covers.after_exclusion(conn);
+            }
             if let Ok(Some(subject)) = &result {
                 if subject.kind == SubjectKind::Application {
                     if let Some(apps) = &apps {
@@ -375,6 +389,7 @@ struct LiveSettings {
     media_control: Option<MediaControl>,
     stremio: Arc<Mutex<StremioConfig>>,
     servers: Option<ServersControl>,
+    covers: CoverStore,
 }
 
 struct SettingsWriter {
@@ -443,6 +458,10 @@ fn apply_settings(live: &LiveSettings, change: SettingsChange) -> Response {
             }
             SettingsChange::Media(_) => {
                 *live.media.lock().unwrap_or_else(PoisonError::into_inner) = config.media;
+                // Before the media thread hears of it: a cover read under
+                // the old setting is dropped (new generation), and switching
+                // off deletes every kept cover.
+                live.covers.set_enabled(config.media.song_covers);
                 if let Some(media) = &live.media_control {
                     media.set_settings(config.media);
                 }
@@ -450,6 +469,7 @@ fn apply_settings(live: &LiveSettings, change: SettingsChange) -> Response {
                     media_controls = config.media.media_controls,
                     local_players = config.media.local_players,
                     mpc_web = config.media.mpc_web,
+                    song_covers = config.media.song_covers,
                     "media settings changed"
                 );
                 Response::MediaSettings(MediaSettings::from_config(&config.media))
@@ -615,7 +635,36 @@ impl Engine {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         // Runs crash recovery before the writer thread starts.
         let writer = WriterHandle::start(database, clock.clone(), WriterConfig::default())?;
-        let reader = Reader::start(db_path, clock.clone()).map_err(EngineError::Thread)?;
+        // Song covers: the index of stored ones, or (switched off, perhaps
+        // in config.toml while the engine was stopped) none at all.
+        let covers = Arc::new(CoverCache::new(settings.media.song_covers));
+        if settings.media.song_covers {
+            let now_ms = clock.now_ms();
+            match writer.exec_blocking(move |conn| {
+                twologit_storage::song_covers::generic_digests(conn, now_ms)
+            }) {
+                Ok(digests) => covers.set_generic(digests),
+                Err(e) => tracing::warn!(error = %e, "could not read the generic pictures"),
+            }
+            match writer.exec_blocking(|conn| twologit_storage::song_covers::stored_index(conn)) {
+                Ok(entries) => covers.set_stored(entries),
+                Err(e) => tracing::warn!(error = %e, "could not read the song cover index"),
+            }
+        } else {
+            match writer.exec_blocking(|conn| twologit_storage::song_covers::delete_all(conn)) {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(covers = n, "song covers are off; deleted"),
+                Err(e) => tracing::warn!(error = %e, "could not delete the song covers"),
+            }
+        }
+        let cover_store = CoverStore {
+            writer: writer.client(),
+            cache: covers.clone(),
+            clock: clock.clone(),
+            cap_bytes: twologit_storage::song_covers::TOTAL_CAP_BYTES,
+        };
+        let reader = Reader::start_with_covers(db_path, clock.clone(), covers.clone())
+            .map_err(EngineError::Thread)?;
 
         // Game candidates answered while their session was still open (and
         // closed by crash recovery since) get their corrections now.
@@ -645,10 +694,15 @@ impl Engine {
                     .map(|s| s.canonical_key)
                     .collect();
                 Some(
-                    MediaProvider::new(settings.media, backend).with_init(MediaInit {
-                        excluded_apps,
-                        idle_threshold_secs: settings.tracking.idle_threshold_secs,
-                    }),
+                    MediaProvider::new(settings.media, backend)
+                        .with_init(MediaInit {
+                            excluded_apps,
+                            idle_threshold_secs: settings.tracking.idle_threshold_secs,
+                        })
+                        .with_covers(MediaCovers::new(
+                            covers.clone(),
+                            Box::new(cover_store.clone()),
+                        )),
                 )
             }
             None => None,
@@ -769,6 +823,7 @@ impl Engine {
                     media_control: media.clone(),
                     stremio: stremio_config.clone(),
                     servers: servers_control.clone(),
+                    covers: cover_store.clone(),
                 },
             },
             games: GamesService {
@@ -785,6 +840,7 @@ impl Engine {
             stremio_config,
             imports: imports.clone(),
             music: music_control.clone(),
+            covers: cover_store,
         });
         let server = IpcServer::serve(listener, api, ServerTimeouts::default());
 

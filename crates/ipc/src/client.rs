@@ -20,6 +20,7 @@ use twologit_core::query::{
 use twologit_core::query::{
     MusicServiceKind, MusicServiceRecord, MusicServiceTest, SpotifySignIn, SpotifySignInStatus,
 };
+use twologit_core::query::{SongCovers, SongCoversQuery};
 use twologit_core::query::{TraktSignIn, TraktSignInStatus, TraktStatus};
 use twologit_core::secret::SecretString;
 use windows::Win32::Foundation::HANDLE;
@@ -310,6 +311,17 @@ impl Client {
     pub async fn gamelobby_cover_files(&mut self, key: String) -> Result<Vec<String>> {
         match roundtrip(&mut self.pipe, &Request::GamelobbyCoverFiles { key }).await? {
             Response::GameLobbyCoverFiles { files } => Ok(files),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    // ---- song covers (protocol 10) ----
+
+    /// Covers of up to 8 `music_track` subjects (see `get_song_covers`).
+    pub async fn song_covers(&mut self, subject_ids: Vec<i64>) -> Result<SongCovers> {
+        let request = Request::GetSongCovers(SongCoversQuery { subject_ids });
+        match roundtrip(&mut self.pipe, &request).await? {
+            Response::SongCovers(c) => Ok(c),
             other => Err(unexpected(other)),
         }
     }

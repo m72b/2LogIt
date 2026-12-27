@@ -42,7 +42,7 @@ nav {
   gap: 1rem;
 }
 .brand { display: flex; align-items: center; gap: 0.65rem; padding: 0 0.5rem 1.2rem; }
-.brand-mark { display: grid; width: 2.3rem; height: 2.3rem; place-items: center; border: 1px solid var(--accent); border-radius: 0.75rem 0.3rem 0.75rem 0.3rem; color: var(--accent); font-size: 0.88rem; font-weight: 700; letter-spacing: -0.06em; }
+.brand-mark { display: block; flex: none; width: 2.6rem; height: 2.6rem; }
 .brand-copy { display: grid; gap: 0.15rem; min-width: 0; }
 .brand-copy strong { font-size: 1.02rem; }
 .brand-copy small { color: var(--muted); font-size: 0.67rem; line-height: 1.3; }
@@ -288,6 +288,8 @@ nav { position: sticky; top: 0; height: 100vh; align-self: flex-start; overflow-
 .wall-image { display: block; width: 100%; height: auto; max-height: 14rem; object-fit: contain; }
 .wall-card-wide .wall-image { width: auto; max-width: 70%; max-height: 4rem; }
 .wall-art-caption { position: absolute; left: .4rem; bottom: .4rem; padding: .16rem .35rem; border-radius: 3px; background: #141414dd; color: var(--text); font-size: .68rem; }
+.wall-art-whole .wall-image { object-fit: contain; filter: none; }
+.wall-credit { color: var(--muted); font-size: 0.7rem; }
 .wall-fallback { color: var(--accent-bright); font-size: 2rem; }
 .wall-art.has-image .wall-fallback { display: none; }
 .wall-copy { align-self: center; display: grid; gap: 0.45rem; padding: 1rem; min-width: 0; }
@@ -399,7 +401,7 @@ nav { position: sticky; top: 0; height: 100vh; align-self: flex-start; overflow-
   body { display: block; }
   nav { position: sticky; z-index: 5; width: 100%; height: auto; min-height: 0; padding: 0.6rem; border-right: 0; border-bottom: 1px solid var(--line); }
   .brand { padding: 0 0.4rem 0.35rem; }
-  .brand-mark { width: 1.9rem; height: 1.9rem; }
+  .brand-mark { width: 2.2rem; height: 2.2rem; }
   .nav-group { display: flex; overflow-x: auto; }
   .nav-divider { display: none; }
   .nav-bottom { display: flex; margin-top: 0; }

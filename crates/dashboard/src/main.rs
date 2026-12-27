@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use autostart::{Autostart, AutostartError, Info as AutostartInfo, Keys};
 use engine_proc::{ProcError, StartResult};
 use serde::Serialize;
+use twologit_ipc::model::SongCover;
 use twologit_ipc::model::{ActivityDailyQuery, ReportTotals};
 use twologit_ipc::model::{
     CandidateAnswer, CategoryRecord, DbInfo, DeviceRecord, GameCandidateRecord, GameLobbyStatus,
@@ -261,7 +262,9 @@ async fn get_media_settings() -> CmdResult<MediaSettings> {
     Ok(client.media_settings().await?)
 }
 
-/// All four fields; a port outside 1024..=65535 is `bad_request`.
+/// All four fields, plus `song_covers` (optional: absent keeps the current
+/// value; `false` deletes every kept cover); a port outside 1024..=65535 is
+/// `bad_request`.
 #[tauri::command]
 async fn set_media_settings(settings: MediaSettings) -> CmdResult<MediaSettings> {
     let mut client = Client::connect_current_user().await?;
@@ -273,6 +276,29 @@ async fn set_media_settings(settings: MediaSettings) -> CmdResult<MediaSettings>
 async fn media_status() -> CmdResult<MediaStatus> {
     let mut client = Client::connect_current_user().await?;
     Ok(client.media_status().await?)
+}
+
+/// The song cover of one `music_track` subject (protocol 10), or `null`:
+/// `{mime, data_uri: "data:image/...;base64,...", source: "windows" |
+/// "spotify", exportable}`. Only a data URI ever reaches the page (CSP
+/// `img-src 'self' data:`). `exportable: false` (Spotify) covers may be
+/// shown but never exported or saved.
+#[tauri::command]
+async fn song_cover(subject_id: i64) -> CmdResult<Option<SongCover>> {
+    if subject_id <= 0 {
+        return Err(CommandError {
+            code: "bad_request",
+            message: "the subject id must be positive".into(),
+        });
+    }
+    let mut client = Client::connect_current_user().await?;
+    let answer = client.song_covers(vec![subject_id]).await?;
+    Ok(answer
+        .items
+        .into_iter()
+        .find(|e| e.subject_id == subject_id)
+        .and_then(|e| e.cover)
+        .filter(|c| c.data_uri.starts_with(&format!("data:{};base64,", c.mime))))
 }
 
 // ---- media servers (protocol 6) ----
@@ -829,6 +855,7 @@ fn main() {
             get_media_settings,
             set_media_settings,
             media_status,
+            song_cover,
             list_media_servers,
             add_media_server,
             remove_media_server,

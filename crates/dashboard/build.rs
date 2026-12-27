@@ -48,6 +48,7 @@ fn main() {
             "get_media_settings",
             "set_media_settings",
             "media_status",
+            "song_cover",
             "list_media_servers",
             "add_media_server",
             "remove_media_server",

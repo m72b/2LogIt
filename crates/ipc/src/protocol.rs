@@ -266,6 +266,31 @@
 //!   - `{"type":"music_service_sync_now","service_id":1}` -> `music_service`
 //!     after at most 3 s (`syncing` true while it runs; at most once per 5 s).
 //!   - `{"type":"music_service_status","service_id":1}` -> `music_service`.
+//! * 10: song covers from Windows' media controls (ADR 0005). Records
+//!   (`SongCoversQuery`, `SongCovers`, `SongCoverEntry`, `SongCover`,
+//!   `SongCoverSource`) are in `twologit_core::query`. Changed record:
+//!   `MediaSettings` gained `song_covers` (always in answers; optional in
+//!   `set_media_settings`, where an absent field keeps the current value,
+//!   so a page that predates it never switches covers off). Switching it off
+//!   deletes every kept cover. Read (reader thread, 10 s timeout):
+//!
+//!   - `{"type":"get_song_covers","subject_ids":[12,15]}` (1..=8 positive
+//!     `music_track` ids, duplicates ignored; `bad_request` otherwise) ->
+//!     `{"type":"song_covers","items":[{"subject_id":12,"cover":{"mime":
+//!     "image/jpeg","data_uri":"data:image/jpeg;base64,...","source":
+//!     "windows"|"spotify","exportable":true,"album":"Hits"|null}},
+//!     {"subject_id":15,"cover":null}],"deferred":[]}`. `album` is the
+//!     album (as the app reported it) the track was playing under when the
+//!     cover was captured: use a cover for an album only if the names
+//!     match (a track keeps its first cover even if later played under
+//!     another album). `cover` is `null` when the track has none,
+//!     is not a track, or it, its artist or the app it came from is
+//!     excluded. A cover is at most 512 KiB (PNG / JPEG / WebP by magic
+//!     bytes); the data URIs of one answer stay below 900 KiB, so covers that
+//!     did not fit are listed in `deferred` (ask again; the first one always
+//!     fits). `source: "spotify"` covers live only in engine memory (at most
+//!     24 and 4 MiB, 24 h, gone when the engine stops) and have
+//!     `exportable: false`: show them, never export or save them.
 
 use serde::{Deserialize, Serialize};
 use twologit_core::GameSource;
@@ -282,12 +307,13 @@ use twologit_core::query::{
 use twologit_core::query::{
     MusicServiceKind, MusicServiceRecord, MusicServiceTest, SpotifySignIn, SpotifySignInStatus,
 };
+use twologit_core::query::{SongCovers, SongCoversQuery};
 use twologit_core::query::{TraktSignIn, TraktSignInStatus, TraktStatus};
 use twologit_core::secret::SecretString;
 
 /// Bump on any incompatible change to the messages below or to the records
 /// in `twologit_core::query`.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -548,6 +574,10 @@ pub enum Request {
     },
     TraktSyncNow,
     TraktDisconnect,
+
+    // ---- song covers (protocol 10) ----
+    /// -> [`Response::SongCovers`]. Fields of [`SongCoversQuery`] are inline.
+    GetSongCovers(SongCoversQuery),
 }
 
 impl Request {
@@ -964,6 +994,7 @@ pub enum DataQuery {
     MediaDaily(MediaDailyQuery),
     MediaSessions(MediaSessionsQuery),
     MediaViewsDaily(MediaViewsDailyQuery),
+    SongCovers(SongCoversQuery),
 }
 
 impl DataQuery {
@@ -986,6 +1017,7 @@ impl DataQuery {
             Request::MediaDaily(q) => DataQuery::MediaDaily(q.clone()),
             Request::MediaSessions(q) => DataQuery::MediaSessions(q.clone()),
             Request::MediaViewsDaily(q) => DataQuery::MediaViewsDaily(q.clone()),
+            Request::GetSongCovers(q) => DataQuery::SongCovers(q.clone()),
             Request::Hello { .. }
             | Request::Ping
             | Request::GetStatus
@@ -1124,6 +1156,8 @@ pub enum Response {
     TraktStatus(TraktStatus),
     TraktSignIn(TraktSignIn),
     TraktSignInStatus(TraktSignInStatus),
+    /// Answer to `get_song_covers` (protocol 10).
+    SongCovers(SongCovers),
     Error {
         code: ErrorCode,
         message: String,
@@ -1373,7 +1407,9 @@ mod tests {
                 media_controls: false,
                 local_players: true,
                 mpc_web: true,
-                mpc_web_port: 13579
+                mpc_web_port: 13579,
+                // Absent (protocol 9 pages): keeps the current value.
+                song_covers: None,
             }))
         );
         // All four fields are required.
@@ -1622,6 +1658,38 @@ mod tests {
                 .unwrap()
                 .starts_with(r#"{"type":"music_service_test""#)
         );
-        assert_eq!(PROTOCOL_VERSION, 9);
+        assert_eq!(PROTOCOL_VERSION, 10);
+    }
+
+    #[test]
+    fn song_cover_wire_forms() {
+        let r: Request =
+            serde_json::from_str(r#"{"type":"get_song_covers","subject_ids":[3,4]}"#).unwrap();
+        assert_eq!(
+            DataQuery::from_request(&r),
+            Some(DataQuery::SongCovers(SongCoversQuery {
+                subject_ids: vec![3, 4]
+            }))
+        );
+        assert_eq!(Command::from_request(&r), None);
+        assert!(!r.is_network());
+        assert!(serde_json::from_str::<Request>(r#"{"type":"get_song_covers"}"#).is_err());
+        let r: Request = serde_json::from_str(
+            r#"{"type":"set_media_settings","media_controls":true,"local_players":true,"mpc_web":false,"mpc_web_port":13579,"song_covers":false}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            Command::from_request(&r),
+            Some(Command::SetMediaSettings(MediaSettings {
+                song_covers: Some(false),
+                ..
+            }))
+        ));
+        let json = serde_json::to_string(&Response::SongCovers(SongCovers {
+            items: vec![],
+            deferred: vec![9],
+        }))
+        .unwrap();
+        assert_eq!(json, r#"{"type":"song_covers","items":[],"deferred":[9]}"#);
     }
 }
