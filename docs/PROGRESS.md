@@ -115,6 +115,7 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 ### App icon (2026-12-28)
 
 * `crates/dashboard/ui/icon.svg` is the master: "2L" in Roboto Bold outlines with one yellow-orange-red gradient on a transparent background. `icons/icon.ico` (16 to 256 px) and `icons/icon.png` are rendered from it. The sidebar uses the SVG. Every Calendar export shows `wordmark.svg`, "2LogIt" in the same font and gradient.
+* The window has no Windows title bar. `js/window-bar.js` provides minimize, maximize and close, and the top strip and logo drag the window. The page gets only the matching `core:window` permissions. The owner confirmed it in the installed 0.1.13.
 
 ### Song covers (2026-12-28)
 

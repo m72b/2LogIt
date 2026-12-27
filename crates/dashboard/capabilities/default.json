@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Main window: no plugin or core permissions; only the app's own query commands the autostart / engine start-stop commands the game-tracking, media-tracking, media-server, file-import and music-service commands are callable (the file picker is a Rust command; no dialog plugin).",
+  "description": "Main window: no plugin permissions, and core permissions only for its own title bar buttons (minimize, maximize, close, drag); otherwise only the app's own query commands the autostart / engine start-stop commands the game-tracking, media-tracking, media-server, file-import and music-service commands are callable (the file picker is a Rust command; no dialog plugin).",
   "windows": [
     "main"
   ],
@@ -86,6 +86,12 @@
     "allow-trakt-sign-in-start",
     "allow-trakt-sign-in-poll",
     "allow-trakt-sync-now",
-    "allow-trakt-disconnect"
+    "allow-trakt-disconnect",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-is-maximized",
+    "core:window:allow-close",
+    "core:window:allow-start-dragging"
   ]
 }

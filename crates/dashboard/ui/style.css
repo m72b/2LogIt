@@ -22,6 +22,17 @@
 }
 
 * { box-sizing: border-box; }
+html { scroll-padding-top: 2.6rem; }
+
+/* Replaces the Windows title bar: drag area plus window buttons. */
+.window-bar { position: fixed; inset: 0 0 auto; z-index: 2; display: flex; justify-content: flex-end; height: 2.3rem; background: var(--bg); user-select: none; }
+.window-bar button { display: grid; place-items: center; width: 3.3rem; height: 100%; padding: 0; border: 0; border-radius: 0; background: transparent; color: var(--muted); cursor: default; }
+.window-bar button:hover { background: var(--elevated); color: var(--text); }
+.window-bar #window-close:hover { background: #c42b1c; color: #fff; }
+.window-bar button:focus-visible { outline: 2px solid var(--accent-bright); outline-offset: -3px; }
+.window-bar svg { width: 10px; height: 10px; fill: none; stroke: currentColor; pointer-events: none; }
+.window-bar .when-maximized, .window-bar.is-maximized .when-normal { display: none; }
+.window-bar.is-maximized .when-maximized { display: inline; }
 
 body {
   margin: 0;
@@ -43,8 +54,8 @@ nav {
 }
 .brand { display: flex; align-items: center; gap: 0.65rem; padding: 0 0.5rem 1.2rem; }
 .brand-mark { display: block; flex: none; width: 2.6rem; height: 2.6rem; }
-.brand-copy { display: grid; gap: 0.15rem; min-width: 0; }
-.brand-copy strong { font-size: 1.02rem; }
+.brand-copy { display: grid; gap: 0.15rem; min-width: 0; cursor: default; user-select: none; }
+.brand-copy strong { font-size: 1.3rem; line-height: 1.15; letter-spacing: -0.02em; }
 .brand-copy small { color: var(--muted); font-size: 0.67rem; line-height: 1.3; }
 .nav-group { display: grid; gap: 0.25rem; }
 .nav-divider { height: 1px; background: var(--line); margin: 0 0.45rem; }
@@ -67,7 +78,7 @@ nav button.active { background: #322719; color: #ffcf8c; box-shadow: inset 2px 0
 main {
   flex: 1;
   min-width: 0;
-  padding: 1.7rem clamp(1.2rem, 3vw, 3.4rem) 3rem;
+  padding: 2.7rem clamp(1.2rem, 3vw, 3.4rem) 3rem;
 }
 main.with-detail { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; }
 
@@ -129,7 +140,7 @@ dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 
 .detail {
   position: fixed;
-  top: 0; right: 0; bottom: 0;
+  top: 2.3rem; right: 0; bottom: 0;
   width: min(560px, 90vw);
   overflow: auto;
   background: var(--panel);
@@ -236,7 +247,7 @@ details.howto { margin: 0.5rem 0; padding: 0.4rem 0.9rem; border: 1px solid var(
 details.howto summary { cursor: pointer; font-weight: 600; }
 .import-progress { width: 100%; max-width: 32rem; height: 0.8rem; accent-color: var(--accent); }
 
-nav { position: sticky; top: 0; height: 100vh; align-self: flex-start; overflow-y: auto; }
+nav { position: sticky; top: 0; z-index: 3; height: 100vh; align-self: flex-start; overflow-y: auto; }
 .view-body { display: grid; gap: 1.25rem; }
 .view-head .toolbar button.primary { min-width: 5.5rem; }
 .overview-intro, .section-heading, .day-detail-head { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
@@ -398,8 +409,9 @@ nav { position: sticky; top: 0; height: 100vh; align-self: flex-start; overflow-
   .report-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 760px) {
-  body { display: block; }
-  nav { position: sticky; z-index: 5; width: 100%; height: auto; min-height: 0; padding: 0.6rem; border-right: 0; border-bottom: 1px solid var(--line); }
+  body { display: block; padding-top: 2.3rem; }
+  .window-bar { z-index: 6; }
+  nav { position: sticky; top: 2.3rem; z-index: 5; width: 100%; height: auto; min-height: 0; padding: 0.6rem; border-right: 0; border-bottom: 1px solid var(--line); }
   .brand { padding: 0 0.4rem 0.35rem; }
   .brand-mark { width: 2.2rem; height: 2.2rem; }
   .nav-group { display: flex; overflow-x: auto; }

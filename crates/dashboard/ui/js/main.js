@@ -10,6 +10,7 @@ import { devices, sources, categories } from "./views/simple.js";
 import { settings } from "./views/settings.js";
 import { calendar } from "./views/calendar.js";
 import { reports } from "./views/reports.js";
+import { windowBar } from "./window-bar.js";
 
 const views = { overview, calendar, reports, games, media, totals, spans, subjects, devices, sources, categories, settings };
 const technicalViews = { spans: "Spans", subjects: "Subjects", sources: "Sources" };
@@ -38,6 +39,8 @@ function show(name) {
 }
 
 for (const b of buttons) b.addEventListener("click", () => show(b.dataset.view));
+
+windowBar();
 
 // Optional dev-only start view (TWOLOGIT_DASHBOARD_VIEW), used for screenshots.
 api.initialView().then(

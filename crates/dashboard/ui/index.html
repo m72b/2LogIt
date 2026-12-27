@@ -7,10 +7,15 @@
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
+    <div id="window-bar" class="window-bar" data-tauri-drag-region>
+      <button type="button" id="window-minimize" aria-label="Minimize" title="Minimize"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5.5h10" /></svg></button>
+      <button type="button" id="window-maximize" aria-label="Maximize" title="Maximize"><svg viewBox="0 0 10 10" aria-hidden="true"><path class="when-normal" d="M.5.5h9v9h-9z" /><path class="when-maximized" d="M.5 2.5h7v7h-7zM2.5 2.5v-2h7v7h-2" /></svg></button>
+      <button type="button" id="window-close" aria-label="Close" title="Close"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0L0 10" /></svg></button>
+    </div>
     <nav id="nav" aria-label="Views">
-      <div class="brand">
-        <img class="brand-mark" src="icon.svg" alt="" />
-        <span class="brand-copy"><strong>2LogIt</strong><small>Your digital life, in perspective.</small></span>
+      <div class="brand" data-tauri-drag-region>
+        <img class="brand-mark" src="icon.svg" alt="" draggable="false" data-tauri-drag-region />
+        <span class="brand-copy" data-tauri-drag-region><strong data-tauri-drag-region>2LogIt</strong><small data-tauri-drag-region>Your digital life, in perspective.</small></span>
       </div>
       <div class="nav-group" aria-label="Your activity">
         <button type="button" data-view="overview">Overview</button>
