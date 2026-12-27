@@ -20,6 +20,7 @@ pub mod migrations;
 pub mod music_services;
 pub mod queries;
 pub mod spans;
+pub mod trakt;
 pub mod writer;
 
 pub use clock::{Clock, UtcClock};

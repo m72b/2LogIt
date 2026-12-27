@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::Message;
 use twologit_core::AppPaths;
 use twologit_core::query::{
     HistoryAvailability, MediaDailyQuery, MediaServerKind, MediaServerRecord, PlexPinState,
-    ServerConnection, StremioSettings,
+    ServerConnection, SpotifySignInState, StremioSettings, TraktStatus,
 };
 use twologit_core::secret::SecretString;
 use twologit_engine::{
@@ -351,6 +351,36 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     out
+}
+
+#[tokio::test]
+async fn trakt_commands_are_available_on_the_engine_pipe() {
+    let mut harness = start("trakt-commands", ServersConfig::default()).await;
+    let client = &mut harness.client;
+    assert_eq!(client.trakt_status().await.unwrap(), TraktStatus::default());
+    assert!(matches!(
+        client.trakt_sign_in_start("invalid client id".into()).await,
+        Err(IpcError::Remote {
+            code: ErrorCode::BadRequest,
+            ..
+        })
+    ));
+    assert!(matches!(
+        client.trakt_sync_now().await,
+        Err(IpcError::Remote {
+            code: ErrorCode::Conflict,
+            ..
+        })
+    ));
+    assert_eq!(
+        client.trakt_sign_in_poll(1).await.unwrap().state,
+        SpotifySignInState::Expired
+    );
+    assert_eq!(
+        client.trakt_disconnect().await.unwrap(),
+        TraktStatus::default()
+    );
+    harness.finish().await;
 }
 
 fn contains(hay: &[u8], needle: &str) -> bool {

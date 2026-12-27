@@ -169,7 +169,7 @@ fn migration_from_v1_preserves_device_id_and_adds_local_device() {
         .unwrap();
     }
     let db = Database::open(&path).unwrap();
-    assert_eq!(db.schema_version(), 6);
+    assert_eq!(db.schema_version(), migrations::latest_version());
     assert_eq!(db.app_meta().device_id().unwrap(), device_id);
     assert_eq!(db.device_id(), device_id);
     let devices = queries::list_devices(db.connection()).unwrap();
@@ -211,7 +211,7 @@ fn seeds_are_present() {
         assert_eq!((k.as_str(), n.as_str(), *b), (ek, en, true));
     }
     let info = queries::db_info(db.connection(), db.path()).unwrap();
-    assert_eq!(info.schema_version, 6);
+    assert_eq!(info.schema_version, migrations::latest_version());
     assert_eq!(info.device_id, db.device_id());
     assert!(info.db_file_bytes > 0);
     let rows = |t: &str| info.tables.iter().find(|c| c.table == t).unwrap().rows;
@@ -1536,8 +1536,8 @@ fn read_only_connection_refuses_writes_and_old_schemas() {
         ReadOnlyDatabase::open(&old),
         Err(twologit_storage::Error::SchemaMismatch {
             found: 1,
-            expected: 6
-        })
+            expected
+        }) if expected == migrations::latest_version()
     ));
 }
 

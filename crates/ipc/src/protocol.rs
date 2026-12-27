@@ -282,11 +282,12 @@ use twologit_core::query::{
 use twologit_core::query::{
     MusicServiceKind, MusicServiceRecord, MusicServiceTest, SpotifySignIn, SpotifySignInStatus,
 };
+use twologit_core::query::{TraktSignIn, TraktSignInStatus, TraktStatus};
 use twologit_core::secret::SecretString;
 
 /// Bump on any incompatible change to the messages below or to the records
 /// in `twologit_core::query`.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -538,6 +539,15 @@ pub enum Request {
     MusicServiceStatus {
         service_id: i64,
     },
+    TraktStatus,
+    TraktSignInStart {
+        client_id: String,
+    },
+    TraktSignInPoll {
+        sign_in_id: i64,
+    },
+    TraktSyncNow,
+    TraktDisconnect,
 }
 
 impl Request {
@@ -656,6 +666,15 @@ pub enum MediaServerCommand {
         server_id: i64,
     },
     StremioStatus,
+    TraktStatus,
+    TraktSignInStart {
+        client_id: String,
+    },
+    TraktSignInPoll {
+        sign_in_id: i64,
+    },
+    TraktSyncNow,
+    TraktDisconnect,
 }
 
 /// The file-import requests (protocol 7), as handed to the engine's import
@@ -833,6 +852,19 @@ impl Command {
                 })
             }
             Request::StremioStatus => Command::MediaServer(MediaServerCommand::StremioStatus),
+            Request::TraktStatus => Command::MediaServer(MediaServerCommand::TraktStatus),
+            Request::TraktSignInStart { client_id } => {
+                Command::MediaServer(MediaServerCommand::TraktSignInStart {
+                    client_id: client_id.clone(),
+                })
+            }
+            Request::TraktSignInPoll { sign_in_id } => {
+                Command::MediaServer(MediaServerCommand::TraktSignInPoll {
+                    sign_in_id: *sign_in_id,
+                })
+            }
+            Request::TraktSyncNow => Command::MediaServer(MediaServerCommand::TraktSyncNow),
+            Request::TraktDisconnect => Command::MediaServer(MediaServerCommand::TraktDisconnect),
             Request::GetStremioSettings => Command::GetStremioSettings,
             Request::SetStremioSettings(s) => Command::SetStremioSettings(*s),
             Request::ImportFile { path, kind } => Command::Import(ImportCommand::Start {
@@ -988,6 +1020,11 @@ impl DataQuery {
             | Request::GetStremioSettings
             | Request::SetStremioSettings(_)
             | Request::StremioStatus
+            | Request::TraktStatus
+            | Request::TraktSignInStart { .. }
+            | Request::TraktSignInPoll { .. }
+            | Request::TraktSyncNow
+            | Request::TraktDisconnect
             | Request::ImportFile { .. }
             | Request::ImportStatus { .. }
             | Request::ListImports
@@ -1084,6 +1121,9 @@ pub enum Response {
     MusicServiceTest(MusicServiceTest),
     SpotifySignIn(SpotifySignIn),
     SpotifySignInStatus(Box<SpotifySignInStatus>),
+    TraktStatus(TraktStatus),
+    TraktSignIn(TraktSignIn),
+    TraktSignInStatus(TraktSignInStatus),
     Error {
         code: ErrorCode,
         message: String,
@@ -1582,6 +1622,6 @@ mod tests {
                 .unwrap()
                 .starts_with(r#"{"type":"music_service_test""#)
         );
-        assert_eq!(PROTOCOL_VERSION, 8);
+        assert_eq!(PROTOCOL_VERSION, 9);
     }
 }

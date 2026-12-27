@@ -24,6 +24,8 @@ pub mod net;
 pub mod plex;
 pub mod secret;
 pub mod stremio;
+pub mod trakt;
+mod trakt_session;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -251,6 +253,7 @@ struct Ctx {
     tz_at: fn(UtcMillis) -> TzOffsetMin,
     state: Arc<State>,
     tx: mpsc::UnboundedSender<Msg>,
+    trakt: trakt_session::Control,
 }
 
 impl Ctx {
@@ -362,6 +365,7 @@ impl Servers {
             tz_at: crate::clock::tz_offset_at,
             state: state.clone(),
             tx: tx.clone(),
+            trakt: trakt_session::Control::default(),
         });
         let stremio = config.stremio;
         let thread = std::thread::Builder::new()
@@ -543,6 +547,7 @@ async fn main_loop(ctx: Arc<Ctx>, mut rx: mpsc::UnboundedReceiver<Msg>, stremio:
         t.listener.abort();
         t.player.abort();
     }
+    ctx.trakt.finish_refresh().await;
 }
 
 fn initial_state(ctx: &Ctx, row: &ServerRow) {
@@ -1260,6 +1265,11 @@ async fn handle_inner(ctx: &Arc<Ctx>, command: MediaServerCommand) -> Result<Res
             record_response(ctx, server_id).await
         }
         C::Status { server_id } => record_response(ctx, server_id).await,
+        C::TraktStatus => trakt_session::status(ctx).await?,
+        C::TraktSignInStart { client_id } => trakt_session::start(ctx, client_id).await?,
+        C::TraktSignInPoll { sign_in_id } => trakt_session::poll(ctx, sign_in_id),
+        C::TraktSyncNow => trakt_session::sync(ctx).await?,
+        C::TraktDisconnect => trakt_session::disconnect(ctx).await?,
         C::StremioStatus => Response::StremioStatus(
             ctx.state
                 .stremio

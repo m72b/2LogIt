@@ -80,6 +80,11 @@
     "allow-calendar-highlight-art",
     "allow-save-calendar-png",
     "allow-game-lobby-cover",
-    "allow-running-app-icon"
+    "allow-running-app-icon",
+    "allow-trakt-status",
+    "allow-trakt-sign-in-start",
+    "allow-trakt-sign-in-poll",
+    "allow-trakt-sync-now",
+    "allow-trakt-disconnect"
   ]
 }

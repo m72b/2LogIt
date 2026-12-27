@@ -20,6 +20,7 @@ use twologit_core::query::{
 use twologit_core::query::{
     MusicServiceKind, MusicServiceRecord, MusicServiceTest, SpotifySignIn, SpotifySignInStatus,
 };
+use twologit_core::query::{TraktSignIn, TraktSignInStatus, TraktStatus};
 use twologit_core::secret::SecretString;
 use windows::Win32::Foundation::HANDLE;
 
@@ -468,6 +469,39 @@ impl Client {
     pub async fn stremio_settings(&mut self) -> Result<StremioSettings> {
         match roundtrip(&mut self.pipe, &Request::GetStremioSettings).await? {
             Response::StremioSettings(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    async fn trakt_record(&mut self, request: Request) -> Result<TraktStatus> {
+        match roundtrip(&mut self.pipe, &request).await? {
+            Response::TraktStatus(status) => Ok(status),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn trakt_status(&mut self) -> Result<TraktStatus> {
+        self.trakt_record(Request::TraktStatus).await
+    }
+
+    pub async fn trakt_sync_now(&mut self) -> Result<TraktStatus> {
+        self.trakt_record(Request::TraktSyncNow).await
+    }
+
+    pub async fn trakt_disconnect(&mut self) -> Result<TraktStatus> {
+        self.trakt_record(Request::TraktDisconnect).await
+    }
+
+    pub async fn trakt_sign_in_start(&mut self, client_id: String) -> Result<TraktSignIn> {
+        match roundtrip(&mut self.pipe, &Request::TraktSignInStart { client_id }).await? {
+            Response::TraktSignIn(sign_in) => Ok(sign_in),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn trakt_sign_in_poll(&mut self, sign_in_id: i64) -> Result<TraktSignInStatus> {
+        match roundtrip(&mut self.pipe, &Request::TraktSignInPoll { sign_in_id }).await? {
+            Response::TraktSignInStatus(status) => Ok(status),
             other => Err(unexpected(other)),
         }
     }

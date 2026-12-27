@@ -6,6 +6,7 @@ import { mountView } from "../view.js";
 import { importsBlock } from "./imports.js";
 import { mediaServersBlock, stremioBlock } from "./media-servers.js";
 import { musicServicesBlock } from "./music-services.js";
+import { traktBlock } from "./trakt.js";
 
 const AUTOSTART_TEXT = {
   disabled_by_windows:
@@ -601,10 +602,15 @@ export function settings(container, technicalViews, openView) {
         const [music, error] = await readSettings(api.musicServices);
         panels.push(musicServicesBlock(music, error));
       } else if (selected === "servers") {
-        const [[servers, serversError], [stremio, stremioError], [stremioStatus]] = await Promise.all([
+        const [[servers, serversError], [stremio, stremioError], [stremioStatus], [trakt, traktError]] = await Promise.all([
           readSettings(api.mediaServers), readSettings(api.stremioSettings), readSettings(api.stremioStatus),
+          readSettings(api.traktStatus),
         ]);
-        panels.push(mediaServersBlock(servers, serversError), stremioBlock(stremio, stremioStatus, stremioError));
+        panels.push(
+          mediaServersBlock(servers, serversError),
+          stremioBlock(stremio, stremioStatus, stremioError),
+          traktBlock(trakt, traktError),
+        );
       } else if (selected === "imports") {
         panels.push(importsBlock());
       }

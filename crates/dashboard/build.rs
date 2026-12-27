@@ -80,6 +80,11 @@ fn main() {
             "test_music_service",
             "music_service_sync_now",
             "music_service_status",
+            "trakt_status",
+            "trakt_sign_in_start",
+            "trakt_sign_in_poll",
+            "trakt_sync_now",
+            "trakt_disconnect",
         ]));
     tauri_build::try_build(attributes).expect("failed to run tauri-build");
 }

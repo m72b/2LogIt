@@ -938,6 +938,30 @@ pub enum MediaServerKind {
     Plex,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraktStatus {
+    pub signed_in: bool,
+    pub syncing: bool,
+    pub last_sync_utc_ms: Option<UtcMillis>,
+    pub last_error: Option<String>,
+    pub imported: u64,
+    pub skipped: u64,
+    pub history_limited: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraktSignIn {
+    pub sign_in_id: i64,
+    pub auth_url: String,
+    pub expires_utc_ms: UtcMillis,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraktSignInStatus {
+    pub state: SpotifySignInState,
+    pub message: Option<String>,
+}
+
 impl MediaServerKind {
     pub const fn as_str(self) -> &'static str {
         match self {

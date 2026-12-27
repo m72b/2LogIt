@@ -26,7 +26,7 @@ const DETECTION = {
   lastfm: "Last.fm",
 };
 // "spotify" covers both the live Spotify service and an imported Spotify history file.
-const SERVICE_NAMES = { windows: "This PC", jellyfin: "Jellyfin", plex: "Plex", stremio: "Stremio", spotify: "Spotify", lastfm: "Last.fm", youtube: "YouTube" };
+const SERVICE_NAMES = { windows: "This PC", jellyfin: "Jellyfin", plex: "Plex", stremio: "Stremio", trakt: "Trakt", spotify: "Spotify", lastfm: "Last.fm", youtube: "YouTube" };
 const serviceName = (s) => SERVICE_NAMES[s] || s;
 /** "Plex · Living room TV" for a server-sourced session, else the app name. */
 const sourceText = (service, device, app) => {
@@ -38,6 +38,7 @@ const ESTIMATED_HELP =
 const IMPORT_ESTIMATES = {
   spotify: "Estimated from the track duration and the time Spotify reports for the play.",
   lastfm: "Estimated from the track duration or the time until the next scrobble.",
+  trakt: "Estimated from the runtime and watch time reported by Trakt.",
 };
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
@@ -260,6 +261,7 @@ export function media(container) {
       ["jellyfin", "Jellyfin"],
       ["plex", "Plex"],
       ["stremio", "Stremio"],
+      ["trakt", "Trakt"],
       ["spotify", "Spotify (live and import)"],
       ["lastfm", "Last.fm"],
       ["youtube", "YouTube"],

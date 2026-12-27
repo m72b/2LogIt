@@ -27,6 +27,7 @@ use twologit_ipc::model::{
 };
 use twologit_ipc::model::{
     MusicServiceKind, MusicServiceRecord, MusicServiceTest, SpotifySignIn, SpotifySignInStatus,
+    TraktSignIn, TraktSignInStatus, TraktStatus,
 };
 use twologit_ipc::{Client, EngineStatus, ErrorCode, IpcError};
 
@@ -553,15 +554,21 @@ async fn configure_music_service(
 
 /// The only page the dashboard opens for Spotify: its authorization page.
 const SPOTIFY_AUTH_PREFIX: &str = "https://accounts.spotify.com/authorize?";
+const TRAKT_AUTH_PREFIX: &str = "https://auth.trakt.tv/oauth/authorize?";
 
 /// Whether `url` is Spotify's authorization page: the fixed prefix, then
 /// only query characters (no spaces, quotes or controls).
 fn is_spotify_auth_url(url: &str) -> bool {
+    is_authorization_url(url, SPOTIFY_AUTH_PREFIX)
+}
+
+fn is_authorization_url(url: &str, prefix: &str) -> bool {
     url.len() <= 1024
-        && url.starts_with(SPOTIFY_AUTH_PREFIX)
-        && url[SPOTIFY_AUTH_PREFIX.len()..]
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~%&=".contains(&b))
+        && url.strip_prefix(prefix).is_some_and(|query| {
+            query
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~%&=".contains(&b))
+        })
 }
 
 /// Spotify sign-in, step 1: the engine prepares the PKCE sign-in and
@@ -586,6 +593,45 @@ async fn spotify_sign_in_start(service_id: i64) -> CmdResult<SpotifySignIn> {
 async fn spotify_sign_in_poll(service_id: i64, sign_in_id: i64) -> CmdResult<SpotifySignInStatus> {
     let mut client = Client::connect_current_user().await?;
     Ok(client.spotify_sign_in_poll(service_id, sign_in_id).await?)
+}
+
+#[tauri::command]
+async fn trakt_status() -> CmdResult<TraktStatus> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.trakt_status().await?)
+}
+
+#[tauri::command]
+async fn trakt_sign_in_start(client_id: String) -> CmdResult<TraktSignIn> {
+    let mut client = Client::connect_current_user().await?;
+    let sign_in = client.trakt_sign_in_start(client_id).await?;
+    if !is_authorization_url(&sign_in.auth_url, TRAKT_AUTH_PREFIX)
+        || !open_in_browser(&sign_in.auth_url)
+    {
+        return Err(CommandError {
+            code: "browser_error",
+            message: "the Trakt sign-in page could not be opened in the browser".into(),
+        });
+    }
+    Ok(sign_in)
+}
+
+#[tauri::command]
+async fn trakt_sign_in_poll(sign_in_id: i64) -> CmdResult<TraktSignInStatus> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.trakt_sign_in_poll(sign_in_id).await?)
+}
+
+#[tauri::command]
+async fn trakt_sync_now() -> CmdResult<TraktStatus> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.trakt_sync_now().await?)
+}
+
+#[tauri::command]
+async fn trakt_disconnect() -> CmdResult<TraktStatus> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.trakt_disconnect().await?)
 }
 
 #[tauri::command]
@@ -815,6 +861,11 @@ fn main() {
             test_music_service,
             music_service_sync_now,
             music_service_status,
+            trakt_status,
+            trakt_sign_in_start,
+            trakt_sign_in_poll,
+            trakt_sync_now,
+            trakt_disconnect,
             initial_view
         ])
         .run(tauri::generate_context!())
@@ -823,7 +874,27 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_plex_auth_url, is_spotify_auth_url, parse_view, uri_view};
+    use super::{
+        TRAKT_AUTH_PREFIX, is_authorization_url, is_plex_auth_url, is_spotify_auth_url, parse_view,
+        uri_view,
+    };
+
+    #[test]
+    fn only_trakt_authorization_pages_are_opened() {
+        assert!(is_authorization_url(
+            "https://auth.trakt.tv/oauth/authorize?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A47822%2F2logit%2Ftrakt%2Fcallback&code_challenge_method=S256",
+            TRAKT_AUTH_PREFIX,
+        ));
+        for bad in [
+            "https://auth.trakt.tv.evil.example/oauth/authorize?x=1",
+            "http://auth.trakt.tv/oauth/authorize?x=1",
+            "https://auth.trakt.tv/oauth/authorize?x=1 calc.exe",
+            "https://auth.trakt.tv/oauth/token?x=1",
+            "https://api.trakt.tv/oauth/authorize?x=1",
+        ] {
+            assert!(!is_authorization_url(bad, TRAKT_AUTH_PREFIX), "{bad}");
+        }
+    }
 
     #[test]
     fn only_spotify_authorization_pages_are_opened() {

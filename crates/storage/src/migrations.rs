@@ -76,6 +76,12 @@ pub const MIGRATIONS: &[Migration] = &[
         // Only creates tables.
         disable_foreign_keys: false,
     },
+    Migration {
+        version: 7,
+        name: "trakt",
+        sql: include_str!("../migrations/0007_trakt.sql"),
+        disable_foreign_keys: false,
+    },
 ];
 
 /// Highest schema version this build understands.

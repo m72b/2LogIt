@@ -111,6 +111,11 @@ export const api = {
   testMusicService: (serviceId) => invoke("test_music_service", { serviceId }),
   musicServiceSyncNow: (serviceId) => invoke("music_service_sync_now", { serviceId }),
   musicServiceStatus: (serviceId) => invoke("music_service_status", { serviceId }),
+  traktStatus: () => invoke("trakt_status"),
+  traktSignInStart: (clientId) => invoke("trakt_sign_in_start", { clientId }),
+  traktSignInPoll: (signInId) => invoke("trakt_sign_in_poll", { signInId }),
+  traktSyncNow: () => invoke("trakt_sync_now"),
+  traktDisconnect: () => invoke("trakt_disconnect"),
 };
 
 /** Human-readable explanation for a command error `{code, message}`. */

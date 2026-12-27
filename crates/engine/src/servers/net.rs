@@ -418,6 +418,7 @@ pub const KEPT_HEADERS: &[&str] = &[
     "last-modified",
     "date",
     "age",
+    "x-pagination-page-count",
 ];
 
 impl Response {

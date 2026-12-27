@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-trakt-sync-now"
+description = "Enables the trakt_sync_now command without any pre-configured scope."
+commands.allow = ["trakt_sync_now"]
+
+[[permission]]
+identifier = "deny-trakt-sync-now"
+description = "Denies the trakt_sync_now command without any pre-configured scope."
+commands.deny = ["trakt_sync_now"]

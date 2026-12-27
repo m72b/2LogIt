@@ -661,6 +661,7 @@ async fn handle_connection(
     port: u16,
     state: &str,
     finished: &AtomicBool,
+    callback_path: &str,
 ) -> Handled {
     let mut buf = Vec::with_capacity(1024);
     let head_end = tokio::time::timeout(Duration::from_secs(3), async {
@@ -692,7 +693,7 @@ async fn handle_connection(
             ),
             Handled::Ignored,
         ),
-        Some(len) => decide(&buf[..len], port, state, finished, &reply),
+        Some(len) => decide(&buf[..len], port, state, finished, callback_path, &reply),
     };
     zero_bytes(&mut buf);
     let _ = stream.write_all(&answer).await;
@@ -706,6 +707,7 @@ fn decide(
     port: u16,
     state: &str,
     finished: &AtomicBool,
+    callback_path: &str,
     reply: &dyn Fn(&'static str, &'static str, &'static str) -> Vec<u8>,
 ) -> (Vec<u8>, Handled) {
     let mut headers = [httparse::EMPTY_HEADER; 32];
@@ -741,7 +743,7 @@ fn decide(
     }
     let target = req.path.unwrap_or("");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    if path != CALLBACK_PATH {
+    if path != callback_path {
         return ignored("404 Not Found", "Not found", "Nothing here.");
     }
     let mut got_state = None;
@@ -784,7 +786,11 @@ fn decide(
             reply(
                 "200 OK",
                 "Sign-in cancelled",
-                "Spotify did not grant access. You can close this tab.",
+                if callback_path == CALLBACK_PATH {
+                    "Spotify did not grant access. You can close this tab."
+                } else {
+                    "The provider did not grant access. You can close this tab."
+                },
             ),
             Handled::Done(CallbackOutcome::Denied(e)),
         );
@@ -812,7 +818,11 @@ fn decide(
         reply(
             "200 OK",
             "Signed in",
-            "2LogIt is connected to Spotify. You can close this tab.",
+            if callback_path == CALLBACK_PATH {
+                "2LogIt is connected to Spotify. You can close this tab."
+            } else {
+                "2LogIt received the sign-in response. Return to the app to check the result."
+            },
         ),
         Handled::Done(CallbackOutcome::Code(code)),
     )
@@ -825,6 +835,16 @@ pub async fn serve_callback(
     port: u16,
     state: String,
     limit: Duration,
+) -> Option<CallbackOutcome> {
+    serve_callback_path(listener, port, state, limit, CALLBACK_PATH).await
+}
+
+pub(crate) async fn serve_callback_path(
+    listener: TcpListener,
+    port: u16,
+    state: String,
+    limit: Duration,
+    callback_path: &'static str,
 ) -> Option<CallbackOutcome> {
     let deadline = tokio::time::Instant::now() + limit;
     let finished = Arc::new(AtomicBool::new(false));
@@ -857,7 +877,7 @@ pub async fn serve_callback(
                 }
                 let (finished, state, tx) = (finished.clone(), state.clone(), tx.clone());
                 tasks.spawn(async move {
-                    if let Handled::Done(o) = handle_connection(stream, port, &state, &finished).await {
+                    if let Handled::Done(o) = handle_connection(stream, port, &state, &finished, callback_path).await {
                         let _ = tx.send(o).await;
                     }
                 });

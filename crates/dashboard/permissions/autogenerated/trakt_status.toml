@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-trakt-status"
+description = "Enables the trakt_status command without any pre-configured scope."
+commands.allow = ["trakt_status"]
+
+[[permission]]
+identifier = "deny-trakt-status"
+description = "Denies the trakt_status command without any pre-configured scope."
+commands.deny = ["trakt_status"]

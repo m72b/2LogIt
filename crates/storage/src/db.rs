@@ -203,6 +203,7 @@ mod tests {
                 "subjects",
                 "sync_state",
                 "tags",
+                "trakt_account",
             ]
         );
         assert!(db.app_meta().created_at().unwrap().is_some());
