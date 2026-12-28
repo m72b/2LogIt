@@ -47,6 +47,8 @@ pub use protocol::{
 pub use security::{current_user_sid_string, pipe_name_for_current_user, pipe_name_for_sid};
 pub use server::{EngineApi, IpcListener, IpcServer, QueryFuture, ServerTimeouts};
 
+pub use twologit_core::{AppPaths, web};
+
 /// The data records and enums used by the inspection requests, so clients
 /// (the dashboard) need no direct dependency on `twologit-core`.
 pub mod model {

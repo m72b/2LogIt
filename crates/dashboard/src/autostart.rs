@@ -340,7 +340,7 @@ fn read_raw(path: &str, name: &str) -> Result<Option<(REG_VALUE_TYPE, Vec<u8>)>>
     }
 }
 
-fn read_string(path: &str, name: &str) -> Result<Option<String>> {
+pub(crate) fn read_string(path: &str, name: &str) -> Result<Option<String>> {
     Ok(match read_raw(path, name)? {
         Some((ty, bytes)) if ty == REG_SZ || ty == REG_EXPAND_SZ => {
             let wide: Vec<u16> = bytes
@@ -383,7 +383,7 @@ fn write_raw(path: &str, name: &str, ty: REG_VALUE_TYPE, data: &[u8]) -> Result<
     }
 }
 
-fn write_string(path: &str, name: &str, value: &str) -> Result<()> {
+pub(crate) fn write_string(path: &str, name: &str, value: &str) -> Result<()> {
     let bytes: Vec<u8> = value
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -401,7 +401,7 @@ fn write_dword(path: &str, name: &str, value: u32) -> Result<()> {
 }
 
 /// Delete a value; a missing key or value is fine.
-fn delete_value(path: &str, name: &str) -> Result<()> {
+pub(crate) fn delete_value(path: &str, name: &str) -> Result<()> {
     let Some(key) = open_write_existing(path)? else {
         return Ok(());
     };
@@ -434,7 +434,7 @@ fn open_write_existing(path: &str) -> Result<Option<KeyGuard>> {
 
 /// Delete a whole key tree under HKCU (test cleanup). Missing is fine.
 #[cfg(test)]
-fn delete_tree(path: &str) {
+pub(crate) fn delete_tree(path: &str) {
     use windows::Win32::System::Registry::RegDeleteTreeW;
     // SAFETY: valid string.
     let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(path)) };

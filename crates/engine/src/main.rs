@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use twologit_core::logging::{self, LogGuard};
 use twologit_core::{AppPaths, Config, ConfigNotice};
+use twologit_engine::browser_host;
 use twologit_engine::cli;
 use twologit_engine::session_end::{self, SessionEndWatcher};
 use twologit_engine::single_instance::{self, Acquired, InstanceGuard, LockScope};
@@ -19,6 +20,13 @@ enum Outcome {
 }
 
 fn main() -> ExitCode {
+    // Started by a browser for our extension: a small relay to the running
+    // engine, before (and without) any lock, log or data access.
+    let browser_args: Vec<_> = std::env::args_os().skip(1).collect();
+    if browser_host::is_browser_launch(&browser_args) {
+        return browser_host::run();
+    }
+
     let paths = match AppPaths::resolve() {
         Ok(paths) => paths,
         Err(e) => {
@@ -216,6 +224,7 @@ fn run(
             tracking: config.tracking.clone(),
             games: config.games.clone(),
             media: config.media,
+            web: config.web.clone(),
             servers: Some(twologit_engine::ServersConfig {
                 stremio: config.stremio,
                 ..twologit_engine::ServersConfig::default()

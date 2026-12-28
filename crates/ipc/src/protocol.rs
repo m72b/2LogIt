@@ -301,6 +301,12 @@
 //!   Answer: `span`, `subject` or `categories`, after the change. Errors:
 //!   `not_found`, `bad_request` (times, names) and `conflict` (entry still
 //!   running, timer already running, category name taken or built in).
+//! * 12: website tracking (Feature 5). `report_site` is what the browser
+//!   helper sends: the browser's executable name, the helper's process id and
+//!   the host name in front (or null); answer `site_reported` with
+//!   `recording` (false: tracking is off, the helper ends). `get_web_settings`
+//!   / `set_web_settings` (`[web]`, inline fields; `bad_request` for a
+//!   `never` entry that is not a site name) and `web_status`.
 
 use serde::{Deserialize, Serialize};
 use twologit_core::GameSource;
@@ -319,11 +325,12 @@ use twologit_core::query::{
     MusicServiceKind, MusicServiceRecord, MusicServiceTest, SpotifySignIn, SpotifySignInStatus,
 };
 use twologit_core::query::{TraktSignIn, TraktSignInStatus, TraktStatus};
+use twologit_core::query::{WebSettings, WebStatus};
 use twologit_core::secret::SecretString;
 
 /// Bump on any incompatible change to the messages below or to the records
 /// in `twologit_core::query`.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -490,6 +497,23 @@ pub enum Request {
     SetStremioSettings(StremioSettings),
     /// -> [`Response::StremioStatus`]
     StremioStatus,
+
+    // ---- website tracking (protocol 12) ----
+    /// -> [`Response::WebSettings`]
+    GetWebSettings,
+    /// -> [`Response::WebSettings`]
+    SetWebSettings(WebSettings),
+    /// -> [`Response::WebStatus`]
+    WebStatus,
+    /// From the browser helper. -> [`Response::SiteReported`]
+    ReportSite {
+        /// Executable name of the browser (`firefox.exe`).
+        browser: String,
+        /// Process id of the helper (one per browser profile).
+        helper: u32,
+        /// Host name in front, never an address; null: none.
+        host: Option<String>,
+    },
 
     // ---- file imports (protocol 7) ----
     /// -> [`Response::Import`]. The path is redacted in `Debug` and never
@@ -782,6 +806,14 @@ pub enum Command {
     MediaServer(MediaServerCommand),
     GetStremioSettings,
     SetStremioSettings(StremioSettings),
+    GetWebSettings,
+    SetWebSettings(WebSettings),
+    WebStatus,
+    ReportSite {
+        browser: String,
+        helper: u32,
+        host: Option<String>,
+    },
     Import(ImportCommand),
     Music(MusicServiceCommand),
 }
@@ -912,6 +944,18 @@ impl Command {
             Request::TraktDisconnect => Command::MediaServer(MediaServerCommand::TraktDisconnect),
             Request::GetStremioSettings => Command::GetStremioSettings,
             Request::SetStremioSettings(s) => Command::SetStremioSettings(*s),
+            Request::GetWebSettings => Command::GetWebSettings,
+            Request::SetWebSettings(s) => Command::SetWebSettings(s.clone()),
+            Request::WebStatus => Command::WebStatus,
+            Request::ReportSite {
+                browser,
+                helper,
+                host,
+            } => Command::ReportSite {
+                browser: browser.clone(),
+                helper: *helper,
+                host: host.clone(),
+            },
             Request::ImportFile { path, kind } => Command::Import(ImportCommand::Start {
                 path: path.clone(),
                 kind: *kind,
@@ -1068,6 +1112,10 @@ impl DataQuery {
             | Request::GetStremioSettings
             | Request::SetStremioSettings(_)
             | Request::StremioStatus
+            | Request::GetWebSettings
+            | Request::SetWebSettings(_)
+            | Request::WebStatus
+            | Request::ReportSite { .. }
             | Request::TraktStatus
             | Request::TraktSignInStart { .. }
             | Request::TraktSignInPoll { .. }
@@ -1154,6 +1202,12 @@ pub enum Response {
     PlexPinStatus(Box<PlexPinStatus>),
     StremioSettings(StremioSettings),
     StremioStatus(StremioStatus),
+    WebSettings(WebSettings),
+    WebStatus(WebStatus),
+    /// Answer to `report_site`: whether websites are recorded at all.
+    SiteReported {
+        recording: bool,
+    },
     /// Answer to `import_file`, `import_status`, `cancel_import`,
     /// `import_accept_changes`.
     Import(Box<ImportRecord>),
@@ -1674,7 +1728,36 @@ mod tests {
                 .unwrap()
                 .starts_with(r#"{"type":"music_service_test""#)
         );
-        assert_eq!(PROTOCOL_VERSION, 11);
+        assert_eq!(PROTOCOL_VERSION, 12);
+    }
+
+    #[test]
+    fn web_wire_forms() {
+        let r: Request = serde_json::from_str(
+            r#"{"type":"report_site","browser":"firefox.exe","helper":7,"host":null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Command::from_request(&r),
+            Some(Command::ReportSite {
+                browser: "firefox.exe".into(),
+                helper: 7,
+                host: None
+            })
+        );
+        assert_eq!(DataQuery::from_request(&r), None);
+        let r: Request = serde_json::from_str(
+            r#"{"type":"set_web_settings","enabled":true,"never":["bank.example"]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            Command::from_request(&r),
+            Some(Command::SetWebSettings(s)) if s.enabled && s.never == ["bank.example"]
+        ));
+        assert_eq!(
+            serde_json::to_string(&Response::SiteReported { recording: false }).unwrap(),
+            r#"{"type":"site_reported","recording":false}"#
+        );
     }
 
     #[test]

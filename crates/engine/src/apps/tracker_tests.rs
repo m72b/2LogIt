@@ -251,7 +251,8 @@ impl Harness {
                     assert!(
                         self.keys
                             .insert(s.key.clone(), (s.kind, key.clone()))
-                            .is_none_or(|(k, old)| k == s.kind && old == key),
+                            .is_none_or(|(k, old)| k == s.kind
+                                && (old == key || k == ActivityKind::WebActive)),
                         "span keys are stable per (app, kind)"
                     );
                     out.push(start(s.kind, &key, s.at_ms));
@@ -1607,5 +1608,229 @@ fn idle_after_full_screen_ends_keeps_the_full_screen_time() {
     assert_eq!(
         h.events(),
         [end(FG, "slides.exe", 1_801_000, EndReason::Idle)]
+    );
+}
+
+// ---------------------------------------------------------------- websites
+
+use ActivityKind::WebActive as WEB;
+
+/// A browser in front since 1 000 with website tracking on.
+fn browsing(web: WebConfig) -> Harness {
+    let mut h = Harness::new(AppsInit {
+        web,
+        excluded_sites: vec!["hidden.example".into()],
+        ..AppsInit::default()
+    });
+    h.spawn(10, "firefox.exe", Some("Firefox"), 500);
+    h.spawn(20, "code.exe", Some("Code"), 600);
+    h.window(1, 10, "MozillaWindowClass");
+    h.window(2, 20, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    h
+}
+
+fn web_on() -> WebConfig {
+    WebConfig {
+        enabled: true,
+        never: vec!["bank.example".into()],
+    }
+}
+
+impl Harness {
+    fn site(&mut self, helper: u32, site: Option<&str>, at: UtcMillis) {
+        self.advance_to(at);
+        self.input(Input::Site {
+            helper,
+            browser: "firefox.exe".into(),
+            site: site.map(Into::into),
+        });
+    }
+}
+
+#[test]
+fn sites_follow_the_tab_and_the_browser_window() {
+    let mut h = browsing(web_on());
+    h.site(7, Some("a.example"), 2_000);
+    h.site(7, Some("a.example"), 2_500);
+    h.site(7, Some("b.example"), 3_000);
+    assert_eq!(
+        h.events(),
+        [
+            start(WEB, "a.example", 2_000),
+            end(WEB, "a.example", 3_000, EndReason::Superseded),
+            start(WEB, "b.example", 3_000),
+        ]
+    );
+    let web = h.starts.last().unwrap();
+    assert!(web.parent.is_some());
+    assert_eq!(
+        web.metadata.as_ref().unwrap().get(MetaKey::Browser),
+        Some(&MetaValue::Text("firefox.exe".into()))
+    );
+    // Another program in front, then back to the same tab.
+    h.focus(2, 4_000);
+    h.focus(1, 5_000);
+    let web: Vec<Ev> = h.events().into_iter().filter(|e| e.1 == WEB).collect();
+    assert_eq!(
+        web,
+        [
+            end(WEB, "b.example", 4_000, EndReason::Superseded),
+            start(WEB, "b.example", 5_000),
+        ]
+    );
+    h.site(7, None, 6_000);
+    assert_eq!(
+        h.events(),
+        [end(WEB, "b.example", 6_000, EndReason::Superseded)]
+    );
+}
+
+#[test]
+fn sites_need_their_browser_in_front() {
+    let mut h = browsing(web_on());
+    h.focus(2, 2_000);
+    h.events();
+    h.site(7, Some("a.example"), 3_000);
+    assert_eq!(h.events(), []);
+    h.input(Input::Site {
+        helper: 8,
+        browser: "chrome.exe".into(),
+        site: Some("c.example".into()),
+    });
+    h.focus(1, 4_000);
+    assert!(h.events().contains(&start(WEB, "a.example", 4_000)));
+}
+
+#[test]
+fn idle_lock_and_sleep_end_the_site() {
+    let mut h = browsing(web_on());
+    h.site(7, Some("a.example"), 2_000);
+    h.events();
+    h.advance_to(3_000);
+    h.input(Input::Session(SessionChange::Lock));
+    assert_eq!(
+        h.events(),
+        [
+            end(WEB, "a.example", 3_000, EndReason::Lock),
+            end(FG, "firefox.exe", 3_000, EndReason::Lock),
+        ]
+    );
+    h.advance_to(4_000);
+    h.input(Input::Session(SessionChange::Unlock));
+    assert!(h.events().contains(&start(WEB, "a.example", 4_000)));
+    h.input(Input::Suspend {
+        at_ms: 5_000,
+        done: None,
+    });
+    assert!(
+        h.events()
+            .contains(&end(WEB, "a.example", 5_000, EndReason::Sleep))
+    );
+
+    // Idle is backdated to the last input, for the site as for the browser.
+    let mut h = browsing(web_on());
+    h.site(7, Some("a.example"), 2_000);
+    h.os.0.borrow_mut().last_input = Some(10_000);
+    let mut at = 2_000;
+    while at < 400_000 {
+        at += 20_000;
+        h.site(7, Some("a.example"), at);
+    }
+    let ended = h.events();
+    assert!(ended.contains(&end(WEB, "a.example", 10_000, EndReason::Idle)));
+    assert_eq!(ended.iter().filter(|e| e.1 == WEB).count(), 2);
+}
+
+#[test]
+fn unwanted_sites_are_never_recorded() {
+    let mut h = browsing(web_on());
+    for (i, site) in ["bank.example", "login.bank.example", "hidden.example"]
+        .into_iter()
+        .enumerate()
+    {
+        h.site(7, Some(site), 2_000 + i as UtcMillis);
+    }
+    assert_eq!(h.events(), []);
+    h.site(7, Some("a.example"), 3_000);
+    h.events();
+    h.advance_to(4_000);
+    h.input(Input::SetSiteExcluded {
+        site: "a.example".into(),
+        excluded: true,
+    });
+    assert_eq!(
+        h.events(),
+        [end(WEB, "a.example", 4_000, EndReason::UserEdit)]
+    );
+    h.input(Input::SetSiteExcluded {
+        site: "a.example".into(),
+        excluded: false,
+    });
+    assert_eq!(h.events(), [start(WEB, "a.example", 4_000)]);
+    // Switched off: ends now, and what was reported is forgotten.
+    h.input(Input::Web(WebConfig::default()));
+    assert_eq!(
+        h.events(),
+        [end(WEB, "a.example", 4_000, EndReason::UserEdit)]
+    );
+    h.site(7, Some("a.example"), 5_000);
+    h.input(Input::Web(web_on()));
+    assert_eq!(h.events(), []);
+}
+
+#[test]
+fn a_silent_extension_loses_its_site() {
+    let mut h = browsing(web_on());
+    h.site(7, Some("a.example"), 2_000);
+    h.site(7, Some("a.example"), 22_000);
+    h.events();
+    h.advance_to(200_000);
+    assert_eq!(
+        h.events(),
+        [end(WEB, "a.example", 22_000, EndReason::Superseded)]
+    );
+}
+
+#[test]
+fn the_profile_whose_site_changed_last_is_in_front() {
+    let mut h = browsing(web_on());
+    h.site(7, Some("a.example"), 2_000);
+    h.site(8, Some("b.example"), 3_000);
+    h.site(7, Some("a.example"), 4_000);
+    h.site(8, None, 5_000);
+    assert_eq!(
+        h.events(),
+        [
+            start(WEB, "a.example", 2_000),
+            end(WEB, "a.example", 3_000, EndReason::Superseded),
+            start(WEB, "b.example", 3_000),
+            end(WEB, "b.example", 5_000, EndReason::Superseded),
+            start(WEB, "a.example", 5_000),
+        ]
+    );
+}
+
+#[test]
+fn a_page_that_changes_by_itself_while_idle_opens_nothing() {
+    let mut h = browsing(web_on());
+    h.site(7, Some("a.example"), 2_000);
+    h.os.0.borrow_mut().last_input = Some(12_000);
+    let mut at = 2_000;
+    while at < 302_000 {
+        at += 20_000;
+        h.site(7, Some("a.example"), at);
+    }
+    h.site(7, Some("b.example"), 313_000);
+    h.advance_to(350_000);
+    let web: Vec<Ev> = h.events().into_iter().filter(|e| e.1 == WEB).collect();
+    assert_eq!(
+        web,
+        [
+            start(WEB, "a.example", 2_000),
+            end(WEB, "a.example", 12_000, EndReason::Idle),
+        ]
     );
 }

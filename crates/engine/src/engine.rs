@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 use std::path::PathBuf;
 
 use tokio::sync::oneshot;
-use twologit_core::config::{MediaConfig, StremioConfig};
+use twologit_core::config::{MediaConfig, StremioConfig, WebConfig};
 use twologit_core::query::{HistoryEdit, HistoryResult, MediaSettings, Settings, StremioSettings};
+use twologit_core::query::{WebBrowser, WebSettings, WebStatus};
 use twologit_core::{
     AppPaths, Config, EndReason, GameSource, GamesConfig, ProviderContext, ProviderRegistry,
-    SharedSink, SubjectKind, TrackingConfig, UtcMillis,
+    SharedSink, SubjectKind, SubjectRef, TrackingConfig, UtcMillis,
 };
 use twologit_ipc::{
     Command, DataQuery, EngineApi, EngineStatus, ErrorCode, IpcError, IpcListener, IpcServer,
@@ -41,6 +42,9 @@ use crate::session_end::{SystemEvent, SystemEventHandler};
 /// With the tracker's 800 ms ack this stays inside the ~2 s Windows allows
 /// for `PBT_APMSUSPEND`.
 const SUSPEND_CLOSE_TIMEOUT: Duration = Duration::from_millis(800);
+
+/// Browsers listed in the website tracking status.
+const MAX_BROWSERS: usize = 16;
 
 pub struct EngineOptions {
     pub paths: AppPaths,
@@ -75,6 +79,8 @@ pub struct EngineSettings {
     /// Live music services (Spotify, Last.fm; Feature 8b); `None`: none
     /// (tests).
     pub music: Option<MusicConfig>,
+    /// `[web]` from `config.toml`.
+    pub web: WebConfig,
     /// Caps of file imports (Feature 8a; tests use small ones).
     pub import_limits: ImportLimits,
 }
@@ -102,6 +108,7 @@ impl Default for EngineSettings {
             media_backend: Some(MediaBackend::System),
             servers: Some(ServersConfig::default()),
             music: Some(MusicConfig::default()),
+            web: WebConfig::default(),
             import_limits: ImportLimits::default(),
         }
     }
@@ -121,6 +128,7 @@ impl EngineSettings {
             media_backend: None,
             servers: None,
             music: None,
+            web: WebConfig::default(),
             import_limits: ImportLimits::default(),
         }
     }
@@ -145,6 +153,9 @@ struct EngineService {
     media_config: Arc<Mutex<MediaConfig>>,
     servers: Option<ServersControl>,
     stremio_config: Arc<Mutex<StremioConfig>>,
+    web_config: Arc<Mutex<WebConfig>>,
+    /// When each browser's extension last reported.
+    web_browsers: Mutex<HashMap<String, UtcMillis>>,
     imports: Imports,
     music: Option<MusicControl>,
     /// Song covers (exclusions forget them).
@@ -266,6 +277,32 @@ impl EngineApi for EngineService {
                 }
                 self.set_settings(SettingsChange::Stremio(config))
             }
+            Command::GetWebSettings => {
+                let settings = WebSettings::from_config(&self.web_config());
+                Box::pin(async move { Response::WebSettings(settings) })
+            }
+            Command::SetWebSettings(settings) => {
+                let config = settings.to_config();
+                if let Err(e) = config.validate() {
+                    let message = e.to_string();
+                    return Box::pin(
+                        async move { Response::error(ErrorCode::BadRequest, message) },
+                    );
+                }
+                self.set_settings(SettingsChange::Web(config))
+            }
+            Command::WebStatus => {
+                let status = self.web_status();
+                Box::pin(async move { Response::WebStatus(status) })
+            }
+            Command::ReportSite {
+                browser,
+                helper,
+                host,
+            } => {
+                let response = self.report_site(browser, helper, host);
+                Box::pin(async move { response })
+            }
             Command::Import(command) => self.imports.request(command),
             Command::Music(command) => match &self.music {
                 Some(music) => music.request(command),
@@ -278,6 +315,56 @@ impl EngineApi for EngineService {
 }
 
 impl EngineService {
+    fn web_config(&self) -> WebConfig {
+        self.web_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn web_status(&self) -> WebStatus {
+        let mut browsers: Vec<WebBrowser> = self
+            .web_browsers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(browser, at)| WebBrowser {
+                browser: browser.clone(),
+                last_report_utc_ms: *at,
+            })
+            .collect();
+        browsers.sort_by(|a, b| a.browser.cmp(&b.browser));
+        WebStatus {
+            enabled: self.web_config().enabled,
+            browsers,
+        }
+    }
+
+    /// The browser helper's report. Host names are never logged.
+    fn report_site(&self, browser: String, helper: u32, host: Option<String>) -> Response {
+        if !self.web_config().enabled {
+            return Response::SiteReported { recording: false };
+        }
+        let browser = browser.trim().to_lowercase();
+        if SubjectRef::application(&browser, &browser).is_err() {
+            return Response::error(ErrorCode::BadRequest, "not a browser name");
+        }
+        {
+            let mut seen = self
+                .web_browsers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if seen.len() < MAX_BROWSERS || seen.contains_key(&browser) {
+                seen.insert(browser.clone(), self.clock.now_ms());
+            }
+        }
+        if let Some(apps) = &self.apps {
+            let site = host.as_deref().and_then(twologit_core::web::site_of_host);
+            apps.site(helper, browser, site);
+        }
+        Response::SiteReported { recording: true }
+    }
+
     fn settings(&self) -> Settings {
         let tracking = self
             .tracking
@@ -307,6 +394,11 @@ impl EngineService {
                 covers.after_exclusion(conn);
             }
             if let Ok(Some(subject)) = &result {
+                if subject.kind == SubjectKind::Website {
+                    if let Some(apps) = &apps {
+                        apps.set_site_excluded(subject.canonical_key.clone(), subject.excluded);
+                    }
+                }
                 if subject.kind == SubjectKind::Application {
                     if let Some(apps) = &apps {
                         apps.set_excluded(subject.canonical_key.clone(), subject.excluded);
@@ -395,12 +487,13 @@ impl EngineService {
 }
 
 /// One settings change requested over IPC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SettingsChange {
     IdleThreshold(u32),
     GameSource(GameSource),
     Media(MediaConfig),
     Stremio(StremioConfig),
+    Web(WebConfig),
 }
 
 type SettingsJob = (SettingsChange, oneshot::Sender<Response>);
@@ -422,6 +515,7 @@ struct LiveSettings {
     stremio: Arc<Mutex<StremioConfig>>,
     servers: Option<ServersControl>,
     covers: CoverStore,
+    web: Arc<Mutex<WebConfig>>,
 }
 
 struct SettingsWriter {
@@ -458,11 +552,12 @@ impl SettingsWriter {
 }
 
 fn apply_settings(live: &LiveSettings, change: SettingsChange) -> Response {
-    let result = Config::update_file(&live.paths, |c| match change {
+    let result = Config::update_file(&live.paths, |c| match change.clone() {
         SettingsChange::IdleThreshold(secs) => c.tracking.idle_threshold_secs = secs,
         SettingsChange::GameSource(source) => c.games.source = source,
         SettingsChange::Media(media) => c.media = media,
         SettingsChange::Stremio(stremio) => c.stremio = stremio,
+        SettingsChange::Web(web) => c.web = web,
     });
     match result {
         Ok(config) => match change {
@@ -518,6 +613,18 @@ fn apply_settings(live: &LiveSettings, change: SettingsChange) -> Response {
                     "Stremio settings changed"
                 );
                 Response::StremioSettings(StremioSettings::from_config(&config.stremio))
+            }
+            SettingsChange::Web(_) => {
+                *live.web.lock().unwrap_or_else(PoisonError::into_inner) = config.web.clone();
+                if let Some(apps) = &live.apps {
+                    apps.set_web(config.web.clone());
+                }
+                tracing::info!(
+                    enabled = config.web.enabled,
+                    never = config.web.never.len(),
+                    "website tracking settings changed"
+                );
+                Response::WebSettings(WebSettings::from_config(&config.web))
             }
         },
         Err(e) => {
@@ -809,7 +916,9 @@ impl Engine {
         };
         let media = media_provider.as_ref().map(MediaProvider::control);
         if settings.app_tracking {
-            let init = load_apps_init(&writer, &settings.tracking, &settings.games)?;
+            let mut init = load_apps_init(&writer, &settings.tracking, &settings.games)?;
+            init.web = settings.web.clone();
+            init.excluded_sites = writer.exec_blocking(|conn| queries::excluded_websites(conn))?;
             tracing::info!(
                 known = init.known.len(),
                 excluded = init.excluded.len(),
@@ -853,6 +962,7 @@ impl Engine {
                 .map(|s| s.stremio)
                 .unwrap_or_default(),
         ));
+        let web_config = Arc::new(Mutex::new(settings.web.clone()));
         let servers = match settings.servers.clone() {
             Some(config) => {
                 let client_id = writer
@@ -924,6 +1034,7 @@ impl Engine {
                     stremio: stremio_config.clone(),
                     servers: servers_control.clone(),
                     covers: cover_store.clone(),
+                    web: web_config.clone(),
                 },
             },
             games: GamesService {
@@ -938,6 +1049,8 @@ impl Engine {
             media_config,
             servers: servers_control.clone(),
             stremio_config,
+            web_config,
+            web_browsers: Mutex::new(HashMap::new()),
             imports: imports.clone(),
             music: music_control.clone(),
             covers: cover_store,

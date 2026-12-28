@@ -112,6 +112,18 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### Website tracking and Overview layout (2026-12-28, 0.5.0)
+
+See [adr/0009-website-tracking.md](adr/0009-website-tracking.md) and the [setup guide](guides/website-tracking.md).
+
+* Browser extension (`extension/`, one script, manifests for Firefox and for Chrome / Edge / Brave) sends only the host name in front. Off by default; private windows are not recorded.
+* Helper mode of the engine executable (`browser_host.rs`), run by the browser from a copy in `<data>\browser`, relays to the engine (`report_site`). The application tracker opens `web_active` spans inside the browser's foreground span.
+* IPC protocol 12: `report_site`, `get_web_settings`, `set_web_settings`, `web_status`. Config `[web]`: `enabled`, `never`. No database change.
+* Dashboard: Settings > Websites (switch, setup steps, repair, "never record" list). The online artwork switch moved from Overview to Settings > General. The sidebar line "Private by design" is gone.
+* Overview cards are two by two (four in a row on wide windows), share the row's height, and pictures fill their side.
+* An independent review found six defects (helper blocking updates, incomplete setup without repair, Brave not registered, no retry on its own, hand-written list entries resetting the config, a span after the last input). All are fixed.
+* Checks: 561 tests passed, 10 ignored; Clippy and formatting clean. Extension script run against a simulated browser. **Not checked:** a real browser with the extension loaded.
+
 ### History, own activities, session accuracy, reliability (2026-12-28, 0.4.0)
 
 * **Totals (10):** overlapping time counts once per item, and once per kind across all items, except background runtime and open tabs, which stay a sum (`queries::merged_totals`).

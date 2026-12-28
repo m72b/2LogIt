@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use twologit_core::config::WebConfig;
 use twologit_core::{Provider, ProviderContext, UtcMillis};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -124,6 +125,25 @@ impl AppsControl {
     /// An executable's game link changed (answer, mark, unmark).
     pub fn game_link(&self, exe_key: String, link: Option<GameRef>) {
         self.send(Input::GameLink { exe_key, link });
+    }
+
+    /// Website tracking was switched on or off, or its "never" list changed.
+    pub fn set_web(&self, config: WebConfig) {
+        self.send(Input::Web(config));
+    }
+
+    /// The user excluded (or re-included) a website.
+    pub fn set_site_excluded(&self, site: String, excluded: bool) {
+        self.send(Input::SetSiteExcluded { site, excluded });
+    }
+
+    /// The site in front in `browser`, as its extension reports it.
+    pub fn site(&self, helper: u32, browser: String, site: Option<String>) {
+        self.send(Input::Site {
+            helper,
+            browser,
+            site,
+        });
     }
 
     /// Application keys playing video now (idle never applies to them).

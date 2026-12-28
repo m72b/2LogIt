@@ -29,6 +29,7 @@ use crate::error::{IpcError, Result};
 use crate::frame::{read_message, write_message};
 use crate::protocol::{EngineStatus, ErrorCode, PROTOCOL_VERSION, Request, Response};
 use crate::security::{pipe_name_for_current_user, verify_pipe_server};
+use twologit_core::query::{WebSettings, WebStatus};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSY_RETRIES: u32 = 20;
@@ -541,6 +542,47 @@ impl Client {
     pub async fn stremio_status(&mut self) -> Result<StremioStatus> {
         match roundtrip(&mut self.pipe, &Request::StremioStatus).await? {
             Response::StremioStatus(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    // ---- website tracking (protocol 12) ----
+
+    pub async fn web_settings(&mut self) -> Result<WebSettings> {
+        match roundtrip(&mut self.pipe, &Request::GetWebSettings).await? {
+            Response::WebSettings(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn set_web_settings(&mut self, settings: WebSettings) -> Result<WebSettings> {
+        match roundtrip(&mut self.pipe, &Request::SetWebSettings(settings)).await? {
+            Response::WebSettings(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn web_status(&mut self) -> Result<WebStatus> {
+        match roundtrip(&mut self.pipe, &Request::WebStatus).await? {
+            Response::WebStatus(s) => Ok(s),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// The browser helper's report. Returns whether websites are recorded.
+    pub async fn report_site(
+        &mut self,
+        browser: String,
+        helper: u32,
+        host: Option<String>,
+    ) -> Result<bool> {
+        let request = Request::ReportSite {
+            browser,
+            helper,
+            host,
+        };
+        match roundtrip(&mut self.pipe, &request).await? {
+            Response::SiteReported { recording } => Ok(recording),
             other => Err(unexpected(other)),
         }
     }

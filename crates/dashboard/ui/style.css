@@ -63,7 +63,6 @@ nav {
 .nav-group { display: grid; gap: 0.25rem; }
 .nav-divider { height: 1px; background: var(--rule); margin: 0 0.45rem; }
 .nav-bottom { display: grid; gap: 0.7rem; margin-top: auto; }
-.privacy-note { padding: 0 0.6rem; color: var(--muted); font-size: 0.75rem; }
 nav button {
   text-align: left;
   background: none;
@@ -244,6 +243,8 @@ tr.detail-row .table-wrap { margin-bottom: 0.2rem; }
 .addon-url { align-items: center; }
 .addon-url code { padding: 0.3rem 0.6rem; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; user-select: all; }
 ol.steps { margin: 0.4rem 0; padding-left: 1.4rem; }
+ol.steps li { margin: 0.35rem 0; overflow-wrap: anywhere; }
+.never-sites { width: min(100%, 28rem); min-height: 6rem; padding: 0.45rem 0.6rem; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--text); font: inherit; resize: vertical; }
 
 /* Imports (Settings) */
 details.howto { margin: 0.5rem 0; padding: 0.4rem 0.9rem; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
@@ -285,11 +286,13 @@ nav { position: sticky; top: 0; z-index: 3; height: 100vh; align-self: flex-star
 .heat-4 { --activity-fill: var(--heat-4); }
 .heatmap-legend { display: flex; align-items: center; justify-content: flex-end; gap: 0.35rem; margin-top: 0.8rem; color: var(--muted); font-size: 0.7rem; }
 .mini-heatmap-card { display: flex; flex-direction: column; justify-content: space-between; }
-.image-wall { display: flex; flex-wrap: wrap; align-items: flex-start; gap: .85rem; }
+/* Four cards: 2 x 2 or one row, never one left over. Cards of a row share its height. */
+.image-wall { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .85rem; }
+@media (min-width: 1400px) { .image-wall { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 .wall-card {
   --cover-width: 7rem;
-  flex: 1 1 calc(var(--cover-width) + 11rem);
   min-width: 0;
+  min-height: 10rem;
   display: grid;
   grid-template-columns: min(var(--cover-width), 44%) minmax(0, 1fr);
   overflow: hidden;
@@ -297,10 +300,10 @@ nav { position: sticky; top: 0; z-index: 3; height: 100vh; align-self: flex-star
   border-radius: 12px;
   background: var(--panel);
 }
-.wall-art { position: relative; display: grid; place-items: center; min-height: 6rem; background: #222224; }
+.wall-art { position: relative; display: grid; place-items: center; background: #222224; }
 .wall-card-wide .wall-art { background: linear-gradient(135deg, #76501f, #332619 75%); }
-.wall-image { display: block; width: 100%; height: auto; max-height: 14rem; object-fit: contain; }
-.wall-card-wide .wall-image { width: auto; max-width: 70%; max-height: 4rem; }
+.wall-image { position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: cover; }
+.wall-card-wide .wall-image { position: static; width: 60%; height: auto; max-width: 6rem; max-height: 6rem; object-fit: contain; }
 .wall-art-caption { position: absolute; left: .4rem; bottom: .4rem; padding: .16rem .35rem; border-radius: 3px; background: #141414dd; color: var(--text); font-size: .68rem; }
 .wall-art-whole .wall-image { object-fit: contain; filter: none; }
 .wall-credit { color: var(--muted); font-size: 0.7rem; }
@@ -419,16 +422,15 @@ nav { position: sticky; top: 0; z-index: 3; height: 100vh; align-self: flex-star
   .nav-group { display: flex; overflow-x: auto; }
   .nav-divider { display: none; }
   .nav-bottom { display: flex; margin-top: 0; }
-  .privacy-note { display: none; }
   nav button { flex: 0 0 auto; padding: 0.48rem 0.65rem; font-size: 0.82rem; }
   main { padding: 1.15rem 1rem 2rem; }
   .dashboard-grid, .calendar-layout { grid-template-columns: 1fr; }
   .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .metric-grid .metric-card:first-child { grid-column: span 2; }
-  .wall-card { flex-basis: 100%; }
   .view-head { align-items: flex-start; }
   .view-head .toolbar { width: 100%; }
 }
+@media (max-width: 600px) { .image-wall { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 480px) {
   .metric-grid, .report-metrics { grid-template-columns: 1fr; }
   .metric-grid .metric-card:first-child { grid-column: auto; }

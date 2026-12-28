@@ -3,6 +3,7 @@
 
 mod artwork;
 mod autostart;
+mod browser;
 mod engine_proc;
 mod file_dialog;
 mod single_instance;
@@ -30,7 +31,8 @@ use twologit_ipc::model::{
     MusicServiceKind, MusicServiceRecord, MusicServiceTest, SpotifySignIn, SpotifySignInStatus,
     TraktSignIn, TraktSignInStatus, TraktStatus,
 };
-use twologit_ipc::{Client, EngineStatus, ErrorCode, IpcError};
+use twologit_ipc::model::{WebSettings, WebStatus};
+use twologit_ipc::{AppPaths, Client, EngineStatus, ErrorCode, IpcError};
 
 /// Error shape returned to the page: a stable `code` to branch on and a
 /// human-readable `message` to show.
@@ -456,6 +458,55 @@ async fn stremio_status() -> CmdResult<StremioStatus> {
     Ok(client.stremio_status().await?)
 }
 
+// ---- website tracking (protocol 12) ----
+
+fn browser_error(message: String) -> CommandError {
+    CommandError {
+        code: "browser_setup_error",
+        message,
+    }
+}
+
+fn browser_setup() -> CmdResult<browser::BrowserSetup> {
+    let paths = AppPaths::resolve().map_err(|e| browser_error(e.to_string()))?;
+    Ok(browser::BrowserSetup::new(paths.data_dir(), engine_exe()?))
+}
+
+#[tauri::command]
+async fn get_web_settings() -> CmdResult<WebSettings> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.web_settings().await?)
+}
+
+/// The engine changes first (off means off whatever happens next). Turning it
+/// on then writes the extension and lets browsers start the helper; turning it
+/// off takes that away. Saving again repairs an incomplete setup. A `never`
+/// entry that is not a site name is `bad_request`.
+#[tauri::command]
+async fn set_web_settings(settings: WebSettings) -> CmdResult<WebSettings> {
+    let mut client = Client::connect_current_user().await?;
+    let saved = client.set_web_settings(settings).await?;
+    let setup = browser_setup()?;
+    if saved.enabled {
+        setup.enable().map_err(browser_error)?;
+    } else {
+        setup.disable().map_err(browser_error)?;
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn web_status() -> CmdResult<WebStatus> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.web_status().await?)
+}
+
+/// Where the extension's files are, for the setup steps.
+#[tauri::command]
+fn web_setup_info() -> CmdResult<browser::Info> {
+    browser_setup()?.info().map_err(browser_error)
+}
+
 // ---- file imports (protocol 7) ----
 
 /// Pick a Spotify / YouTube history file in the Windows file dialog and
@@ -819,6 +870,9 @@ fn main() {
     if let Ok(a) = autostart_for_this_install() {
         let _ = a.ensure_default();
     }
+    if let Ok(setup) = browser_setup() {
+        let _ = setup.refresh();
+    }
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             artwork::find_artwork,
@@ -882,6 +936,10 @@ fn main() {
             get_stremio_settings,
             set_stremio_settings,
             stremio_status,
+            get_web_settings,
+            set_web_settings,
+            web_status,
+            web_setup_info,
             import_pick_file,
             import_status,
             list_imports,

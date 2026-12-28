@@ -356,6 +356,14 @@ pub fn application_subjects(conn: &Connection) -> Result<Vec<AppSubjectState>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Websites the user excluded (they are not recorded).
+pub fn excluded_websites(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt =
+        conn.prepare("SELECT canonical_key FROM subjects WHERE kind = 'website' AND excluded = 1")?;
+    let rows = stmt.query_map([], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 // ---------------------------------------------------------------- spans
 
 const SPAN_COLUMNS: &str = "e.id, e.uuid, e.kind, e.device_id, e.source_id, \

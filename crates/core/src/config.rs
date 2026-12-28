@@ -38,6 +38,51 @@ pub struct Config {
     pub games: GamesConfig,
     pub media: MediaConfig,
     pub stremio: StremioConfig,
+    pub web: WebConfig,
+}
+
+/// `[web]`: website tracking through the browser extension (Feature 5).
+/// Changes apply live.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WebConfig {
+    /// Record which site is in front in a browser with the extension. Off
+    /// until the user turns it on.
+    pub enabled: bool,
+    /// Sites never recorded, with their subdomains (`bank.example`).
+    pub never: Vec<String>,
+}
+
+impl WebConfig {
+    /// Site names in their stored form, sorted, without duplicates. What is
+    /// not a site name is kept as it is, for `validate` to refuse.
+    pub fn normalized(mut self) -> Self {
+        for site in &mut self.never {
+            if let Some(stored) = crate::web::site_of_host(site) {
+                *site = stored;
+            }
+        }
+        self.never.sort();
+        self.never.dedup();
+        self
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.never.len() > crate::web::MAX_NEVER {
+            return Err(Error::InvalidConfig(format!(
+                "web.never has more than {} entries",
+                crate::web::MAX_NEVER
+            )));
+        }
+        for site in &self.never {
+            if crate::web::site_of_host(site).as_deref() != Some(site) {
+                return Err(Error::InvalidConfig(
+                    "web.never entries must be site names such as bank.example".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Default port of the Stremio addon listener (127.0.0.1 only).
@@ -274,6 +319,7 @@ impl Config {
         self.games.validate()?;
         self.media.validate()?;
         self.stremio.validate()?;
+        self.web.validate()?;
         Ok(())
     }
 
@@ -289,7 +335,8 @@ impl Config {
             &defaults,
             &mut unknown,
         );
-        let config: Config = toml::Value::Table(table).try_into()?;
+        let mut config: Config = toml::Value::Table(table).try_into()?;
+        config.web = config.web.normalized();
         config.validate()?;
         Ok((config, unknown))
     }
@@ -572,6 +619,15 @@ pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn never_list_accepts_hand_written_names() {
+        let text = "[web]\nnever = [\"www.Bank.example\", \"bank.example.\"]\n";
+        let (config, _) = Config::parse(text).unwrap();
+        assert_eq!(config.web.never, ["bank.example"]);
+        assert!(!config.web.enabled);
+        assert!(Config::parse("[web]\nnever = [\"https://a.example/x\"]\n").is_err());
+    }
 
     fn paths() -> (tempfile::TempDir, AppPaths) {
         let tmp = tempfile::tempdir().unwrap();

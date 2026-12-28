@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-web-setup-info"
+description = "Enables the web_setup_info command without any pre-configured scope."
+commands.allow = ["web_setup_info"]
+
+[[permission]]
+identifier = "deny-web-setup-info"
+description = "Denies the web_setup_info command without any pre-configured scope."
+commands.deny = ["web_setup_info"]

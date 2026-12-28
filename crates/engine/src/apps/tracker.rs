@@ -31,12 +31,17 @@
 //! * Media (Feature 7a, ADR 0005): processes of known local video players are
 //!   reported to [`PlayerHooks`] (start and exact exit), and idle never
 //!   applies while the app in front plays video ([`Input::MediaPlaying`]).
+//! * Websites (Feature 5, ADR 0009): the browser extension reports the host
+//!   name in front ([`Input::Site`]). It becomes a `web_active` span only
+//!   inside the foreground span of that browser, so idle, lock and sleep end
+//!   it too. A report counts for [`SITE_LEASE_MS`]; the extension repeats it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 
-use twologit_core::config::IDLE_THRESHOLD_RANGE_SECS;
+use twologit_core::config::{IDLE_THRESHOLD_RANGE_SECS, WebConfig};
 use twologit_core::query::GameSignal;
+use twologit_core::web::site_matches;
 use twologit_core::{
     ActivityKind, EndReason, MetaKey, ProviderEvent, ProviderMetadata, SharedSink, SourceId,
     SourceKind, SpanKey, SpanStart, SubjectKind, SubjectRef, TzOffsetMin, UtcMillis,
@@ -80,6 +85,11 @@ pub const PENDING_MAX_RETRIES: u32 = 12;
 /// At most this many processes are watched per application; the rest are
 /// found by the re-scan when the watched ones have exited.
 pub const MAX_WATCHED_PER_APP: usize = 64;
+/// A reported site that was not repeated for this long is no longer in front
+/// (the extension repeats it every 20 s; it may have been removed).
+pub const SITE_LEASE_MS: u64 = 65_000;
+/// Browser helpers remembered at once (one per open browser profile).
+const MAX_SITE_REPORTS: usize = 32;
 /// Remembered recently exited processes (guards against re-adopting a
 /// process that is still listed while it is being torn down).
 const MAX_DEAD: usize = 256;
@@ -342,6 +352,20 @@ pub enum Input {
     MediaPlaying {
         keys: Vec<String>,
     },
+    /// Website tracking settings.
+    Web(WebConfig),
+    /// The user excluded (or re-included) a website.
+    SetSiteExcluded {
+        site: String,
+        excluded: bool,
+    },
+    /// The site in front in `browser` (an application key), reported by the
+    /// helper process `helper`; `None`: no site.
+    Site {
+        helper: u32,
+        browser: String,
+        site: Option<String>,
+    },
     /// End the provider thread (handled by the thread loop).
     Stop,
 }
@@ -359,6 +383,20 @@ pub struct AppsInit {
     pub games: GamesInit,
     /// `[games] extra_game_folders` (used by the OS layer).
     pub extra_game_folders: Vec<String>,
+    /// `[web]`.
+    pub web: WebConfig,
+    /// Websites the user excluded.
+    pub excluded_sites: Vec<String>,
+}
+
+/// What one browser helper last said.
+struct SiteReport {
+    browser: String,
+    site: Option<String>,
+    /// Order in which the site changed: the latest one is in front.
+    changed: u64,
+    at_ms: UtcMillis,
+    mono_ms: u64,
 }
 
 /// One application as resolved from a window or process.
@@ -464,6 +502,13 @@ pub struct Tracker<O: AppOs> {
     /// Last moment idle was known not to apply to the app in front (video,
     /// game, full screen): idle ends are never backdated before it.
     exempt_seen: Option<(String, UtcMillis)>,
+    // ---- websites
+    web: WebConfig,
+    excluded_sites: HashSet<String>,
+    site_reports: HashMap<u32, SiteReport>,
+    site_changes: u64,
+    /// The open `web_active` span: site and start.
+    site_open: Option<(String, UtcMillis)>,
 }
 
 impl<O: AppOs> Tracker<O> {
@@ -533,6 +578,11 @@ impl<O: AppOs> Tracker<O> {
             player_hooks: None,
             media_video: HashSet::new(),
             exempt_seen: None,
+            web: init.web,
+            excluded_sites: init.excluded_sites.into_iter().collect(),
+            site_reports: HashMap::new(),
+            site_changes: 0,
+            site_open: None,
         }
     }
 
@@ -627,6 +677,26 @@ impl<O: AppOs> Tracker<O> {
             Input::GameMode { enabled } => self.set_games_enabled(enabled),
             Input::GameLink { exe_key, link } => self.game_link_changed(&exe_key, link),
             Input::MediaPlaying { keys } => self.set_media_playing(keys),
+            Input::Web(config) => {
+                self.web = config;
+                if !self.web.enabled {
+                    self.site_reports.clear();
+                }
+                self.sync_site(self.os.now_ms(), EndReason::UserEdit);
+            }
+            Input::SetSiteExcluded { site, excluded } => {
+                if excluded {
+                    self.excluded_sites.insert(site);
+                } else {
+                    self.excluded_sites.remove(&site);
+                }
+                self.sync_site(self.os.now_ms(), EndReason::UserEdit);
+            }
+            Input::Site {
+                helper,
+                browser,
+                site,
+            } => self.site_reported(helper, browser, site),
             Input::Stop => {}
         }
         self.reschedule_snapshot();
@@ -641,6 +711,7 @@ impl<O: AppOs> Tracker<O> {
             self.pending_retry.map(|(_, _, at)| at),
             self.deferred_end.as_ref().map(|(_, _, at)| *at),
             self.fullscreen_check_at,
+            self.site_lease_ends_at(),
         ]
         .into_iter()
         .flatten()
@@ -673,6 +744,7 @@ impl<O: AppOs> Tracker<O> {
             self.fullscreen_check_at = None;
             self.check_fullscreen_candidate();
         }
+        self.expire_site_reports(now);
         if self.snapshot_at.is_some_and(|at| at <= now) {
             self.snapshot_at = None;
             self.snapshot();
@@ -894,6 +966,7 @@ impl<O: AppOs> Tracker<O> {
             fg.open_since = Some(at);
         }
         self.idle_check_at = Some(self.os.mono_ms() + ACTIVE_IDLE_CHECK_MS);
+        self.sync_site(at, EndReason::Superseded);
         self.check_fullscreen_candidate();
     }
 
@@ -903,6 +976,7 @@ impl<O: AppOs> Tracker<O> {
             return;
         };
         let key = fg.key.clone();
+        self.end_site(at.max(since), reason);
         self.emit_end(&key, ActivityKind::AppForeground, at.max(since), reason);
     }
 
@@ -916,6 +990,7 @@ impl<O: AppOs> Tracker<O> {
             return;
         };
         let key = fg.key.clone();
+        self.end_site(at.max(since), EndReason::Superseded);
         self.flush_deferred_end(EndReason::Superseded);
         let deadline = self.os.mono_ms() + LOCK_GRACE_MS;
         self.deferred_end = Some((key, at.max(since), deadline));
@@ -927,6 +1002,142 @@ impl<O: AppOs> Tracker<O> {
             self.emit_end(&key, ActivityKind::AppForeground, at, reason);
         }
     }
+
+    // ------------------------------------------------------------ websites
+
+    fn site_reported(&mut self, helper: u32, browser: String, site: Option<String>) {
+        if !self.web.enabled {
+            return;
+        }
+        let (at_ms, mono_ms) = (self.os.now_ms(), self.os.mono_ms());
+        let same = self
+            .site_reports
+            .get(&helper)
+            .filter(|r| r.browser == browser && r.site == site)
+            .map(|r| r.changed);
+        let changed = same.unwrap_or_else(|| {
+            self.site_changes += 1;
+            self.site_changes
+        });
+        if site.is_none() {
+            // Nothing to remember.
+            self.site_reports.remove(&helper);
+        } else if self.site_reports.len() < MAX_SITE_REPORTS
+            || self.site_reports.contains_key(&helper)
+        {
+            self.site_reports.insert(
+                helper,
+                SiteReport {
+                    browser,
+                    site,
+                    changed,
+                    at_ms,
+                    mono_ms,
+                },
+            );
+        }
+        self.sync_site(at_ms, EndReason::Superseded);
+    }
+
+    /// The site to record now: what the browser with an open foreground span
+    /// reported last, unless the user does not want it recorded.
+    fn site_in_front(&self) -> Option<&str> {
+        let fg = self.fg.as_ref().filter(|f| f.open_since.is_some())?;
+        let site = self
+            .site_reports
+            .values()
+            .filter(|r| r.browser == fg.key)
+            .max_by_key(|r| r.changed)?
+            .site
+            .as_deref()?;
+        let recorded = self.web.enabled
+            && !self.excluded_sites.contains(site)
+            && !self.web.never.iter().any(|rule| site_matches(site, rule));
+        recorded.then_some(site)
+    }
+
+    /// Make the open `web_active` span match the site in front, from `at`.
+    fn sync_site(&mut self, at: UtcMillis, reason: EndReason) {
+        let site = self.site_in_front().map(str::to_owned);
+        if self.site_open.as_ref().map(|(open, _)| open) == site.as_ref() {
+            return;
+        }
+        if site.is_some() && self.user_idle(self.os.idle_ms()) {
+            // The page changed by itself: the next idle check ends the open
+            // spans at the last input.
+            return;
+        }
+        self.end_site(at, reason);
+        let Some(site) = site else { return };
+        let Some((browser, since)) = self
+            .fg
+            .as_ref()
+            .and_then(|f| Some((f.key.clone(), f.open_since?)))
+        else {
+            return;
+        };
+        let Ok(subject) = SubjectRef::website(&site) else {
+            return;
+        };
+        let at = at.max(since);
+        let mut start = SpanStart::observed(
+            self.site_span_key(),
+            subject,
+            ActivityKind::WebActive,
+            at,
+            self.os.tz_offset_min(),
+        );
+        start.parent = Some(self.span_key(&browser, ActivityKind::AppForeground));
+        let mut meta = ProviderMetadata::new();
+        if meta.insert(MetaKey::Browser, browser.as_str()).is_ok() {
+            start.metadata = Some(meta);
+        }
+        self.sink.emit(ProviderEvent::SpanStarted(start));
+        self.site_open = Some((site, at));
+    }
+
+    fn end_site(&mut self, at: UtcMillis, reason: EndReason) {
+        let Some((_, since)) = self.site_open.take() else {
+            return;
+        };
+        let key = self.site_span_key();
+        self.sink.emit(ProviderEvent::SpanEnded {
+            key,
+            at_ms: at.max(since),
+            tz_offset_min: self.os.tz_offset_min(),
+            reason,
+        });
+    }
+
+    /// One key for all sites: at most one is open (a name no application key
+    /// can have).
+    fn site_span_key(&mut self) -> SpanKey {
+        self.span_key("\u{1}site", ActivityKind::WebActive)
+    }
+
+    fn site_lease_ends_at(&self) -> Option<u64> {
+        let oldest = self.site_reports.values().map(|r| r.mono_ms).min()?;
+        Some(oldest + SITE_LEASE_MS)
+    }
+
+    /// Forget reports that were not repeated. The open span ends when its
+    /// site was last heard of.
+    fn expire_site_reports(&mut self, mono_now: u64) {
+        let mut last_heard = None;
+        let front = self.fg.as_ref().map(|f| f.key.clone());
+        self.site_reports.retain(|_, r| {
+            let keep = r.mono_ms + SITE_LEASE_MS > mono_now;
+            if !keep && front.as_ref() == Some(&r.browser) {
+                last_heard = last_heard.max(Some(r.at_ms));
+            }
+            keep
+        });
+        if let Some(at) = last_heard {
+            self.sync_site(at, EndReason::Superseded);
+        }
+    }
+
+    // ------------------------------------------------------------ idle
 
     /// Whether `idle_ms` without input counts as idle, given the
     /// full-screen state (see [`Fullscreen`]).

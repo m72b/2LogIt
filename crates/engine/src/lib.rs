@@ -2,6 +2,7 @@
 //! The `2logit-engine` binary in `main.rs` is a thin wrapper.
 
 pub mod apps;
+pub mod browser_host;
 pub mod cli;
 pub mod clock;
 mod engine;

@@ -79,6 +79,11 @@ export const api = {
   stremioSettings: () => invoke("get_stremio_settings"),
   setStremioSettings: (settings) => invoke("set_stremio_settings", { settings }),
   stremioStatus: () => invoke("stremio_status"),
+  // website tracking (protocol 12)
+  webSettings: () => invoke("get_web_settings"),
+  setWebSettings: (settings) => invoke("set_web_settings", { settings }),
+  webStatus: () => invoke("web_status"),
+  webSetupInfo: () => invoke("web_setup_info"),
   // file imports (protocol 7). importPickFile opens the Windows file dialog
   // (kind "auto" | "spotify" | "youtube") and starts the import; it resolves
   // to the ImportRecord (state "running"), or null if the dialog was closed.

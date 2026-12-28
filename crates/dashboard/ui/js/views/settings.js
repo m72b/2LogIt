@@ -6,7 +6,9 @@ import { mountView } from "../view.js";
 import { importsBlock } from "./imports.js";
 import { mediaServersBlock, stremioBlock } from "./media-servers.js";
 import { musicServicesBlock } from "./music-services.js";
+import { onlineArtworkSection } from "./online-artwork.js";
 import { traktBlock } from "./trakt.js";
+import { websitesBlock } from "./websites.js";
 
 const AUTOSTART_TEXT = {
   disabled_by_windows:
@@ -20,6 +22,7 @@ const categories = [
   ["media", "Media"],
   ["music", "Music services"],
   ["servers", "Media connections"],
+  ["websites", "Websites"],
   ["imports", "File imports"],
 ];
 let category = "general";
@@ -590,6 +593,7 @@ export function settings(container, technicalViews, openView) {
           engineSection(status, statusError),
           startup ? autostartSection(startup) : el("p", { role: "alert" }, describeError(startupError).text),
           idleSection(status, idle, idleError),
+          onlineArtworkSection(),
           diagnostics("Developer options", el("div", { class: "toolbar" },
             technicalViews.map(([id, label]) => el("button", {
               type: "button",
@@ -621,6 +625,11 @@ export function settings(container, technicalViews, openView) {
           stremioBlock(stremio, stremioStatus, stremioError),
           traktBlock(trakt, traktError),
         );
+      } else if (selected === "websites") {
+        const [[web, webError], [webStatus], [setup, setupError]] = await Promise.all([
+          readSettings(api.webSettings), readSettings(api.webStatus), readSettings(api.webSetupInfo),
+        ]);
+        panels.push(websitesBlock(web, webStatus, setup, webError || setupError));
       } else if (selected === "imports") {
         panels.push(importsBlock());
       }

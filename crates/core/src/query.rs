@@ -1283,6 +1283,48 @@ pub struct PlexPinStatus {
     pub server: Option<MediaServerRecord>,
 }
 
+/// `get_web_settings` / `set_web_settings` (`[web]` in `config.toml`).
+/// Applied live.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSettings {
+    /// Record the site in front in browsers with the extension.
+    pub enabled: bool,
+    /// Sites never recorded, with their subdomains.
+    pub never: Vec<String>,
+}
+
+impl WebSettings {
+    pub fn from_config(c: &crate::config::WebConfig) -> Self {
+        Self {
+            enabled: c.enabled,
+            never: c.never.clone(),
+        }
+    }
+
+    pub fn to_config(&self) -> crate::config::WebConfig {
+        crate::config::WebConfig {
+            enabled: self.enabled,
+            never: self.never.clone(),
+        }
+        .normalized()
+    }
+}
+
+/// `web_status`: the browsers whose extension reported since the engine
+/// started.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebStatus {
+    pub enabled: bool,
+    pub browsers: Vec<WebBrowser>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebBrowser {
+    /// Executable name (`firefox.exe`).
+    pub browser: String,
+    pub last_report_utc_ms: UtcMillis,
+}
+
 /// `get_stremio_settings` / `set_stremio_settings` (`[stremio]` in
 /// `config.toml`). Applied live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

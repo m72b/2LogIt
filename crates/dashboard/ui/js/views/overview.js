@@ -5,6 +5,7 @@ import { calendarActivity, dailyActivity, dateKey, groupedActivity, heatLevel, m
 import { mountView } from "../view.js";
 
 import { activityEntries, activityList } from "./activity-list.js";
+import { onlineArtworkEnabled } from "./online-artwork.js";
 
 const kinds = {
   application: "Apps & sites",
@@ -22,12 +23,6 @@ const kinds = {
   audiobook: "Other media",
   custom: "My activities",
 };
-
-const artworkPreference = "2logit.overview.onlineArtwork";
-let artworkEnabled = false;
-try {
-  artworkEnabled = localStorage.getItem(artworkPreference) === "enabled";
-} catch {}
 
 function activityType(span) {
   return kinds[span.effective_subject_kind] || humanize(span.kind);
@@ -186,26 +181,12 @@ export function overview(container) {
     }
     const recent = activityEntries(spans, weekStart, now.getTime()).slice(0, 6);
     const wall = el("section", { class: "image-wall" });
-    let wallGeneration = 0;
-    function renderWall() {
-      const generation = ++wallGeneration;
-      const allowOnline = () => artworkEnabled && generation === wallGeneration;
-      wall.replaceChildren(
-        wallCard("Top app or site", topByType("Apps & sites"), allowOnline, "wall-card-wide"),
-        wallCard("Top game", topByType("Games"), allowOnline),
-        wallCard("Top music", topByType("Music"), allowOnline),
-        wallCard("Top shows and media", topByType("Shows & movies") || topByType("Other media"), allowOnline),
-      );
-    }
-    const artworkToggle = el("input", { type: "checkbox", checked: artworkEnabled, "aria-describedby": "overview-artwork-disclosure" });
-    artworkToggle.addEventListener("change", () => {
-      artworkEnabled = artworkToggle.checked;
-      try {
-        localStorage.setItem(artworkPreference, artworkEnabled ? "enabled" : "disabled");
-      } catch {}
-      renderWall();
-    });
-    renderWall();
+    wall.append(
+      wallCard("Top app or site", topByType("Apps & sites"), onlineArtworkEnabled, "wall-card-wide"),
+      wallCard("Top game", topByType("Games"), onlineArtworkEnabled),
+      wallCard("Top music", topByType("Music"), onlineArtworkEnabled),
+      wallCard("Top shows and media", topByType("Shows & movies") || topByType("Other media"), onlineArtworkEnabled),
+    );
     out.append(
       el("section", { class: "overview-intro" }, el("h2", {}, "A week at a glance"),
         el("button", { type: "button", class: "text-button", onclick: () => document.querySelector('[data-view="reports"]').click() }, "View reports →")),
@@ -217,10 +198,6 @@ export function overview(container) {
       el("div", { class: "dashboard-grid" },
         el("section", { class: "surface-card week-card" }, el("div", { class: "section-heading" }, el("div", {}, el("p", { class: "eyebrow" }, "Activity rhythm"), el("h2", {}, "Last 7 days")), el("span", { class: "mono muted" }, formatDuration(weekTotal))), el("div", { class: "week-bars" }, bars)),
         el("section", { class: "surface-card mini-heatmap-card" }, el("div", { class: "section-heading" }, el("div", {}, el("h2", {}, "Weekly heatmap")), el("button", { type: "button", class: "text-button", onclick: () => document.querySelector('[data-view="calendar"]').click() }, "Open calendar →")), weeklyHeatmap(weekDate, groups), el("div", { class: "heatmap-legend" }, "Less", ...[1, 2, 3, 4].map((level) => el("span", { class: `heatmap-cell heat-${level}` })), "More")),
-        el("section", { class: "surface-card recent-card" },
-          el("label", {}, artworkToggle, " Look up online artwork"),
-          el("p", { id: "overview-artwork-disclosure", class: "muted" }, "This sends app, website, artist, game, movie and show names to Wikidata, artist names to Deezer and Wikipedia, and artist, track, movie and show names to Apple. Artwork downloads send image identifiers to Wikimedia, Deezer, Apple, Steam or MetaHub. These services receive your IP address."),
-        ),
         wall,
         el("details", { class: "surface-card recent-card" }, el("summary", {}, "Recent activity", el("small", { class: "muted" }, `${recent.length} recently active`)), activityList(recent, "Your recent activity will appear here.")),
       ),
