@@ -19,6 +19,12 @@ export const api = {
   // Resolves to the engine status (paused_until_ms).
   setPause: (minutes) => invoke("set_pause", { minutes }),
   dbInfo: () => invoke("db_info"),
+  // "Clean up old entries" (protocol 15). cleanupPreview resolves to
+  // {entries: {app_foreground, web_active, app_running, total}, db_file_bytes};
+  // cleanupRun copies the database, deletes those entries and resolves to
+  // {deleted: {...same counts}, backup_path} (backup_path null: nothing found).
+  cleanupPreview: () => invoke("cleanup_preview"),
+  cleanupRun: () => invoke("cleanup_run"),
   devices: () => invoke("list_devices"),
   sources: () => invoke("list_sources"),
   categories: () => invoke("list_categories"),

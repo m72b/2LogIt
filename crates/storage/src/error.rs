@@ -98,6 +98,11 @@ pub enum Error {
     #[error("database schema version {found} does not match this build ({expected})")]
     SchemaMismatch { found: i64, expected: i64 },
 
+    /// The copy of the database could not be made (disk full, ...); the
+    /// message names what failed, never a path.
+    #[error("could not copy the database: {0}")]
+    Backup(String),
+
     /// A stored value is not valid for its column (corrupt or foreign data).
     #[error("invalid stored value in {column}: {value}")]
     BadStoredValue { column: &'static str, value: String },

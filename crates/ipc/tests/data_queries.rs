@@ -239,11 +239,25 @@ impl EngineApi for FakeData {
                 truncated: false,
             }),
             DataQuery::SongCovers(q) => song_covers_at_the_budget(&q.subject_ids),
+            DataQuery::CleanupPreview => {
+                Response::CleanupPreview(twologit_ipc::model::CleanupPreview {
+                    entries: cleanup_counts(),
+                    db_file_bytes: 4096,
+                })
+            }
         };
         Box::pin(async move { response })
     }
 
     fn command(&self, command: Command) -> QueryFuture {
+        if command == Command::CleanupRun {
+            return Box::pin(async {
+                Response::CleanupDone(twologit_ipc::model::CleanupResult {
+                    deleted: cleanup_counts(),
+                    backup_path: Some(r"C:\data\2logit.db.before-cleanup-20261228-153045".into()),
+                })
+            });
+        }
         assert_eq!(
             command,
             Command::GamelobbyCoverFiles {
@@ -255,6 +269,15 @@ impl EngineApi for FakeData {
                 files: vec!["cover.png".into()],
             }
         })
+    }
+}
+
+fn cleanup_counts() -> twologit_ipc::model::CleanupCounts {
+    twologit_ipc::model::CleanupCounts {
+        app_foreground: 10,
+        web_active: 2,
+        app_running: 3,
+        total: 15,
     }
 }
 
@@ -388,6 +411,13 @@ async fn every_data_request_roundtrips() {
     );
     let spotify = &covers.items[1].cover.as_ref().unwrap();
     assert!(!spotify.exportable);
+    // Clean-up (protocol 15).
+    let preview = c.cleanup_preview().await.unwrap();
+    assert_eq!(preview.entries, cleanup_counts());
+    assert_eq!(preview.db_file_bytes, 4096);
+    let done = c.cleanup_run().await.unwrap();
+    assert_eq!(done.deleted.total, 15);
+    assert!(done.backup_path.unwrap().ends_with("20261228-153045"));
 
     // The connection stays usable after an error.
     c.ping().await.unwrap();

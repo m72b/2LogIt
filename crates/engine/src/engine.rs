@@ -25,6 +25,7 @@ use twologit_storage::{
 };
 
 use crate::apps::{AppsControl, AppsInit, AppsProvider, GamesInit, SessionChange};
+use crate::cleanup::Cleanup;
 use crate::clock::SystemClock;
 use crate::error::{EngineError, Result};
 use crate::games::gamelobby::{self, GlConfig, GlControl, GlImporter};
@@ -162,6 +163,8 @@ struct EngineService {
     covers: CoverStore,
     /// Holds the user's pause.
     system: Arc<SystemEvents>,
+    /// "Clean up old entries".
+    cleanup: Cleanup,
 }
 
 impl EngineApi for EngineService {
@@ -314,6 +317,7 @@ impl EngineApi for EngineService {
                     Response::error(ErrorCode::Unavailable, "music services are not available")
                 }),
             },
+            Command::CleanupRun => self.cleanup.run(),
         }
     }
 }
@@ -1013,7 +1017,7 @@ impl Engine {
             clock: clock.clone(),
             cap_bytes: twologit_storage::song_covers::TOTAL_CAP_BYTES,
         };
-        let reader = Reader::start_with_covers(db_path, clock.clone(), covers.clone())
+        let reader = Reader::start_with_covers(db_path.clone(), clock.clone(), covers.clone())
             .map_err(EngineError::Thread)?;
 
         // Game candidates answered while their session was still open (and
@@ -1224,6 +1228,12 @@ impl Engine {
             music: music_control.clone(),
             covers: cover_store,
             system: system_events.clone(),
+            cleanup: Cleanup {
+                writer: writer.client(),
+                clock: clock.clone(),
+                db_path,
+                running: Arc::new(AtomicBool::new(false)),
+            },
         });
         let server = IpcServer::serve(listener, api, ServerTimeouts::default());
 

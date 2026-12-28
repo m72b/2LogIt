@@ -5,6 +5,7 @@
 //! writer thread ([`WriterHandle`]) owns the read-write connection; queries
 //! use a separate [`ReadOnlyDatabase`].
 
+pub mod cleanup;
 pub mod clock;
 mod db;
 pub mod edits;
@@ -27,7 +28,9 @@ pub mod trakt;
 pub mod writer;
 
 pub use clock::{Clock, UtcClock};
-pub use db::{Database, LOCAL_DEVICE_NAME, ReadOnlyDatabase};
+pub use db::{
+    CLEANUP_BACKUP_INFIX, Database, LOCAL_DEVICE_NAME, ReadOnlyDatabase, back_up_before_cleanup,
+};
 pub use error::{Error, Result};
 pub use meta::AppMeta;
 pub use writer::{WriterClient, WriterConfig, WriterHandle, WriterStats};

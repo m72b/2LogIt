@@ -4,6 +4,7 @@ import { startEngineButton } from "../engine-controls.js";
 import { formatTime } from "../format.js";
 import { onPauseChange, pauseControls } from "../pause.js";
 import { mountView } from "../view.js";
+import { cleanupSection } from "./cleanup.js";
 import { importsBlock } from "./imports.js";
 import { mediaServersBlock, stremioBlock } from "./media-servers.js";
 import { musicServicesBlock } from "./music-services.js";
@@ -603,6 +604,7 @@ export function settings(container, technicalViews, openView) {
           startup ? autostartSection(startup) : el("p", { role: "alert" }, describeError(startupError).text),
           idleSection(status, idle, idleError),
           onlineArtworkSection(),
+          cleanupSection(Boolean(status)),
           diagnostics("Developer options", el("div", { class: "toolbar" },
             technicalViews.map(([id, label]) => el("button", {
               type: "button",

@@ -326,6 +326,20 @@
 //!   `bad_request`), `"minutes":null` ends the pause. Answer: `status`.
 //!   `EngineStatus` gained `paused_until_ms`; `SpanQuery` gained
 //!   `skip_short`.
+//! * 15: "Clean up old entries" (records `CleanupCounts`, `CleanupPreview`,
+//!   `CleanupResult` in `twologit_core::query`). Both are slow database work
+//!   (35 s timeout).
+//!   - `{"type":"cleanup_preview"}` (reader thread) -> `{"type":
+//!     "cleanup_preview","entries":{"app_foreground":..,"web_active":..,
+//!     "app_running":..,"total":..},"db_file_bytes":..}`: what a clean-up
+//!     would delete now.
+//!   - `{"type":"cleanup_run"}` (engine) -> `{"type":"cleanup_done",
+//!     "deleted":{..same counts..},"backup_path":"C:\\...\\2logit.db.
+//!     before-cleanup-20261228-153045"|null}`. Copies the database next to
+//!     it first and deletes nothing if that fails (`internal`); deletes in
+//!     batches, tracking goes on in between; `backup_path` is null when
+//!     nothing was found. `conflict` while a clean-up runs. A run that
+//!     outlasts the timeout finishes anyway (ask for a preview again).
 
 use serde::{Deserialize, Serialize};
 use twologit_core::GameSource;
@@ -339,6 +353,7 @@ use twologit_core::query::{
     SourceRecord, SpanDetail, SpanQuery, SpanRecord, StremioSettings, StremioStatus, SubjectQuery,
     SubjectRecord, Totals, TotalsQuery,
 };
+use twologit_core::query::{CleanupPreview, CleanupResult};
 use twologit_core::query::{HistoryEdit, SongCovers, SongCoversQuery};
 use twologit_core::query::{
     MusicServiceKind, MusicServiceRecord, MusicServiceTest, SpotifySignIn, SpotifySignInStatus,
@@ -349,7 +364,7 @@ use twologit_core::secret::SecretString;
 
 /// Bump on any incompatible change to the messages below or to the records
 /// in `twologit_core::query`.
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 
 /// Longest pause of tracking (`set_pause`).
 pub const MAX_PAUSE_MINUTES: u32 = 24 * 60;
@@ -644,6 +659,12 @@ pub enum Request {
     // ---- song covers (protocol 10) ----
     /// -> [`Response::SongCovers`]. Fields of [`SongCoversQuery`] are inline.
     GetSongCovers(SongCoversQuery),
+
+    // ---- clean-up (protocol 15) ----
+    /// -> [`Response::CleanupPreview`]
+    CleanupPreview,
+    /// -> [`Response::CleanupDone`]
+    CleanupRun,
 }
 
 impl Request {
@@ -666,6 +687,9 @@ impl Request {
                 // Music services (protocol 8).
                 | Request::TestMusicService { .. }
                 | Request::MusicServiceSyncNow { .. }
+                // Clean-up (protocol 15): a pass over every span.
+                | Request::CleanupPreview
+                | Request::CleanupRun
         )
     }
 }
@@ -848,6 +872,8 @@ pub enum Command {
     },
     Import(ImportCommand),
     Music(MusicServiceCommand),
+    /// Delete the entries `cleanup_preview` counts (protocol 15).
+    CleanupRun,
 }
 
 impl Command {
@@ -1062,6 +1088,7 @@ impl Command {
                     service_id: *service_id,
                 })
             }
+            Request::CleanupRun => Command::CleanupRun,
             _ => return None,
         })
     }
@@ -1076,7 +1103,9 @@ pub enum DataQuery {
     Categories,
     Subjects(SubjectQuery),
     Spans(SpanQuery),
-    Span { id: i64 },
+    Span {
+        id: i64,
+    },
     Totals(TotalsQuery),
     ReportTotals(TotalsQuery),
     ActivityDaily(ActivityDailyQuery),
@@ -1088,6 +1117,8 @@ pub enum DataQuery {
     MediaViewsDaily(MediaViewsDailyQuery),
     MediaLibrary(MediaLibraryQuery),
     SongCovers(SongCoversQuery),
+    /// What a clean-up would delete (protocol 15).
+    CleanupPreview,
 }
 
 impl DataQuery {
@@ -1112,6 +1143,7 @@ impl DataQuery {
             Request::MediaViewsDaily(q) => DataQuery::MediaViewsDaily(q.clone()),
             Request::ListMedia(q) => DataQuery::MediaLibrary(q.clone()),
             Request::GetSongCovers(q) => DataQuery::SongCovers(q.clone()),
+            Request::CleanupPreview => DataQuery::CleanupPreview,
             Request::Hello { .. }
             | Request::Ping
             | Request::GetStatus
@@ -1172,7 +1204,8 @@ impl DataQuery {
             | Request::SpotifySignInPoll { .. }
             | Request::TestMusicService { .. }
             | Request::MusicServiceSyncNow { .. }
-            | Request::MusicServiceStatus { .. } => {
+            | Request::MusicServiceStatus { .. }
+            | Request::CleanupRun => {
                 return None;
             }
         })
@@ -1266,6 +1299,10 @@ pub enum Response {
     TraktSignInStatus(TraktSignInStatus),
     /// Answer to `get_song_covers` (protocol 10).
     SongCovers(SongCovers),
+    /// Answer to `cleanup_preview` (protocol 15).
+    CleanupPreview(CleanupPreview),
+    /// Answer to `cleanup_run` (protocol 15).
+    CleanupDone(CleanupResult),
     Error {
         code: ErrorCode,
         message: String,
@@ -1795,9 +1832,46 @@ mod tests {
                 .unwrap()
                 .starts_with(r#"{"type":"music_service_test""#)
         );
-        assert_eq!(PROTOCOL_VERSION, 14);
+        assert_eq!(PROTOCOL_VERSION, 15);
         let pause = serde_json::to_string(&Request::SetPause { minutes: Some(60) }).unwrap();
         assert_eq!(pause, r#"{"type":"set_pause","minutes":60}"#);
+    }
+
+    #[test]
+    fn cleanup_wire_forms() {
+        let r: Request = serde_json::from_str(r#"{"type":"cleanup_preview"}"#).unwrap();
+        assert_eq!(DataQuery::from_request(&r), Some(DataQuery::CleanupPreview));
+        assert_eq!(Command::from_request(&r), None);
+        assert!(r.is_network());
+        let r: Request = serde_json::from_str(r#"{"type":"cleanup_run"}"#).unwrap();
+        assert_eq!(Command::from_request(&r), Some(Command::CleanupRun));
+        assert_eq!(DataQuery::from_request(&r), None);
+        assert!(r.is_network());
+        let entries = twologit_core::query::CleanupCounts {
+            app_foreground: 1,
+            web_active: 2,
+            app_running: 3,
+            total: 6,
+        };
+        let preview = Response::CleanupPreview(CleanupPreview {
+            entries,
+            db_file_bytes: 4096,
+        });
+        assert_eq!(
+            serde_json::to_string(&preview).unwrap(),
+            r#"{"type":"cleanup_preview","entries":{"app_foreground":1,"web_active":2,"app_running":3,"total":6},"db_file_bytes":4096}"#
+        );
+        let done = Response::CleanupDone(CleanupResult {
+            deleted: entries,
+            backup_path: None,
+        });
+        let json = serde_json::to_string(&done).unwrap();
+        assert!(
+            json.starts_with(r#"{"type":"cleanup_done","deleted":{"#),
+            "{json}"
+        );
+        assert!(json.ends_with(r#""backup_path":null}"#), "{json}");
+        assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), done);
     }
 
     #[test]

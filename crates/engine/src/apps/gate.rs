@@ -7,12 +7,13 @@
 //!   front for [`MIN_FRONT_MS`]; anything shorter is dropped.
 //! * `app_running`: held until the application was in front that long during
 //!   this run. A program that only runs in the background is never stored.
-//!   One that was hidden for a while starts when it came to the front.
+//!   One that was hidden for a while starts when it came to the front. Once
+//!   used, it counts again right after a pause or sleep, until it exits.
 //! * [`HOST_EXECUTABLES`] get no `app_running` at all.
 //!
 //! Everything else (game sessions) passes unchanged.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use twologit_core::{ActivityKind, ProviderEvent, SharedSink, SpanKey, SpanStart, UtcMillis};
 
@@ -62,6 +63,8 @@ pub struct Gate {
     held: Vec<Held>,
     /// Running spans of applications not used yet.
     unused: HashMap<SpanKey, SpanStart>,
+    /// Running applications that were used and have not exited since.
+    used: HashSet<SpanKey>,
 }
 
 impl Gate {
@@ -71,6 +74,7 @@ impl Gate {
             pass_all,
             held: Vec::new(),
             unused: HashMap::new(),
+            used: HashSet::new(),
         }
     }
 
@@ -93,7 +97,7 @@ impl Gate {
                     let due = (mono + MIN_FRONT_MS).saturating_sub(already);
                     self.held.push(Held { start, due });
                 }
-                ActivityKind::AppRunning => {
+                ActivityKind::AppRunning if !self.used.contains(&start.key) => {
                     self.unused.insert(start.key.clone(), start);
                 }
                 _ => self.sink.emit(ProviderEvent::SpanStarted(start)),
@@ -113,6 +117,13 @@ impl Gate {
             }
             other => self.sink.emit(other),
         }
+    }
+
+    /// The application with this running span ended or is no longer tracked
+    /// (also during a pause, when it has no open span): a new run of it has
+    /// to be used again.
+    pub fn forget(&mut self, running: &SpanKey) {
+        self.used.remove(running);
     }
 
     /// When the next held span is due.
@@ -139,6 +150,7 @@ impl Gate {
                 if start.at_ms - run.at_ms > LAUNCH_MS {
                     run.at_ms = start.at_ms;
                 }
+                self.used.insert(run.key.clone());
                 self.sink.emit(ProviderEvent::SpanStarted(run));
             }
         }

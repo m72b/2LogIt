@@ -1190,6 +1190,67 @@ fn consoles_count_only_in_front() {
 }
 
 #[test]
+fn a_used_program_keeps_running_after_a_pause_or_sleep() {
+    let mut h = Harness::gated(AppsInit::default());
+    h.spawn(10, "a.exe", Some("A"), 500);
+    h.spawn(20, "b.exe", Some("B"), 600);
+    h.window(1, 10, "W");
+    h.window(2, 20, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.focus(2, 10_000);
+    h.advance_to(20_000);
+    h.events();
+    for (sleep, wake) in [(30_000, 100_000), (200_000, 300_000)] {
+        h.advance_to(sleep);
+        h.input(Input::Suspend {
+            at_ms: sleep,
+            done: None,
+        });
+        h.events();
+        h.advance_to(wake);
+        h.input(Input::Resume { at_ms: wake });
+        // Not in front since, but it was used before.
+        assert!(h.events().contains(&start(RUN, "a.exe", wake)));
+    }
+    // Started again after it exited, it has to be used again.
+    h.exit(10, 400_000);
+    assert!(
+        h.events()
+            .contains(&end(RUN, "a.exe", 400_000, EndReason::Exited))
+    );
+    h.input(Input::Suspend {
+        at_ms: 410_000,
+        done: None,
+    });
+    h.advance_to(420_000);
+    h.input(Input::Resume { at_ms: 420_000 });
+    h.advance_to(430_000);
+    assert!(!h.events().iter().any(|e| e.2 == "a.exe"));
+}
+
+#[test]
+fn a_program_that_ends_during_a_pause_has_to_be_used_again() {
+    let mut h = Harness::gated(AppsInit::default());
+    h.spawn(10, "a.exe", Some("A"), 500);
+    h.spawn(20, "b.exe", Some("B"), 600);
+    h.window(1, 10, "W");
+    h.window(2, 20, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.focus(2, 10_000);
+    h.advance_to(30_000);
+    h.input(Input::Pause { at_ms: 30_000 });
+    h.exit(10, 50_000);
+    h.advance_to(100_000);
+    h.input(Input::Resume { at_ms: 100_000 });
+    h.events();
+    h.spawn(11, "a.exe", Some("A"), 200_000);
+    h.advance_to(400_000);
+    assert!(!h.events().iter().any(|e| e.2 == "a.exe"));
+}
+
+#[test]
 fn games_and_sites_pass_the_gate() {
     let mut h = Harness::gated(AppsInit {
         games: GamesInit {

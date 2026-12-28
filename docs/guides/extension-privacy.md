@@ -35,4 +35,4 @@ The use of information received from Google APIs will adhere to the [Chrome Web 
 
 ## Contact
 
-Questions: CONTACT-ADDRESS-HERE
+Questions: open an issue at <https://github.com/m72b/2LogIt/issues>.

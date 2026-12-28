@@ -23,11 +23,12 @@ use std::time::Duration;
 
 use rusqlite::InterruptHandle;
 use tokio::sync::oneshot;
+use twologit_ipc::model::CleanupPreview;
 use twologit_ipc::{DataQuery, ErrorCode, QueryFuture, Response};
 
 use crate::media::covers::CoverCache;
 use twologit_storage::{
-    Clock, Error as StorageError, ReadOnlyDatabase, game_queries, media_queries, queries,
+    Clock, Error as StorageError, ReadOnlyDatabase, cleanup, game_queries, media_queries, queries,
 };
 
 struct Job {
@@ -325,6 +326,16 @@ fn answer(
         }
         DataQuery::SongCovers(q) => {
             crate::media::covers::answer(conn, &q, covers).map(Response::SongCovers)
+        }
+        DataQuery::CleanupPreview => {
+            cleanup::preview(conn, crate::apps::gate::HOST_EXECUTABLES, clock.now_ms()).map(
+                |entries| {
+                    Response::CleanupPreview(CleanupPreview {
+                        entries,
+                        db_file_bytes: std::fs::metadata(db.path()).map_or(0, |m| m.len()),
+                    })
+                },
+            )
         }
     };
     match result {

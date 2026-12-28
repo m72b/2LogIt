@@ -12,6 +12,7 @@ use twologit_core::query::{
     Settings, SourceRecord, SpanDetail, SpanQuery, SpanRecord, SubjectQuery, SubjectRecord, Totals,
     TotalsQuery,
 };
+use twologit_core::query::{CleanupPreview, CleanupResult};
 use twologit_core::query::{HistoryEdit, HistoryResult, SongCovers, SongCoversQuery};
 use twologit_core::query::{ImportHint, ImportRecord, MediaViewsDaily, MediaViewsDailyQuery};
 use twologit_core::query::{MediaLibraryQuery, MediaLibraryRow};
@@ -103,6 +104,23 @@ impl Client {
     pub async fn set_pause(&mut self, minutes: Option<u32>) -> Result<EngineStatus> {
         match roundtrip(&mut self.pipe, &Request::SetPause { minutes }).await? {
             Response::Status(status) => Ok(status),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// What "Clean up old entries" would delete now (protocol 15).
+    pub async fn cleanup_preview(&mut self) -> Result<CleanupPreview> {
+        match roundtrip(&mut self.pipe, &Request::CleanupPreview).await? {
+            Response::CleanupPreview(preview) => Ok(preview),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Copy the database, then delete what [`Client::cleanup_preview`]
+    /// counts (protocol 15).
+    pub async fn cleanup_run(&mut self) -> Result<CleanupResult> {
+        match roundtrip(&mut self.pipe, &Request::CleanupRun).await? {
+            Response::CleanupDone(result) => Ok(result),
             other => Err(unexpected(other)),
         }
     }

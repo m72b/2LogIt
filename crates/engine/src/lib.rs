@@ -3,6 +3,7 @@
 
 pub mod apps;
 pub mod browser_host;
+mod cleanup;
 pub mod cli;
 pub mod clock;
 mod engine;

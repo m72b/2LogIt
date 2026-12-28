@@ -5,7 +5,7 @@ One listing covers Chrome, Edge and Brave. Everything to upload is in `target\ch
 ## Before you start
 
 * A Google account with 2-Step Verification, and a card for the one-time fee (about $5).
-* A public web page with the privacy policy. The text is in [extension-privacy.md](extension-privacy.md). Replace `CONTACT-ADDRESS-HERE` with an address you are happy to show publicly. A public GitHub Gist works.
+* A public web page with the privacy policy. For 2LogIt this is [PRIVACY.md](../../PRIVACY.md). If you publish your own copy, use your own page and contact.
 * A public page where people can download 2LogIt. The extension does nothing without the app, and Google's reviewers need it too.
 
 ## Part 1: upload a draft and get the ID

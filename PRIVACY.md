@@ -1,0 +1,38 @@
+# Privacy policy: 2LogIt website tracking
+
+Last updated: 28 December 2026
+
+The "2LogIt website tracking" browser extension works together with the 2LogIt app for Windows, on the same PC. It lets you see how long you spend on each site.
+
+## What the extension reads
+
+While your browser is in front, the extension reads the address of the active tab. It keeps only the site name, for example `github.com`, and discards the rest inside the browser.
+
+It never passes on full addresses, page titles, searches, page contents, passwords or form data. It does not read private or incognito windows.
+
+## Where the site name goes
+
+The extension passes the site name to the 2LogIt app on your PC through the browser's native messaging. The extension itself makes no internet connections. If the app is not installed or website tracking is off, the extension passes the site name to no one.
+
+The app stores site names and times in a database on your PC. The developer does not receive them.
+
+## Optional online pictures
+
+The app has a setting called "Look up online artwork". It is off unless you turn it on. When it is on, the app sends names, including site names, to Wikidata to find a matching picture and downloads pictures from Wikimedia. These services also receive your IP address. The app does not send times or your history to them.
+
+## Selling and sharing
+
+Your data is not sold, not used for advertising, and not used to judge creditworthiness. Apart from the optional picture lookup above, it is not shared with anyone.
+
+The use of information received from Google APIs will adhere to the [Chrome Web Store User Data Policy](https://developer.chrome.com/docs/webstore/program-policies/user-data-faq), including the Limited Use requirements.
+
+## Your choices
+
+* Turn website tracking off in 2LogIt under Settings > Websites. Recording stops at once.
+* Add sites that are never recorded in the same place.
+* Remove the extension in your browser at any time.
+* What was recorded stays on your PC until you delete the app's data.
+
+## Contact
+
+Questions: open an issue at <https://github.com/m72b/2LogIt/issues>.

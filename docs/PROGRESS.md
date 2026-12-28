@@ -112,6 +112,16 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### Clean up old entries, background time after a pause (2026-12-28, 0.8.0)
+
+* **Clean up old entries** (Settings > General, `storage/src/cleanup.rs`): counts first, then deletes after a confirmation what versions before 0.7.0 stored and the gate no longer keeps: apps and websites in front for under 5 s, and programs that only ran in the background. Edited, tagged, imported, open and game entries always stay. The database is copied next to itself first (`<db>.before-cleanup-<time>`, without sign-ins and pictures, kept for 14 days); without a copy nothing is deleted. Deletion runs in batches of 2,000 while tracking goes on. The file does not get smaller; SQLite uses the free space for new entries.
+* **Fixed:** since 0.7.0 an app that had been used lost its background time after every pause or sleep until it came to the front again. It now goes on until the app exits. The clean-up keeps such time too. Time missed by 0.7.0 and 0.7.1 cannot be restored.
+* **Add to Firefox** starts Firefox by the full path its installer registered and no longer blocks the window. The extension's files and the helper are replaced in one step.
+* The entries to delete are listed once, before the copy; only listed entries can be deleted, and each is checked again just before. An independent review of the first version found three ways to delete too much (a run on another PC, overlapping runs, an entry still open when the copy was made) and an app that ended during a pause still counting as used; all fixed with tests.
+* IPC protocol 15: `cleanup_preview`, `cleanup_run`. No migration.
+* Known limit: when idle time is dated back, an app that was in front for under 5 s can still be stored (rare).
+* 200,000 test entries: count 0.9 s, count and copy 1.5 s, deleting 82,764 entries 8 s, longest batch 0.2 s.
+
 ### Helper update retry (2026-12-28, 0.7.1)
 
 * Updating the browser helper is tried again for about a second when Windows briefly holds the file; before, one refusal left the old helper in place until the next start.

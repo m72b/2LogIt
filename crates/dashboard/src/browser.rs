@@ -121,12 +121,17 @@ impl BrowserSetup {
             return Err("turn on “Record the sites I use” first".into());
         }
         self.write_files()?;
-        let file = self.dir.join(XPI_NAME);
-        if open_with_firefox(&file) {
-            Ok(())
-        } else {
-            Err("Firefox was not found on this PC".into())
-        }
+        let firefox = firefox_exe().ok_or("Firefox was not found on this PC")?;
+        // Started by its full path, without a shell that would search for it.
+        std::process::Command::new(&firefox)
+            .arg(self.dir.join(XPI_NAME))
+            .current_dir(firefox.parent().unwrap_or(&self.dir))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(drop)
+            .map_err(|_| "Firefox could not be started".into())
     }
 
     /// Bring the helper up to date. Windows (a virus scanner, a program that
@@ -143,8 +148,9 @@ impl BrowserSetup {
         self.try_copy_helper()
     }
 
-    /// A running one cannot be overwritten, but
-    /// Windows lets it be renamed; it is deleted once it has ended.
+    /// A running one cannot be overwritten, but Windows lets it be renamed; it
+    /// is deleted once it has ended. The new one is written beside it first,
+    /// so that a browser finds a whole helper at any time.
     fn try_copy_helper(&self) -> std::io::Result<()> {
         for entry in std::fs::read_dir(&self.dir)?.flatten() {
             if entry.path().extension().is_some_and(|e| e == "old") {
@@ -156,13 +162,16 @@ impl BrowserSetup {
         if std::fs::read(&helper).is_ok_and(|old| old == engine) {
             return Ok(());
         }
-        if helper.exists() && std::fs::remove_file(&helper).is_err() {
+        let new = self.dir.join("helper.new");
+        std::fs::write(&new, engine)?;
+        if std::fs::rename(&new, &helper).is_err() {
             let unique = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis());
             std::fs::rename(&helper, self.dir.join(format!("helper-{unique}.old")))?;
+            std::fs::rename(&new, &helper)?;
         }
-        std::fs::write(&helper, engine)
+        Ok(())
     }
 
     fn write_files(&self) -> Result<()> {
@@ -200,32 +209,47 @@ impl BrowserSetup {
             if std::fs::read(&path).is_ok_and(|old| old == data) {
                 continue;
             }
-            std::fs::write(&path, data).map_err(failed)?;
+            // Replaced in one step: nobody reads half a file.
+            let new = path.with_extension("new");
+            std::fs::write(&new, data).map_err(failed)?;
+            std::fs::rename(&new, &path).map_err(failed)?;
         }
         Ok(())
     }
 }
 
-/// Windows finds Firefox by its registered name, wherever it is installed.
-fn open_with_firefox(file: &Path) -> bool {
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    use windows::core::{HSTRING, w};
-    // A Windows path cannot contain a quote.
-    let args = HSTRING::from(format!("\"{}\"", file.display()));
-    // SAFETY: valid, NUL-terminated wide strings for the duration of the call.
+/// Where Firefox's installer registered it, for this user or for everyone.
+fn firefox_exe() -> Option<PathBuf> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+        .into_iter()
+        .filter_map(app_path)
+        .find(|exe| exe.is_absolute() && exe.is_file())
+}
+
+fn app_path(root: windows::Win32::System::Registry::HKEY) -> Option<PathBuf> {
+    use windows::Win32::System::Registry::{RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::{PCWSTR, w};
+    let mut text = [0u16; 1024];
+    let mut bytes = size_of_val(&text) as u32;
+    // SAFETY: NUL-terminated names; the buffer is valid for `bytes` bytes.
     let result = unsafe {
-        ShellExecuteW(
+        RegGetValueW(
+            root,
+            w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe"),
+            PCWSTR::null(),
+            RRF_RT_REG_SZ,
             None,
-            w!("open"),
-            w!("firefox.exe"),
-            &args,
-            None,
-            SW_SHOWNORMAL,
+            Some(text.as_mut_ptr().cast()),
+            Some(&mut bytes),
         )
     };
-    // ShellExecuteW returns a value > 32 on success.
-    result.0 as usize > 32
+    if result.is_err() {
+        return None;
+    }
+    let end = text.iter().position(|c| *c == 0)?;
+    let path = String::from_utf16(&text[..end]).ok()?;
+    Some(PathBuf::from(path.trim_matches('"')))
 }
 
 /// Access denied, sharing violation or lock violation.

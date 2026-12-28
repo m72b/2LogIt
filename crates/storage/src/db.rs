@@ -111,27 +111,58 @@ fn remove_private_rows(path: &Path) -> rusqlite::Result<()> {
     copy.close().map_err(|(_, e)| e)
 }
 
+/// `path` with `suffix` appended to its file name.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Whether the file at `path` was last changed more than [`UPDATE_BACKUP_DAYS`]
+/// ago.
+fn is_expired(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|a| a.as_secs() > UPDATE_BACKUP_DAYS * 86_400)
+}
+
+/// Copy the database of `conn` to `target`: written under another name
+/// first, so a failure (e.g. disk full) never leaves a half copy and never
+/// costs an earlier copy at `target`. Sign-ins and pictures are left out.
+/// The error names only what failed, never a path.
+fn copy_database(conn: &Connection, target: &Path) -> std::result::Result<(), String> {
+    let partial = with_suffix(target, ".tmp");
+    let _ = std::fs::remove_file(&partial);
+    let copied = conn
+        .execute("VACUUM INTO ?1", [partial.to_string_lossy()])
+        .and_then(|_| remove_private_rows(&partial))
+        .map_err(|e| match e.sqlite_error_code() {
+            Some(code) => format!("{code:?}"),
+            None => "database error".to_owned(),
+        })
+        .and_then(|()| std::fs::rename(&partial, target).map_err(|e| format!("{:?}", e.kind())));
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    copied
+}
+
 /// Keep a copy of an existing database before a newer build migrates it, next
 /// to the original (`2logit.db.before-update`; one copy, the latest). A failed
 /// copy (e.g. disk full) is logged and does not stop the update: every
 /// migration is a transaction of its own. Sign-ins and pictures are left out,
 /// and the copy is deleted after [`UPDATE_BACKUP_DAYS`], so nothing the user
-/// removes later lives on in it.
+/// removes later lives on in it. Copies made before a clean-up
+/// ([`back_up_before_cleanup`]) are pruned here the same way.
 fn back_up_before_update(conn: &Connection, path: &Path) {
-    let with_suffix = |suffix: &str| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        PathBuf::from(name)
-    };
-    let target = with_suffix(UPDATE_BACKUP_SUFFIX);
+    prune_cleanup_copies(path);
+    let target = with_suffix(path, UPDATE_BACKUP_SUFFIX);
     match migrations::current_version(conn) {
         Ok(v) if v > 0 && v < migrations::latest_version() => {}
         _ => {
-            let age = std::fs::metadata(&target)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok());
-            if age.is_some_and(|a| a.as_secs() > UPDATE_BACKUP_DAYS * 86_400) {
+            if is_expired(&target) {
                 if let Err(e) = std::fs::remove_file(&target) {
                     tracing::warn!(error = %e, "could not delete the old database copy");
                 }
@@ -139,22 +170,82 @@ fn back_up_before_update(conn: &Connection, path: &Path) {
             return;
         }
     }
-    // Written under another name first, so a failure never costs the
-    // previous copy.
-    let partial = with_suffix(".before-update.tmp");
-    let _ = std::fs::remove_file(&partial);
-    let copied = conn
-        .execute("VACUUM INTO ?1", [partial.to_string_lossy()])
-        .and_then(|_| remove_private_rows(&partial))
-        .map_err(|e| e.to_string())
-        .and_then(|()| std::fs::rename(&partial, &target).map_err(|e| e.to_string()));
-    match copied {
+    match copy_database(conn, &target) {
         Ok(()) => tracing::info!("kept a copy of the database before updating it"),
-        Err(e) => {
-            let _ = std::fs::remove_file(&partial);
-            tracing::warn!(error = %e, "could not copy the database before updating it");
+        Err(e) => tracing::warn!(error = %e, "could not copy the database before updating it"),
+    }
+}
+
+/// File name part of the copies made before a clean-up:
+/// `2logit.db.before-cleanup-20261228-153045`.
+pub const CLEANUP_BACKUP_INFIX: &str = ".before-cleanup-";
+
+/// Copy the database before "Clean up old entries" deletes anything, next to
+/// it, under a name with the UTC time (`now_ms`), so an earlier copy (from
+/// an earlier clean-up or an update) is never overwritten. Like the update
+/// copy it leaves out sign-ins and pictures (the clean-up never touches
+/// those) and is deleted after [`UPDATE_BACKUP_DAYS`]. Returns the copy's
+/// path; on any failure (disk full, ...) nothing is left behind and the
+/// caller must not delete anything.
+pub fn back_up_before_cleanup(conn: &Connection, db_path: &Path, now_ms: i64) -> Result<PathBuf> {
+    prune_cleanup_copies(db_path);
+    let stamp = utc_stamp(now_ms);
+    let mut target = with_suffix(db_path, &format!("{CLEANUP_BACKUP_INFIX}{stamp}"));
+    let mut n = 1;
+    while target.exists() || with_suffix(&target, ".tmp").exists() {
+        n += 1;
+        target = with_suffix(db_path, &format!("{CLEANUP_BACKUP_INFIX}{stamp}-{n}"));
+    }
+    copy_database(conn, &target).map_err(Error::Backup)?;
+    Ok(target)
+}
+
+/// Delete copies made before a clean-up that are older than
+/// [`UPDATE_BACKUP_DAYS`] (left-over `.tmp` files too).
+fn prune_cleanup_copies(db_path: &Path) {
+    let (Some(dir), Some(name)) = (db_path.parent(), db_path.file_name()) else {
+        return;
+    };
+    let mut prefix = name.to_owned();
+    prefix.push(CLEANUP_BACKUP_INFIX);
+    let prefix = prefix.to_string_lossy().into_owned();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file = entry.file_name();
+        if !file.to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_file()) && is_expired(&path) {
+            if let Err(e) = std::fs::remove_file(&path) {
+                tracing::warn!(error = %e, "could not delete an old database copy");
+            }
         }
     }
+}
+
+/// `YYYYMMDD-HHMMSS` in UTC.
+fn utc_stamp(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
 }
 
 /// A read-only connection for queries, used beside the single writer. With
@@ -347,6 +438,53 @@ mod tests {
         drop(file);
         drop(Database::open(&path).unwrap());
         assert!(!backup.exists());
+    }
+
+    #[test]
+    fn utc_stamps() {
+        assert_eq!(utc_stamp(0), "19700101-000000");
+        // 2026-12-28 15:30:45 UTC.
+        assert_eq!(utc_stamp(1_798_471_845_000), "20261228-153045");
+        assert_eq!(utc_stamp(951_782_400_000), "20000229-000000");
+    }
+
+    #[test]
+    fn clean_up_copies_never_replace_each_other_and_expire() {
+        let (_t, path) = db_path();
+        let db = Database::open(&path).unwrap();
+        db.app_meta().set("k", "v").unwrap();
+        let update = PathBuf::from(format!("{}{UPDATE_BACKUP_SUFFIX}", path.display()));
+        std::fs::write(&update, b"older copy").unwrap();
+        let first = back_up_before_cleanup(db.connection(), &path, 1_000).unwrap();
+        let second = back_up_before_cleanup(db.connection(), &path, 1_000).unwrap();
+        assert_ne!(first, second);
+        assert!(
+            first
+                .to_string_lossy()
+                .ends_with(".before-cleanup-19700101-000001")
+        );
+        assert_eq!(std::fs::read(&update).unwrap(), b"older copy", "kept");
+        let copy = Connection::open(&first).unwrap();
+        assert_eq!(AppMeta::new(&copy).get("k").unwrap().as_deref(), Some("v"));
+        drop(copy);
+        // Old copies go when the database is opened again.
+        let old = std::time::SystemTime::now() - Duration::from_secs(15 * 86_400);
+        let file = std::fs::File::options().write(true).open(&first).unwrap();
+        file.set_modified(old).unwrap();
+        drop((file, db));
+        drop(Database::open(&path).unwrap());
+        assert!(!first.exists());
+        assert!(second.exists());
+    }
+
+    #[test]
+    fn a_failed_clean_up_copy_leaves_nothing() {
+        let (tmp, path) = db_path();
+        let db = Database::open(&path).unwrap();
+        let elsewhere = tmp.path().join("missing").join("2logit.db");
+        let err = back_up_before_cleanup(db.connection(), &elsewhere, 0).unwrap_err();
+        assert!(matches!(err, Error::Backup(_)), "{err}");
+        assert!(!err.to_string().contains("missing"), "no path: {err}");
     }
 
     #[test]

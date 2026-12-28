@@ -22,6 +22,7 @@ use twologit_ipc::model::{
     Settings, SourceRecord, SpanDetail, SpanQuery, SpanRecord, SubjectQuery, SubjectRecord, Totals,
     TotalsQuery,
 };
+use twologit_ipc::model::{CleanupPreview, CleanupResult};
 use twologit_ipc::model::{ImportHint, ImportRecord, MediaViewsDaily, MediaViewsDailyQuery};
 use twologit_ipc::model::{MediaLibraryQuery, MediaLibraryRow};
 use twologit_ipc::model::{
@@ -509,6 +510,20 @@ async fn set_pause(minutes: Option<u32>) -> CmdResult<EngineStatus> {
     Ok(client.set_pause(minutes).await?)
 }
 
+/// What "Clean up old entries" would delete now.
+#[tauri::command]
+async fn cleanup_preview() -> CmdResult<CleanupPreview> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.cleanup_preview().await?)
+}
+
+/// Copy the database, then delete the old entries the preview counted.
+#[tauri::command]
+async fn cleanup_run() -> CmdResult<CleanupResult> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.cleanup_run().await?)
+}
+
 /// Where the extension's files are, for the setup steps.
 #[tauri::command]
 fn web_setup_info() -> CmdResult<browser::Info> {
@@ -517,8 +532,13 @@ fn web_setup_info() -> CmdResult<browser::Info> {
 
 /// Open the signed extension in Firefox, which asks whether to add it.
 #[tauri::command]
-fn add_to_firefox() -> CmdResult<()> {
-    browser_setup()?.add_to_firefox().map_err(browser_error)
+async fn add_to_firefox() -> CmdResult<()> {
+    // It reads and writes files: not on the window's own thread.
+    tauri::async_runtime::spawn_blocking(|| {
+        browser_setup()?.add_to_firefox().map_err(browser_error)
+    })
+    .await
+    .map_err(|e| browser_error(e.to_string()))?
 }
 
 // ---- file imports (protocol 7) ----
@@ -964,6 +984,8 @@ fn main() {
             web_setup_info,
             add_to_firefox,
             set_pause,
+            cleanup_preview,
+            cleanup_run,
             import_pick_file,
             import_status,
             list_imports,

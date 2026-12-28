@@ -76,6 +76,64 @@ pub struct TableCount {
     pub rows: u64,
 }
 
+// ---------------------------------------------------------------- clean-up
+
+/// Entries "Clean up old entries" finds (protocol 15): finished entries of
+/// the application and website tracker that 2LogIt no longer stores since
+/// 0.7.0. Nothing the user changed and nothing another entry or an import
+/// relies on is ever counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupCounts {
+    /// Applications in front for less than [`SHORT_SPAN_MS`].
+    pub app_foreground: u64,
+    /// Websites in front for less than [`SHORT_SPAN_MS`].
+    pub web_active: u64,
+    /// Running time of applications that were never in front meanwhile, and
+    /// of the programs that run on behalf of others (consoles, the shell).
+    pub app_running: u64,
+    /// The sum of the three.
+    pub total: u64,
+}
+
+impl CleanupCounts {
+    /// Count one entry of `kind` (other kinds are ignored).
+    pub fn add(&mut self, kind: ActivityKind, n: u64) {
+        match kind {
+            ActivityKind::AppForeground => self.app_foreground += n,
+            ActivityKind::WebActive => self.web_active += n,
+            ActivityKind::AppRunning => self.app_running += n,
+            _ => return,
+        }
+        self.total += n;
+    }
+
+    /// Add another set of counts.
+    pub fn merge(&mut self, other: &CleanupCounts) {
+        self.app_foreground += other.app_foreground;
+        self.web_active += other.web_active;
+        self.app_running += other.app_running;
+        self.total += other.total;
+    }
+}
+
+/// Answer to `cleanup_preview`: what a clean-up would delete now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupPreview {
+    pub entries: CleanupCounts,
+    /// Size of the main database file (the copy made first needs about as
+    /// much free space).
+    pub db_file_bytes: u64,
+}
+
+/// Answer to `cleanup_run`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupResult {
+    pub deleted: CleanupCounts,
+    /// Where the copy of the database made before deleting is (next to the
+    /// database); `None` when nothing was deleted and no copy was made.
+    pub backup_path: Option<String>,
+}
+
 // ---------------------------------------------------------------- reference data
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

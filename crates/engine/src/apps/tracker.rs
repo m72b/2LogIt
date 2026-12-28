@@ -1347,6 +1347,8 @@ impl<O: AppOs> Tracker<O> {
                 self.idle_check_at = None;
             }
             self.end_running(&key, now, EndReason::UserEdit);
+            let run = self.span_key(&key, ActivityKind::AppRunning);
+            self.out.forget(&run);
             if let Some(app) = self.apps.remove(&key) {
                 for (proc, watch) in app.procs {
                     self.watches.remove(&watch);
@@ -1852,6 +1854,8 @@ impl<O: AppOs> Tracker<O> {
             self.idle_check_at = None;
         }
         self.end_running(&key, exit_ms, EndReason::Exited);
+        let run = self.span_key(&key, ActivityKind::AppRunning);
+        self.out.forget(&run);
         self.apps.remove(&key);
     }
 

@@ -73,6 +73,8 @@ fn main() {
             "web_setup_info",
             "add_to_firefox",
             "set_pause",
+            "cleanup_preview",
+            "cleanup_run",
             "import_pick_file",
             "import_status",
             "list_imports",

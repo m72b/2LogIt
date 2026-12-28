@@ -48,6 +48,122 @@ async fn engine_serves_status_and_shuts_down_on_request() {
 }
 
 #[tokio::test]
+async fn clean_up_old_entries_over_ipc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = AppPaths::under_root(tmp.path());
+    let pipe_name = format!(
+        r"\\.\pipe\2LogIt.test.engine.cleanup.{}",
+        std::process::id()
+    );
+    let engine = Engine::start(EngineOptions {
+        paths: paths.clone(),
+        pipe_name: pipe_name.clone(),
+        settings: EngineSettings::without_tracking(),
+    })
+    .expect("engine starts");
+    // What an older version of the application tracker stored.
+    let source = SourceId::new("windows.apps").unwrap();
+    let key = |n| SpanKey::new(source.clone(), n);
+    let sink = engine.event_sink();
+    sink.emit(ProviderEvent::RegisterSource {
+        id: source.clone(),
+        kind: SourceKind::LocalObserver,
+        display_name: "Windows applications".into(),
+    });
+    let span = |n, exe: &str, kind, start, end: Option<i64>| {
+        let mut s = SpanStart::observed(
+            key(n),
+            SubjectRef::application(exe, exe).unwrap(),
+            kind,
+            start,
+            60,
+        );
+        if kind == ActivityKind::AppForeground {
+            s.parent = Some(key(n - 1));
+        }
+        sink.emit(ProviderEvent::SpanStarted(s));
+        if let Some(at_ms) = end {
+            sink.emit(ProviderEvent::SpanEnded {
+                key: key(n),
+                at_ms,
+                tz_offset_min: 60,
+                reason: EndReason::Exited,
+            });
+        }
+    };
+    // Used: stays. Switched past: goes with its running time. A host
+    // program's running time goes. Still running: stays.
+    span(
+        1,
+        "code.exe",
+        ActivityKind::AppRunning,
+        1_000,
+        Some(100_000),
+    );
+    span(
+        2,
+        "code.exe",
+        ActivityKind::AppForeground,
+        2_000,
+        Some(60_000),
+    );
+    span(
+        3,
+        "updater.exe",
+        ActivityKind::AppRunning,
+        1_000,
+        Some(100_000),
+    );
+    span(
+        4,
+        "updater.exe",
+        ActivityKind::AppForeground,
+        3_000,
+        Some(4_000),
+    );
+    span(5, "cmd.exe", ActivityKind::AppRunning, 1_000, Some(100_000));
+    span(7, "notes.exe", ActivityKind::AppRunning, 1_000, None);
+    engine.writer().flush_blocking().unwrap();
+
+    let mut client = Client::connect(&pipe_name).await.unwrap();
+    let preview = client.cleanup_preview().await.unwrap();
+    assert_eq!(
+        (
+            preview.entries.app_foreground,
+            preview.entries.web_active,
+            preview.entries.app_running,
+            preview.entries.total
+        ),
+        (1, 0, 2, 3)
+    );
+    assert!(preview.db_file_bytes > 0);
+
+    let done = client.cleanup_run().await.unwrap();
+    assert_eq!(done.deleted, preview.entries);
+    let copy = std::path::PathBuf::from(done.backup_path.unwrap());
+    assert_eq!(copy.parent(), paths.database_path().parent());
+    let name = copy.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.starts_with("2logit.db.before-cleanup-"), "{name}");
+    let copied = ReadOnlyDatabase::open(&copy).unwrap();
+    let spans_in = |db: &ReadOnlyDatabase| -> i64 {
+        db.connection()
+            .query_row("SELECT count(*) FROM activity_spans", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(spans_in(&copied), 6, "the copy has everything");
+    let live = ReadOnlyDatabase::open(&paths.database_path()).unwrap();
+    assert_eq!(spans_in(&live), 3);
+
+    // Nothing is left to do, and no second copy is made.
+    let again = client.cleanup_preview().await.unwrap();
+    assert_eq!(again.entries.total, 0);
+    let second = client.cleanup_run().await.unwrap();
+    assert_eq!((second.deleted.total, second.backup_path), (0, None));
+    drop((client, copied, live));
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn second_engine_on_same_pipe_fails_cleanly() {
     let tmp = tempfile::tempdir().unwrap();
     let pipe_name = format!(r"\\.\pipe\2LogIt.test.engine2.{}", std::process::id());
