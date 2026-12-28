@@ -112,6 +112,13 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### Release workflow (2026-12-28, 0.8.2)
+
+* `.github/workflows/release.yml` builds, signs and publishes the installer from a version tag; started by hand it only builds an unsigned test installer. See [RELEASING.md](RELEASING.md). Modelled on GameLobbies.
+* `tools/release/build.mjs` builds the installer on any PC, with the engine and the licence texts of the open-source crates packed in. The Tauri CLI and Rust are pinned; CI uses the same Rust and also tests the release scripts.
+* Checked: installer built on the owner's PC; signing and the signature check rehearsed with a throwaway key; independent security review, whose suggestions are included. Not run on GitHub yet, and the installer was not started.
+* Open: signing key and updater, and stopping a running engine during install.
+
 ### Installer-only README (2026-12-28, 0.8.1)
 
 * The README describes installing with the installer only; the build steps are gone. No release is published yet. No change to the app.

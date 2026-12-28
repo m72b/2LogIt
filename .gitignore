@@ -9,3 +9,4 @@ crates/dashboard/gen/
 *.db-shm
 .vscode/
 .idea/
+tools/release/node_modules/

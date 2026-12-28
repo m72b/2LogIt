@@ -1,0 +1,215 @@
+name: Release
+
+# A version tag (v1.2.3) builds the Windows installer, signs it and publishes it as a GitHub
+# release together with its signature and the update manifest (latest.json).
+# Started by hand ("Run workflow"), it only builds the unsigned installer as a test: nothing is
+# signed or published. See docs/RELEASING.md.
+#
+# Jobs, each with only what it needs:
+#   build    no secrets; builds the installer
+#   sign     `release` environment (signing key); runs only the locked Tauri CLI signer and this
+#            repository's small scripts, checks the signature and writes latest.json
+#   publish  creates the release; no checkout, runs no project code
+#
+# Every action is pinned to a full commit SHA (the comment names its release).
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+
+      - name: Check the version
+        id: version
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            version="$(node tools/release/version.mjs "$TAG")"
+          else
+            version="$(node tools/release/version.mjs)"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Only commits on main are released
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)"
+          if [ "$status" != "identical" ] && [ "$status" != "behind" ]; then
+            echo "::error::$TAG is not on main ($status)"
+            exit 1
+          fi
+
+      - name: Release notes from the tag message
+        if: github.event_name == 'push'
+        env:
+          # Read-only token, used only for these API calls (checkout keeps no credentials).
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/build"
+          notes="$RUNNER_TEMP/build/notes.txt"
+          : > "$notes"
+          object="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha')"
+          if [ "${object%% *}" = "tag" ]; then
+            # Annotated tag: its message, without a trailing PGP/SSH signature block.
+            gh api "repos/$GITHUB_REPOSITORY/git/tags/${object#* }" --jq '.message' \
+              | sed '/^-----BEGIN \(PGP\|SSH\) SIGNATURE-----/,$d' > "$notes"
+          fi
+          if [ -z "$(tr -d '[:space:]' < "$notes")" ]; then
+            echo "2LogIt $VERSION" > "$notes"
+          fi
+
+      - name: Rust (the version in rust-toolchain.toml)
+        run: |
+          rustup toolchain install || rustup show
+          rustc --version
+
+      - name: Tauri CLI (the version in package-lock.json)
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix tools/release
+
+      - name: Build the unsigned installer
+        id: installer
+        run: node tools/release/build.mjs
+
+      - name: Collect the installer
+        env:
+          INSTALLER: ${{ steps.installer.outputs.installer }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/build"
+          cp "$INSTALLER" "$RUNNER_TEMP/build/"
+          sha256sum "$RUNNER_TEMP/build/"*.exe
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned
+          path: ${{ runner.temp }}/build/*
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    outputs:
+      asset: ${{ steps.manifest.outputs.asset }}
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      # For the public key, the locked CLI version and the scripts.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned
+          path: ${{ runner.temp }}/unsigned
+
+      # npm refuses packages whose hash differs from package-lock.json.
+      - name: Tauri CLI (the version in package-lock.json)
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix tools/release
+
+      - name: Sign the installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY is not set in the release environment"
+            exit 1
+          fi
+          # --app-version binds the signature to this version.
+          tools/release/node_modules/.bin/tauri signer sign --app-version "$VERSION" \
+            "$RUNNER_TEMP/unsigned/2LogIt_${VERSION}_x64-setup.exe"
+
+      - name: Write latest.json
+        id: manifest
+        env:
+          BUNDLE_DIR: ${{ runner.temp }}/unsigned
+        run: node .github/scripts/updater-manifest.mjs "$VERSION" "$RUNNER_TEMP/release" "$RUNNER_TEMP/unsigned/notes.txt"
+
+      - name: Check the signature against the app's public key
+        env:
+          ASSET: ${{ steps.manifest.outputs.asset }}
+        run: |
+          release="$RUNNER_TEMP/release"
+          # The signature exactly as published in latest.json, over the file exactly as published.
+          SIGNATURE="$(node -p "require('$release/latest.json').platforms['windows-x86_64'].signature")"
+          export SIGNATURE
+          node .github/scripts/verify-minisign.mjs "$release/$ASSET" - --version "$VERSION" --config crates/dashboard/tauri.conf.json
+          printf '%s' "$SIGNATURE" > "$release/$ASSET.sig"
+          cp "$RUNNER_TEMP/unsigned/notes.txt" "$release/notes.txt"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # The built-in token, with write access in this job only.
+  publish:
+    needs: [build, sign]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release
+          path: release
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          ASSET: ${{ needs.sign.outputs.asset }}
+        run: |
+          # A tag moved while the run waited for approval would no longer name this build.
+          commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/v$VERSION" --jq .sha)"
+          if [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "::error::v$VERSION no longer points at the commit that was built"
+            exit 1
+          fi
+          # Pre-releases are published but never offered through releases/latest.
+          prerelease=()
+          if [[ "$VERSION" == *-* ]]; then prerelease=(--prerelease); fi
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            "release/$ASSET" "release/$ASSET.sig" release/latest.json \
+            --title "2LogIt $VERSION" --notes-file release/notes.txt "${prerelease[@]}"

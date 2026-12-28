@@ -1,0 +1,8 @@
+{
+  "name": "twologit-release-tools",
+  "private": true,
+  "description": "The locked Tauri CLI that builds and signs the installer",
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.0"
+  }
+}

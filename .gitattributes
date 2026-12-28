@@ -1,0 +1,2 @@
+# Signed test files: byte-exact, never line-ending converted.
+.github/scripts/fixtures/** -text

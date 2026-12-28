@@ -1,0 +1,5 @@
+# The Rust version for local builds, CI and releases. Update it deliberately, then run all checks.
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
