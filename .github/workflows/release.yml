@@ -2,11 +2,12 @@ name: Release
 
 # A version tag (v1.2.3) builds the Windows installer, signs it and publishes it as a GitHub
 # release together with its signature and the update manifest (latest.json).
-# Started by hand ("Run workflow"), it only builds the unsigned installer as a test: nothing is
+# Started by hand ("Run workflow"), it only builds and tests the unsigned installer: nothing is
 # signed or published. See docs/RELEASING.md.
 #
 # Jobs, each with only what it needs:
 #   build    no secrets; builds the installer
+#   test     no secrets; installs, updates and uninstalls it on a clean Windows machine
 #   sign     `release` environment (signing key); runs only the locked Tauri CLI signer and this
 #            repository's small scripts, checks the signature and writes latest.json
 #   publish  creates the release; no checkout, runs no project code
@@ -114,8 +115,35 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  sign:
+  test:
     needs: build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # For reading the database (node:sqlite).
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned
+          path: ${{ runner.temp }}/unsigned
+
+      - name: Install, update and uninstall
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: tools/release/test-install.ps1 -Installer "$env:RUNNER_TEMP\unsigned\2LogIt_$($env:VERSION)_x64-setup.exe"
+
+  sign:
+    needs: [build, test]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     environment: release

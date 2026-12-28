@@ -15,6 +15,7 @@ pub mod music;
 mod reader;
 pub mod servers;
 pub mod session_end;
+pub mod setup;
 pub mod single_instance;
 pub mod tray;
 

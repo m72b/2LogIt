@@ -37,7 +37,7 @@ mod protocol;
 mod security;
 mod server;
 
-pub use client::Client;
+pub use client::{Client, shut_down_any_version};
 pub use error::{IpcError, Result};
 pub use frame::MAX_FRAME_LEN;
 pub use protocol::{

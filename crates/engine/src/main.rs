@@ -8,6 +8,7 @@ use twologit_core::{AppPaths, Config, ConfigNotice};
 use twologit_engine::browser_host;
 use twologit_engine::cli;
 use twologit_engine::session_end::{self, SessionEndWatcher};
+use twologit_engine::setup;
 use twologit_engine::single_instance::{self, Acquired, InstanceGuard, LockScope};
 use twologit_engine::tray;
 use twologit_engine::{Engine, EngineError, EngineSettings};
@@ -26,6 +27,13 @@ fn main() -> ExitCode {
     let browser_args: Vec<_> = std::env::args_os().skip(1).collect();
     if browser_host::is_browser_launch(&browser_args) {
         return browser_host::run();
+    }
+    // Started by the installer or uninstaller before it replaces or removes
+    // the engine. Never becomes an engine itself.
+    if let Some((flag, engines)) = browser_args.split_first()
+        && *flag == *setup::STOP_FLAG
+    {
+        return setup::run(engines);
     }
 
     let paths = match AppPaths::resolve() {

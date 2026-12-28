@@ -411,3 +411,77 @@ async fn malformed_request_gets_error_and_connection_stays_usable() {
     assert_eq!(reply, Response::Pong);
     server.stop().await;
 }
+
+/// The installer's shutdown: an engine of another version is asked again in
+/// the version it speaks.
+#[tokio::test]
+async fn shutdown_works_with_an_older_engine() {
+    let name = unique_pipe();
+    let mut first = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&name)
+        .unwrap();
+    let mut second = ServerOptions::new().create(&name).unwrap();
+    let engine = tokio::spawn(async move {
+        first.connect().await.unwrap();
+        let hello: Request = read_message(&mut first).await.unwrap().unwrap();
+        assert!(matches!(
+            hello,
+            Request::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                ..
+            }
+        ));
+        let refusal = Response::Error {
+            code: ErrorCode::ProtocolMismatch,
+            message: "old".into(),
+            supported_version: Some(3),
+        };
+        write_message(&mut first, &refusal).await.unwrap();
+        second.connect().await.unwrap();
+        let hello: Request = read_message(&mut second).await.unwrap().unwrap();
+        assert!(matches!(
+            hello,
+            Request::Hello {
+                protocol_version: 3,
+                ..
+            }
+        ));
+        let answer = Response::Hello {
+            protocol_version: 3,
+            engine_version: "old".into(),
+        };
+        write_message(&mut second, &answer).await.unwrap();
+        let request: Request = read_message(&mut second).await.unwrap().unwrap();
+        assert!(matches!(request, Request::Shutdown));
+        write_message(&mut second, &Response::ShuttingDown)
+            .await
+            .unwrap();
+        // Keep the pipe until the client has read the answer.
+        let _ = read_message::<_, Request>(&mut second).await;
+    });
+    let mut pids = Vec::new();
+    let asked = twologit_ipc::shut_down_any_version(&name, |pid| {
+        pids.push(pid);
+        true
+    })
+    .await;
+    assert!(asked.unwrap());
+    assert_eq!(pids, [std::process::id(); 2]);
+    engine.await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_leaves_a_refused_engine_alone() {
+    let name = unique_pipe();
+    let server = start(&name);
+    let asked = twologit_ipc::shut_down_any_version(&name, |_| false).await;
+    assert!(!asked.unwrap());
+    let requested = server.shutdown_requested();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), requested)
+            .await
+            .is_err()
+    );
+    server.stop().await;
+}

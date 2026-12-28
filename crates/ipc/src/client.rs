@@ -850,6 +850,46 @@ async fn roundtrip(pipe: &mut NamedPipeClient, request: &Request) -> Result<Resp
     }
 }
 
+/// Ask the engine serving `pipe_name` to shut down, whatever protocol version
+/// it speaks: an installer replaces engines older (or newer) than itself.
+/// `Hello` and `Shutdown` have had the same form since protocol 1 and must
+/// keep it. `accept` gets the verified server's process id before anything is
+/// sent; if it refuses, the engine is left alone and the result is false.
+pub async fn shut_down_any_version(
+    pipe_name: &str,
+    mut accept: impl FnMut(u32) -> bool,
+) -> Result<bool> {
+    let mut version = PROTOCOL_VERSION;
+    loop {
+        let mut pipe = open_pipe(pipe_name).await?;
+        let pid = verify_pipe_server(HANDLE(pipe.as_raw_handle()))?;
+        if !accept(pid) {
+            return Ok(false);
+        }
+        let hello = Request::Hello {
+            protocol_version: version,
+            client: format!("2logit-setup/{}", env!("CARGO_PKG_VERSION")),
+        };
+        match roundtrip(&mut pipe, &hello).await {
+            Ok(Response::Hello { .. }) => {}
+            Ok(other) => return Err(unexpected(other)),
+            // Once more, in the version it says it speaks.
+            Err(IpcError::ProtocolMismatch {
+                engine: Some(theirs),
+                ..
+            }) if version == PROTOCOL_VERSION && theirs != version => {
+                version = theirs;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        return match roundtrip(&mut pipe, &Request::Shutdown).await? {
+            Response::ShuttingDown => Ok(true),
+            other => Err(unexpected(other)),
+        };
+    }
+}
+
 fn unexpected(response: Response) -> IpcError {
     let mut text = format!("{response:?}");
     if text.len() > 200 {

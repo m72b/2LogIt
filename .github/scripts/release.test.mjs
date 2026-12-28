@@ -69,7 +69,10 @@ test('the workflow keeps its limits', () => {
   const job = name => workflow.split(`\n  ${name}:\n`)[1].split(/\n {2}(?:#|\w+:\n)/)[0]
   assert.match(workflow, /\npermissions: \{\}\n/)
   // Only the sign job reads secrets, in its protected environment; only publish may write.
-  assert.ok(!job('build').includes('secrets.') && !job('publish').includes('secrets.'))
+  for (const name of ['build', 'test', 'publish']) assert.ok(!job(name).includes('secrets.'), name)
+  assert.ok(!job('test').includes('write'))
+  // Nothing is signed before the installer passed its test.
+  assert.match(job('sign'), /\n? {4}needs: \[build, test\]\n/)
   assert.match(job('sign'), /\n {4}environment: release\n/)
   assert.ok(!job('build').includes('write') && !/contents: write/.test(job('sign')))
   // Only commits on main, and only while the tag still names the commit that was built.

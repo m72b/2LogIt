@@ -112,6 +112,13 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### Safe install over a running copy (2026-12-29, 0.8.3)
+
+* The installer and uninstaller stop the engine through its normal shutdown request, whatever protocol version it speaks (`2logit-engine.exe --setup-stop`, `crates/engine/src/setup.rs`), wait until it has saved and ended, and start it again after an update. It is never ended by force; if it does not stop, nothing is replaced.
+* Uninstalling removes the sign-in start, the browser registrations and the notification entries. The history stays unless "Delete the application data" is chosen, which asks once more. See `crates/dashboard/installer-hooks.nsh`.
+* The release workflow installs, updates and uninstalls the installer on a clean Windows machine before signing (`tools/release/test-install.ps1`).
+* Checked: 629 tests passed, 12 ignored; Clippy and formatting clean; the installer builds; independent review, whose main suggestions are included. The installer test has not run on GitHub yet, and the installer's pages were not clicked through.
+
 ### Release workflow (2026-12-28, 0.8.2)
 
 * `.github/workflows/release.yml` builds, signs and publishes the installer from a version tag; started by hand it only builds an unsigned test installer. See [RELEASING.md](RELEASING.md). Modelled on GameLobbies.

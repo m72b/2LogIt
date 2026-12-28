@@ -356,8 +356,8 @@ fn verify_server_process(server_pid: u32) -> Result<()> {
 /// pipe name is predictable and lives in a machine-wide namespace, so another
 /// local user, or a low-integrity process of ours, could create it while the
 /// engine is not running; this refuses to talk to such an impostor. See the
-/// module docs for the exact rules.
-pub(crate) fn verify_pipe_server(pipe: HANDLE) -> Result<()> {
+/// module docs for the exact rules. Returns the server's process id.
+pub(crate) fn verify_pipe_server(pipe: HANDLE) -> Result<u32> {
     let ours = current_user_for_check()?;
 
     // 1 + 2: owner and mandatory label of the pipe object itself.
@@ -393,7 +393,7 @@ pub(crate) fn verify_pipe_server(pipe: HANDLE) -> Result<()> {
     unsafe { GetNamedPipeServerProcessId(pipe, &mut pid) }
         .map_err(|e| untrusted(format!("could not identify the pipe server process: {e}")))?;
     match ProcessIdentity::of_process(pid) {
-        Ok(theirs) => check_identity(&ours, &theirs),
+        Ok(theirs) => check_identity(&ours, &theirs).map(|()| pid),
         Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
             // Typical for a non-elevated client and an elevated engine. The
             // owner and label checks above already passed and are the
@@ -402,7 +402,7 @@ pub(crate) fn verify_pipe_server(pipe: HANDLE) -> Result<()> {
                 pid,
                 "pipe server token is not readable; trusting the pipe's owner and label"
             );
-            Ok(())
+            Ok(pid)
         }
         Err(e) => Err(untrusted(format!(
             "could not determine the pipe server's user: {e}"
@@ -507,7 +507,7 @@ mod tests {
         check_pipe_descriptor(sec.descriptor.0, &TokenUserSid::current_process().unwrap())
     }
 
-    fn assert_untrusted(result: Result<()>, what: &str) {
+    fn assert_untrusted<T: std::fmt::Debug>(result: Result<T>, what: &str) {
         match result {
             Err(IpcError::UntrustedServer(_)) => {}
             other => panic!("{what}: expected UntrustedServer, got {other:?}"),
