@@ -4,8 +4,6 @@ See what you play, listen to and watch on your Windows PC, and how long you spen
 
 ![2LogIt website settings](docs/images/websites.png)
 
-There is no installer to download yet. For now you can [build 2LogIt from source](#build-from-source).
-
 ## What it does
 
 * **Games:** records when you play and for how long, and can import from Game Lobby.
@@ -15,42 +13,22 @@ There is no installer to download yet. For now you can [build 2LogIt from source
 
 Your history is stored in a database on your PC. There is no 2LogIt account and no 2LogIt server. The app goes online only for services you connect and for pictures you ask it to look up. The [privacy policy](PRIVACY.md) covers the browser extension.
 
+## Install
+
+The first release is not out yet. When it is:
+
+1. Download `2LogIt_<version>_x64-setup.exe` from the [releases page](https://github.com/m72b/2LogIt/releases).
+2. Run it. It installs for your Windows user only and needs no administrator rights.
+3. Open 2LogIt. It keeps recording in the background, with an icon in the tray.
+
+2LogIt needs Windows 10 or 11, 64-bit. The installer is not code-signed yet, so Windows may show "Windows protected your PC". If you trust the download, choose **More info**, then **Run anyway**.
+
 ## Guides
 
 * [Connect Spotify](docs/guides/spotify-setup.md)
 * [Connect Last.fm](docs/guides/lastfm-setup.md)
 * [Connect Trakt](docs/guides/trakt-setup.md)
 * [Record the sites you use](docs/guides/website-tracking.md)
-
-## Build from source
-
-You need:
-
-* Windows 10 or 11, 64-bit, with the WebView2 runtime (preinstalled on Windows 11)
-* Rust stable with the MSVC toolchain, and the Visual Studio Build Tools workload "Desktop development with C++"
-
-```powershell
-cargo build --release --workspace --locked
-```
-
-Then open `target\release\2logit-dashboard.exe` and start the engine from there. Keep `2logit-engine.exe` in the same folder.
-
-Run the checks with `cargo test --workspace`.
-
-## How it is built
-
-A small background engine records activity in a local SQLite database. A separate dashboard shows it.
-
-| Folder | Purpose |
-| --- | --- |
-| `crates/core` | App paths, config, logging, shared types |
-| `crates/storage` | SQLite access and schema migrations |
-| `crates/ipc` | Engine and dashboard protocol over a per-user named pipe |
-| `crates/engine` | `2logit-engine`: the background process |
-| `crates/dashboard` | `2logit-dashboard`: Tauri 2 window with a plain HTML and JavaScript UI |
-| `extension` | Browser extension for Firefox and Chrome |
-
-The [development log](docs/PROGRESS.md) and the [design decisions](docs/adr) have the details.
 
 ## Contact
 

@@ -112,6 +112,10 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### Installer-only README (2026-12-28, 0.8.1)
+
+* The README describes installing with the installer only; the build steps are gone. No release is published yet. No change to the app.
+
 ### Clean up old entries, background time after a pause (2026-12-28, 0.8.0)
 
 * **Clean up old entries** (Settings > General, `storage/src/cleanup.rs`): counts first, then deletes after a confirmation what versions before 0.7.0 stored and the gate no longer keeps: apps and websites in front for under 5 s, and programs that only ran in the background. Edited, tagged, imported, open and game entries always stay. The database is copied next to itself first (`<db>.before-cleanup-<time>`, without sign-ins and pictures, kept for 14 days); without a copy nothing is deleted. Deletion runs in batches of 2,000 while tracking goes on. The file does not get smaller; SQLite uses the free space for new entries.
