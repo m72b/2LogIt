@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "2LogIt website tracking",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Tells the 2LogIt app on this PC which site is in front: the site name only, never the address, title or contents.",
   "minimum_chrome_version": "110",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3qtxc0l2cIxIBDzUX8Lw5F+eYrpbRvIo7G5BYJGObjpoZbFcVnYtYvrK/SZq2u/v9TnHTRbKm56cd/jP+xc02bWARrgVBKvB1xsoxmC01z+VD7Ji1YZhhspVQYa09RSULwaOlRZpQlgUIc5zIo7++r0sQ6tOuPwMIVAUatg0bX4oKP2r16+LgG+Jvz3sOzjHn+vOTD1xE68KJCY7ePcCVEvSZ7Zok9FstSE/KCBBpo9wlzh/TRBtN9f69XhFztR1Z0If/tguh4AHHKLZLrQsGv16Y/4mV1ZspL/F5EEFE0U+mNdR45umorGUdzf+Jp2bMbat7k6fOb5IPg/qVaMTSwIDAQAB",

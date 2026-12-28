@@ -603,6 +603,45 @@ fn sleep_ends_everything_and_resume_starts_over() {
 }
 
 #[test]
+fn a_pause_ends_everything_until_it_is_over() {
+    let mut h = H::default();
+    h.sessions(vec![session(1, "Chrome", Playing, "Clip")]);
+    h.at(40);
+    h.t.pause(s(40), EndReason::Paused);
+    h.sessions(vec![session(2, "Chrome", Playing, "Other")]);
+    h.at(500);
+    assert_eq!(
+        h.spans(),
+        [closed("controls", "clip", 0, 40, EndReason::Paused)]
+    );
+    h.t.resume(s(500));
+    h.at(531);
+    assert_eq!(h.spans().len(), 2);
+    assert_eq!(h.spans()[1], open("controls", "other", 500));
+}
+
+/// Media servers only report changes: an episode that plays on through a
+/// pause counts again from its end.
+#[test]
+fn a_server_session_goes_on_after_a_pause() {
+    let mut h = H::default();
+    h.t.remote_changed(
+        "plex.2",
+        "Plex",
+        "plex",
+        vec![remote("s1", "Show", 2, true)],
+    );
+    h.at(40);
+    h.t.pause(s(40), EndReason::Paused);
+    h.at(100);
+    let before = h.spans().len();
+    assert_eq!(before, 1);
+    h.t.resume(s(100));
+    h.at(200);
+    assert_eq!(h.spans().len(), 2, "recorded again");
+}
+
+#[test]
 fn status_shows_what_plays() {
     let mut h = H::default();
     h.sessions(vec![session(1, "Chrome", Playing, "Clip")]);

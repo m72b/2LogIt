@@ -6,6 +6,9 @@
 //! through the [`AppOs`] trait, so the logic is unit-tested with a fake OS
 //! (see the tests at the bottom); `os_win.rs` is the real implementation.
 //!
+//! What it reports goes through the [`Gate`], which stores only
+//! applications the user really had in front.
+//!
 //! Rules (see ADR 0003):
 //! * An executable becomes a *known application* once one of its processes
 //!   owns a visible, top-level, non-minimised foreground window. Known
@@ -50,6 +53,7 @@ pub use twologit_storage::games::GameRef;
 use twologit_storage::games::engine_game_key;
 
 use super::games::{GameDir, may_ask};
+use super::gate::Gate;
 
 /// Source id of this provider.
 pub const SOURCE_ID: &str = "windows.apps";
@@ -333,6 +337,10 @@ pub enum Input {
         at_ms: UtcMillis,
         done: Option<mpsc::Sender<()>>,
     },
+    /// The user pauses tracking; goes on with [`Input::Resume`].
+    Pause {
+        at_ms: UtcMillis,
+    },
     Resume {
         at_ms: UtcMillis,
     },
@@ -387,6 +395,10 @@ pub struct AppsInit {
     pub web: WebConfig,
     /// Websites the user excluded.
     pub excluded_sites: Vec<String>,
+    /// The user's pause is still on: record nothing until [`Input::Resume`].
+    pub paused: bool,
+    /// Report every span, also those the [`Gate`] would leave out (tests).
+    pub record_all: bool,
 }
 
 /// What one browser helper last said.
@@ -450,7 +462,7 @@ struct App {
 
 pub struct Tracker<O: AppOs> {
     os: O,
-    sink: SharedSink,
+    out: Gate,
     source: SourceId,
     idle_threshold_ms: u64,
     known: HashSet<String>,
@@ -545,7 +557,7 @@ impl<O: AppOs> Tracker<O> {
             .collect();
         Self {
             os,
-            sink,
+            out: Gate::new(sink, init.record_all),
             source: SourceId::new(SOURCE_ID).expect("valid source id"),
             idle_threshold_ms: u64::from(clamp_threshold(init.idle_threshold_secs)) * 1000,
             known,
@@ -560,7 +572,7 @@ impl<O: AppOs> Tracker<O> {
             idle: false,
             locked: false,
             disconnected: false,
-            suspended: false,
+            suspended: init.paused,
             min_start_ms: 0,
             idle_check_at: None,
             snapshot_at: None,
@@ -638,7 +650,7 @@ impl<O: AppOs> Tracker<O> {
     /// Register the source, pick up running known applications and the
     /// current foreground window.
     pub fn start(&mut self) {
-        self.sink.emit(ProviderEvent::RegisterSource {
+        self.emit(ProviderEvent::RegisterSource {
             id: self.source.clone(),
             kind: SourceKind::LocalObserver,
             display_name: SOURCE_NAME.into(),
@@ -654,6 +666,7 @@ impl<O: AppOs> Tracker<O> {
     pub fn shutdown(&mut self) {
         // A held end keeps its real time instead of the shutdown time.
         self.flush_deferred_end(EndReason::Superseded);
+        self.out.flush_due(self.os.mono_ms());
         for (watch, _) in self.watches.drain() {
             self.os.unwatch(watch);
         }
@@ -667,11 +680,12 @@ impl<O: AppOs> Tracker<O> {
             Input::SetExcluded { key, excluded } => self.set_excluded(&key, excluded),
             Input::SetIdleThreshold { secs } => self.set_idle_threshold(secs),
             Input::Suspend { at_ms, done } => {
-                self.suspend(at_ms);
+                self.suspend(at_ms, EndReason::Sleep);
                 if let Some(done) = done {
                     let _ = done.send(());
                 }
             }
+            Input::Pause { at_ms } => self.suspend(at_ms, EndReason::Paused),
             Input::Resume { at_ms } => self.resume(at_ms),
             Input::Session(change) => self.session(change),
             Input::GameMode { enabled } => self.set_games_enabled(enabled),
@@ -712,6 +726,9 @@ impl<O: AppOs> Tracker<O> {
             self.deferred_end.as_ref().map(|(_, _, at)| *at),
             self.fullscreen_check_at,
             self.site_lease_ends_at(),
+            // While an end is held, whether the span was long enough is
+            // only known afterwards.
+            self.out.next_due().filter(|_| self.deferred_end.is_none()),
         ]
         .into_iter()
         .flatten()
@@ -745,6 +762,9 @@ impl<O: AppOs> Tracker<O> {
             self.check_fullscreen_candidate();
         }
         self.expire_site_reports(now);
+        if self.deferred_end.is_none() {
+            self.out.flush_due(now);
+        }
         if self.snapshot_at.is_some_and(|at| at <= now) {
             self.snapshot_at = None;
             self.snapshot();
@@ -961,7 +981,7 @@ impl<O: AppOs> Tracker<O> {
         );
         start.parent = parent;
         start.metadata = metadata;
-        self.sink.emit(ProviderEvent::SpanStarted(start));
+        self.emit(ProviderEvent::SpanStarted(start));
         if let Some(fg) = &mut self.fg {
             fg.open_since = Some(at);
         }
@@ -1092,7 +1112,7 @@ impl<O: AppOs> Tracker<O> {
         if meta.insert(MetaKey::Browser, browser.as_str()).is_ok() {
             start.metadata = Some(meta);
         }
-        self.sink.emit(ProviderEvent::SpanStarted(start));
+        self.emit(ProviderEvent::SpanStarted(start));
         self.site_open = Some((site, at));
     }
 
@@ -1101,7 +1121,7 @@ impl<O: AppOs> Tracker<O> {
             return;
         };
         let key = self.site_span_key();
-        self.sink.emit(ProviderEvent::SpanEnded {
+        self.emit(ProviderEvent::SpanEnded {
             key,
             at_ms: at.max(since),
             tz_offset_min: self.os.tz_offset_min(),
@@ -1275,21 +1295,24 @@ impl<O: AppOs> Tracker<O> {
         }
     }
 
-    fn suspend(&mut self, at: UtcMillis) {
+    /// End everything at `at` and record nothing until [`Self::resume`].
+    fn suspend(&mut self, at: UtcMillis, reason: EndReason) {
         if self.suspended {
             return;
         }
         self.flush_deferred_end(EndReason::Superseded);
-        self.end_foreground(at, EndReason::Sleep);
+        self.end_foreground(at, reason);
         let keys: Vec<String> = self.apps.keys().cloned().collect();
         for key in keys {
-            self.end_running(&key, at, EndReason::Sleep);
+            self.end_running(&key, at, reason);
         }
         self.suspended = true;
         self.idle = false;
         self.idle_check_at = None;
         self.snapshot_at = None;
         self.pending_retry = None;
+        self.fullscreen_probe = None;
+        self.fullscreen_check_at = None;
     }
 
     fn resume(&mut self, at: UtcMillis) {
@@ -1486,7 +1509,7 @@ impl<O: AppOs> Tracker<O> {
             self.os.tz_offset_min(),
         );
         start.metadata = metadata;
-        self.sink.emit(ProviderEvent::SpanStarted(start));
+        self.emit(ProviderEvent::SpanStarted(start));
         if let Some(app) = self.apps.get_mut(key) {
             app.running_since = Some(at);
         }
@@ -1539,7 +1562,7 @@ impl<O: AppOs> Tracker<O> {
             at,
             self.os.tz_offset_min(),
         );
-        self.sink.emit(ProviderEvent::SpanStarted(start));
+        self.emit(ProviderEvent::SpanStarted(start));
         self.games_open.insert(
             game_key,
             OpenGame {
@@ -1565,7 +1588,7 @@ impl<O: AppOs> Tracker<O> {
         let since = open.since;
         self.games_open.remove(&game_key);
         let key = self.game_span_key(&game_key);
-        self.sink.emit(ProviderEvent::SpanEnded {
+        self.emit(ProviderEvent::SpanEnded {
             key,
             at_ms: at.max(since),
             tz_offset_min: self.os.tz_offset_min(),
@@ -1895,6 +1918,11 @@ impl<O: AppOs> Tracker<O> {
 
     // ------------------------------------------------------------ events out
 
+    fn emit(&mut self, event: ProviderEvent) {
+        let (now, mono) = (self.os.now_ms(), self.os.mono_ms());
+        self.out.emit(event, now, mono);
+    }
+
     /// Stable per (application, kind) for this engine run.
     fn span_key(&mut self, key: &str, kind: ActivityKind) -> SpanKey {
         let next = &mut self.next_key_id;
@@ -1908,7 +1936,7 @@ impl<O: AppOs> Tracker<O> {
 
     fn emit_end(&mut self, key: &str, kind: ActivityKind, at: UtcMillis, reason: EndReason) {
         let span = self.span_key(key, kind);
-        self.sink.emit(ProviderEvent::SpanEnded {
+        self.emit(ProviderEvent::SpanEnded {
             key: span,
             at_ms: at,
             tz_offset_min: self.os.tz_offset_min(),

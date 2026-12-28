@@ -479,6 +479,10 @@ enum MediaInput {
         at_ms: UtcMillis,
         done: Sender<()>,
     },
+    /// The user pauses tracking; goes on with `Resume`.
+    Pause {
+        at_ms: UtcMillis,
+    },
     Resume {
         at_ms: UtcMillis,
     },
@@ -515,6 +519,12 @@ impl MediaControl {
             return true;
         }
         done_rx.recv_timeout(SUSPEND_ACK_TIMEOUT).is_ok()
+    }
+
+    /// The user pauses tracking: end every span and record nothing until
+    /// [`Self::resume`].
+    pub fn pause(&self, at_ms: UtcMillis) {
+        let _ = self.tx.send(MediaInput::Pause { at_ms });
     }
 
     pub fn resume(&self, at_ms: UtcMillis) {
@@ -598,6 +608,8 @@ pub struct MediaProvider {
 /// Start-up state from the database and config.
 #[derive(Debug, Clone, Default)]
 pub struct MediaInit {
+    /// The user's pause is still on: record nothing until `Resume`.
+    pub paused: bool,
     /// Keys of excluded application subjects.
     pub excluded_apps: Vec<String>,
     /// `[tracking] idle_threshold_secs`.
@@ -617,6 +629,7 @@ impl MediaProvider {
             backend,
             video_hook: None,
             init: MediaInit {
+                paused: false,
                 excluded_apps: Vec::new(),
                 idle_threshold_secs: twologit_core::config::DEFAULT_IDLE_THRESHOLD_SECS,
             },
@@ -782,6 +795,10 @@ fn run(
     }
     tracker.set_idle_threshold(init.idle_threshold_secs);
     tracker.set_excluded_apps(init.excluded_apps);
+    if init.paused {
+        // Nothing is open yet: only keeps it from recording.
+        tracker.pause(0, twologit_core::EndReason::Paused);
+    }
     let (inner, system): (Box<dyn SessionBackend>, bool) = match choice {
         MediaBackend::System => (Box::new(gsmtc::GsmtcBackend::default()), true),
         MediaBackend::Fake(f) => (Box::new(FakeBackend(f)), false),
@@ -855,6 +872,10 @@ fn run(
                 tracker.suspend(at_ms);
                 refresh.cancel();
                 let _ = done.send(());
+            }
+            Ok(MediaInput::Pause { at_ms }) => {
+                tracker.pause(at_ms, twologit_core::EndReason::Paused);
+                refresh.cancel();
             }
             Ok(MediaInput::Resume { at_ms }) => {
                 tracker.resume(at_ms);

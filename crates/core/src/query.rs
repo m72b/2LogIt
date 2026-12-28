@@ -193,6 +193,9 @@ pub fn mergeable_kinds(kind: SubjectKind) -> &'static [SubjectKind] {
 
 // ---------------------------------------------------------------- spans
 
+/// See [`SpanQuery::skip_short`].
+pub const SHORT_SPAN_MS: i64 = 5_000;
+
 /// Filter for `ListSpans`. Every field is optional; results are ordered by
 /// effective start time, newest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +226,11 @@ pub struct SpanQuery {
     /// Leave out background time (`app_running`, `web_open`).
     #[serde(default)]
     pub active_only: bool,
+    /// Leave out apps and websites that were in front for less than
+    /// [`SHORT_SPAN_MS`] (switching past them), unless the user edited the
+    /// entry. Totals always include them.
+    #[serde(default)]
+    pub skip_short: bool,
     #[serde(default = "default_limit")]
     pub limit: u32,
     #[serde(default)]
@@ -239,6 +247,7 @@ impl Default for SpanQuery {
             search: None,
             shown_only: false,
             active_only: false,
+            skip_short: false,
             from_ms: None,
             to_ms: None,
             status: None,

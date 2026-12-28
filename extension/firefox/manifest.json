@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "2LogIt website tracking",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Tells the 2LogIt app on this PC which site is in front: the site name only, never the address, title or contents.",
   "permissions": ["tabs", "nativeMessaging"],
   "incognito": "not_allowed",
@@ -10,7 +10,7 @@
   "browser_specific_settings": {
     "gecko": {
       "id": "website-tracking@2logit.app",
-      "strict_min_version": "140.0",
+      "strict_min_version": "142.0",
       "data_collection_permissions": { "required": ["browsingActivity"] }
     }
   }

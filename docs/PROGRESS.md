@@ -112,6 +112,18 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### Timed pause, matching games, quick switches (2026-12-28, 0.7.0)
+
+* **Timed pause:** 15 minutes, 1 hour or 4 hours, from the tray menu or Settings > General; "Resume" there and in the sidebar. The trackers use the same path as for a sleep, with end reason `paused`; they go on only when neither a pause nor a sleep is left (`SystemEvents`). The user's own timers keep running. Kept in `app_meta` (`tracking_paused_until_ms`), so a restart does not end it. The end is looked at every 30 s and after a wake-up. Connected services keep their own history, so their syncs can still add what they saw during a pause; Settings says so.
+* **Matching games** (`ui/js/views/same-games.js`): the Games page offers to merge games with the same name, ignoring case, accents, punctuation, trademark signs and edition suffixes. "Different games" is remembered in `localStorage`. Nothing is merged without a click.
+* **Quick switches:** History leaves out apps and websites that were in front for less than 5 seconds (`SpanQuery::skip_short`), unless the entry was edited; "Show quick switches" shows them. New ones are no longer recorded (see below); this is for entries from before 0.7.0.
+* **Less recorded** (`apps/gate.rs`, ADR 0003 amended): hidden background processes and switches under 5 seconds are no longer stored; consoles, script hosts and Explorer count only while in front. Entries stored earlier are unchanged.
+* Browser extension 1.0.1: 128 px icon and Firefox 142 as the minimum, for two warnings of Mozilla's upload check. No Android entry, because native messaging does not exist there.
+* The Chrome Web Store version of the extension (`apbemkljapgppeppemcemodennobflna`, a draft on 2026-12-28) may start the helper too, beside the unpacked one. Steps: `docs/guides/publish-extension.md`.
+* Firefox: the extension signed by Mozilla (1.0.1, `extension/firefox/2logit-firefox.xpi`) comes with the app; Settings > Websites has an "Add to Firefox" button. Changing `extension/background.js` or the icon needs a newly signed file (a test compares them).
+* IPC protocol 14: `set_pause`, `EngineStatus.paused_until_ms`, `SpanQuery.skip_short`. No migration.
+* An independent review found one defect, fixed with a test: a media-server session that played on through a pause was not picked up again (its list was cleared as for a sleep). 600 tests passed, 11 ignored. Not checked: the tray menu on a real desktop.
+
 ### Tray icon, media library, merged entries (2026-12-28, 0.6.0)
 
 Taken from the deferred suggestions. Sync between devices (9) was dropped by the owner, so the numbered roadmap is complete.

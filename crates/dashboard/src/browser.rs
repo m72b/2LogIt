@@ -9,16 +9,19 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use twologit_ipc::web::{CHROME_EXTENSION_ID, FIREFOX_EXTENSION_ID, NATIVE_HOST};
+use twologit_ipc::web::{CHROME_EXTENSION_IDS, FIREFOX_EXTENSION_ID, NATIVE_HOST};
 
 use crate::autostart::{delete_value, read_string, write_string};
 
 const SCRIPT: &[u8] = include_bytes!("../../../extension/background.js");
 const CHROME_MANIFEST: &[u8] = include_bytes!("../../../extension/chrome/manifest.json");
-const FIREFOX_MANIFEST: &[u8] = include_bytes!("../../../extension/firefox/manifest.json");
-const ICON: &[u8] = include_bytes!("../icons/icon.png");
+/// The Firefox extension as signed by Mozilla: Firefox installs nothing else
+/// for good. Any change of the extension needs a newly signed file.
+const FIREFOX_XPI: &[u8] = include_bytes!("../../../extension/firefox/2logit-firefox.xpi");
+const ICON: &[u8] = include_bytes!("../../../extension/icon.png");
 
 const HELPER: &str = "2logit-browser.exe";
+const XPI_NAME: &str = "2logit-firefox.xpi";
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -27,10 +30,8 @@ type Result<T> = std::result::Result<T, String>;
 pub struct Info {
     /// Folder to load in Chrome, Edge and other Chromium browsers.
     pub chrome_folder: String,
-    /// `manifest.json` to load in Firefox for one session.
-    pub firefox_manifest: String,
-    /// The same extension as one file, to have it signed by Mozilla.
-    pub firefox_zip: String,
+    /// The signed extension for Firefox.
+    pub firefox_file: String,
     /// The browsers know the helper of this installation.
     pub registered: bool,
 }
@@ -77,8 +78,7 @@ impl BrowserSetup {
         let shown = |p: PathBuf| p.to_string_lossy().into_owned();
         Ok(Info {
             chrome_folder: shown(self.dir.join("chrome")),
-            firefox_manifest: shown(self.dir.join("firefox").join("manifest.json")),
-            firefox_zip: shown(self.dir.join("2logit-firefox.zip")),
+            firefox_file: shown(self.dir.join(XPI_NAME)),
             registered,
         })
     }
@@ -115,6 +115,20 @@ impl BrowserSetup {
         Ok(())
     }
 
+    /// Open the signed extension in Firefox, which asks the user to add it.
+    pub fn add_to_firefox(&self) -> Result<()> {
+        if !self.info()?.registered {
+            return Err("turn on “Record the sites I use” first".into());
+        }
+        self.write_files()?;
+        let file = self.dir.join(XPI_NAME);
+        if open_with_firefox(&file) {
+            Ok(())
+        } else {
+            Err("Firefox was not found on this PC".into())
+        }
+    }
+
     /// Bring the helper up to date. A running one cannot be overwritten, but
     /// Windows lets it be renamed; it is deleted once it has ended.
     fn copy_helper(&self) -> std::io::Result<()> {
@@ -138,43 +152,33 @@ impl BrowserSetup {
     }
 
     fn write_files(&self) -> Result<()> {
-        let host = |allowed: &str, id: String| {
+        let host = |allowed: &str, ids: Vec<String>| {
             let manifest = serde_json::json!({
                 "name": NATIVE_HOST,
                 "description": "2LogIt website tracking",
                 "path": self.dir.join(HELPER).to_string_lossy(),
                 "type": "stdio",
-                allowed: [id],
+                allowed: ids,
             });
             manifest.to_string().into_bytes()
         };
-        let chrome_origin = format!("chrome-extension://{CHROME_EXTENSION_ID}/");
-        let firefox: [(&str, &[u8]); 3] = [
-            ("manifest.json", FIREFOX_MANIFEST),
-            ("background.js", SCRIPT),
-            ("icon.png", ICON),
-        ];
-        let mut files = vec![
+        let chrome_origins = CHROME_EXTENSION_IDS.map(|id| format!("chrome-extension://{id}/"));
+        let files = [
             (
                 "native-chrome.json".to_owned(),
-                host("allowed_origins", chrome_origin),
+                host("allowed_origins", chrome_origins.to_vec()),
             ),
             (
                 "native-firefox.json".to_owned(),
-                host("allowed_extensions", FIREFOX_EXTENSION_ID.into()),
+                host("allowed_extensions", vec![FIREFOX_EXTENSION_ID.into()]),
             ),
             (r"chrome\manifest.json".to_owned(), CHROME_MANIFEST.to_vec()),
             (r"chrome\background.js".to_owned(), SCRIPT.to_vec()),
             (r"chrome\icon.png".to_owned(), ICON.to_vec()),
-            ("2logit-firefox.zip".to_owned(), zip(&firefox)),
+            (XPI_NAME.to_owned(), FIREFOX_XPI.to_vec()),
         ];
-        for (name, data) in firefox {
-            files.push((format!(r"firefox\{name}"), data.to_vec()));
-        }
         let failed = |e: std::io::Error| format!("the extension could not be written: {e}");
-        for sub in ["chrome", "firefox"] {
-            std::fs::create_dir_all(self.dir.join(sub)).map_err(failed)?;
-        }
+        std::fs::create_dir_all(self.dir.join("chrome")).map_err(failed)?;
         self.copy_helper().map_err(failed)?;
         for (name, data) in files {
             let path = self.dir.join(name);
@@ -188,48 +192,29 @@ impl BrowserSetup {
     }
 }
 
-/// A ZIP archive with uncompressed entries (all Mozilla's signing page needs).
-fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut directory = Vec::new();
-    for (name, data) in files {
-        let offset = out.len() as u32;
-        // Version 2.0, no flags, stored, 1980-01-01 00:00, crc, sizes, name.
-        let mut common = Vec::new();
-        for field in [20u16, 0, 0, 0, 0x21] {
-            common.extend(field.to_le_bytes());
-        }
-        for field in [crc32(data), data.len() as u32, data.len() as u32] {
-            common.extend(field.to_le_bytes());
-        }
-        common.extend((name.len() as u16).to_le_bytes());
-        common.extend(0u16.to_le_bytes());
-
-        out.extend(b"PK\x03\x04");
-        out.extend(&common);
-        out.extend(name.as_bytes());
-        out.extend(*data);
-
-        directory.extend(b"PK\x01\x02");
-        directory.extend(20u16.to_le_bytes());
-        directory.extend(&common);
-        // No comment, disk 0, no attributes.
-        directory.extend([0u8; 10]);
-        directory.extend(offset.to_le_bytes());
-        directory.extend(name.as_bytes());
-    }
-    let start = out.len() as u32;
-    let count = files.len() as u16;
-    out.extend(&directory);
-    out.extend(b"PK\x05\x06\0\0\0\0");
-    out.extend(count.to_le_bytes());
-    out.extend(count.to_le_bytes());
-    out.extend((directory.len() as u32).to_le_bytes());
-    out.extend(start.to_le_bytes());
-    out.extend(0u16.to_le_bytes());
-    out
+/// Windows finds Firefox by its registered name, wherever it is installed.
+fn open_with_firefox(file: &Path) -> bool {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{HSTRING, w};
+    // A Windows path cannot contain a quote.
+    let args = HSTRING::from(format!("\"{}\"", file.display()));
+    // SAFETY: valid, NUL-terminated wide strings for the duration of the call.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("firefox.exe"),
+            &args,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecuteW returns a value > 32 on success.
+    result.0 as usize > 32
 }
 
+#[cfg(test)]
 fn crc32(data: &[u8]) -> u32 {
     !data.iter().fold(!0u32, |crc, byte| {
         (0..8).fold(crc ^ u32::from(*byte), |c, _| {
@@ -242,6 +227,8 @@ fn crc32(data: &[u8]) -> u32 {
 mod tests {
     use super::*;
     use crate::autostart::delete_tree;
+
+    const FIREFOX_MANIFEST: &[u8] = include_bytes!("../../../extension/firefox/manifest.json");
 
     struct Cleanup(String, PathBuf);
     impl Drop for Cleanup {
@@ -264,12 +251,13 @@ mod tests {
         let _cleanup = Cleanup(setup.root.clone(), dir.clone());
 
         assert!(setup.enable().is_err(), "no engine, nothing registered");
+        assert!(setup.add_to_firefox().is_err(), "not turned on");
         assert!(!setup.info().unwrap().registered);
         std::fs::write(&engine, b"").unwrap();
         setup.enable().unwrap();
         let info = setup.info().unwrap();
         assert!(info.registered);
-        assert!(Path::new(&info.firefox_manifest).is_file());
+        assert_eq!(std::fs::read(&info.firefox_file).unwrap(), FIREFOX_XPI);
         assert!(
             Path::new(&info.chrome_folder)
                 .join("background.js")
@@ -284,7 +272,7 @@ mod tests {
         assert_eq!(chrome["path"], helper.to_string_lossy().as_ref());
         assert_eq!(
             chrome["allowed_origins"],
-            serde_json::json!([format!("chrome-extension://{CHROME_EXTENSION_ID}/")])
+            serde_json::json!(CHROME_EXTENSION_IDS.map(|id| format!("chrome-extension://{id}/")))
         );
         let firefox = read("native-firefox.json");
         assert_eq!(
@@ -350,6 +338,9 @@ mod tests {
                 serde_json::json!(["tabs", "nativeMessaging"])
             );
             assert_eq!(m["incognito"], "not_allowed");
+            // The icon has the size the manifest gives (PNG header).
+            assert_eq!(m["icons"], serde_json::json!({"128": "icon.png"}));
+            assert_eq!(ICON[16..24], [0, 0, 0, 128, 0, 0, 0, 128]);
             assert!(!m[key].is_null());
             assert!(m["host_permissions"].is_null() && m["content_scripts"].is_null());
         }
@@ -363,9 +354,26 @@ mod tests {
         assert!(!script.contains("fetch(") && !script.contains(".title"));
     }
 
+    /// The signed file holds the script and icon of this version: after a
+    /// change it has to be signed again.
     #[test]
-    fn zip_checksum() {
+    fn the_signed_extension_is_up_to_date() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
-        assert!(zip(&[("a", b"b")]).starts_with(b"PK\x03\x04"));
+        // Checksum of an entry in the archive's directory.
+        let stored = |name: &str| {
+            let at = FIREFOX_XPI
+                .windows(4)
+                .enumerate()
+                .filter(|(_, w)| w == b"PK\x01\x02")
+                .map(|(i, _)| &FIREFOX_XPI[i..])
+                .find(|e| e[46..].starts_with(name.as_bytes()))
+                .unwrap_or_else(|| panic!("no {name}"));
+            u32::from_le_bytes(at[16..20].try_into().unwrap())
+        };
+        // Git may have checked the script out with Windows line ends.
+        let script = std::str::from_utf8(SCRIPT).unwrap().replace("\r\n", "\n");
+        assert_eq!(stored("background.js"), crc32(script.as_bytes()));
+        assert_eq!(stored("icon.png"), crc32(ICON));
+        stored("META-INF/mozilla.rsa");
     }
 }

@@ -89,6 +89,7 @@ impl EngineApi for FakeData {
             pid: 0,
             db_schema_version: 2,
             provider_count: 0,
+            paused_until_ms: None,
         }
     }
     fn version(&self) -> String {

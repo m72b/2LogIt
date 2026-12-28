@@ -368,6 +368,69 @@ async fn suspend_closes_spans_once_per_sleep() {
     engine.shutdown().await;
 }
 
+/// A pause leaves the user's own timers alone, survives a restart of the
+/// engine and can be ended.
+#[tokio::test]
+async fn a_pause_over_ipc_survives_a_restart() {
+    use twologit_ipc::model::HistoryEdit;
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = AppPaths::under_root(tmp.path());
+    let pipe_name = format!(r"\\.\pipe\2LogIt.test.engine.pause.{}", std::process::id());
+    let start = || {
+        Engine::start(EngineOptions {
+            paths: paths.clone(),
+            pipe_name: pipe_name.clone(),
+            settings: EngineSettings::without_tracking(),
+        })
+        .expect("engine starts")
+    };
+    let engine = start();
+    let mut client = Client::connect(&pipe_name).await.unwrap();
+    assert_eq!(client.status().await.unwrap().paused_until_ms, None);
+    client
+        .edit_history(HistoryEdit::StartTimer {
+            name: "Reading".into(),
+        })
+        .await
+        .unwrap();
+    for minutes in [0, 24 * 60 + 1] {
+        let refused = client.set_pause(Some(minutes)).await;
+        assert!(
+            matches!(
+                refused,
+                Err(IpcError::Remote {
+                    code: ErrorCode::BadRequest,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+    }
+    let until = client.set_pause(Some(60)).await.unwrap().paused_until_ms;
+    assert!(until.is_some());
+    assert_eq!(client.status().await.unwrap().paused_until_ms, until);
+    let open = SpanQuery {
+        status: Some(SpanStatus::Open),
+        ..SpanQuery::default()
+    };
+    assert_eq!(client.spans(&open).await.unwrap().total, 1);
+    drop(client);
+    engine.shutdown().await;
+
+    let engine = start();
+    let mut client = Client::connect(&pipe_name).await.unwrap();
+    assert_eq!(client.status().await.unwrap().paused_until_ms, until);
+    assert_eq!(client.set_pause(None).await.unwrap().paused_until_ms, None);
+    drop(client);
+    engine.shutdown().await;
+
+    let engine = start();
+    let mut client = Client::connect(&pipe_name).await.unwrap();
+    assert_eq!(client.status().await.unwrap().paused_until_ms, None);
+    drop(client);
+    engine.shutdown().await;
+}
+
 #[tokio::test]
 async fn history_edits_over_ipc() {
     use twologit_ipc::model::{HistoryEdit, HistoryResult};

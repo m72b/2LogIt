@@ -502,10 +502,23 @@ async fn web_status() -> CmdResult<WebStatus> {
     Ok(client.web_status().await?)
 }
 
+/// Pause tracking for `minutes` from now; without them the pause ends.
+#[tauri::command]
+async fn set_pause(minutes: Option<u32>) -> CmdResult<EngineStatus> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.set_pause(minutes).await?)
+}
+
 /// Where the extension's files are, for the setup steps.
 #[tauri::command]
 fn web_setup_info() -> CmdResult<browser::Info> {
     browser_setup()?.info().map_err(browser_error)
+}
+
+/// Open the signed extension in Firefox, which asks whether to add it.
+#[tauri::command]
+fn add_to_firefox() -> CmdResult<()> {
+    browser_setup()?.add_to_firefox().map_err(browser_error)
 }
 
 // ---- file imports (protocol 7) ----
@@ -949,6 +962,8 @@ fn main() {
             set_web_settings,
             web_status,
             web_setup_info,
+            add_to_firefox,
+            set_pause,
             import_pick_file,
             import_status,
             list_imports,

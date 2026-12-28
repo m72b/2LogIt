@@ -165,7 +165,8 @@ fn real_app_is_tracked_from_start_to_exit() {
         "could not bring the window to front"
     );
     let in_front = now_ms();
-    std::thread::sleep(Duration::from_millis(1500));
+    // Long enough in front to be stored (`gate::MIN_FRONT_MS`).
+    std::thread::sleep(Duration::from_millis(6500));
 
     // SAFETY: closing the window of the process we started.
     unsafe {

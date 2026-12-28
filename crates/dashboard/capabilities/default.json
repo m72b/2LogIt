@@ -62,6 +62,8 @@
     "allow-get-web-settings",
     "allow-set-web-settings",
     "allow-web-status",
+    "allow-add-to-firefox",
+    "allow-set-pause",
     "allow-web-setup-info",
     "allow-import-pick-file",
     "allow-import-status",

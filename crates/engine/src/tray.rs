@@ -7,8 +7,9 @@
 //! executable's path).
 //!
 //! * Left click / Enter (`NIN_SELECT`, `NIN_KEYSELECT`): open the dashboard.
-//! * Right click / context key: popup menu "Open 2LogIt" (default) and
-//!   "Stop tracking", which asks the engine to shut down cleanly.
+//! * Right click / context key: popup menu "Open 2LogIt" (default), "Pause
+//!   tracking" for a fixed time or "Resume tracking", and "Stop tracking",
+//!   which asks the engine to shut down cleanly.
 //! * `TaskbarCreated` (Explorer restarted, or not ready at sign-in): add the
 //!   icon again.
 //!
@@ -30,26 +31,48 @@ use tokio::sync::watch;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NIN_SELECT,
-    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
+    NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon,
-    DestroyMenu, EndMenu, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MF_SEPARATOR,
-    MF_STRING, PostMessageW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow,
-    SetMenuDefaultItem, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-    WM_CONTEXTMENU, WM_NULL,
+    DestroyMenu, EndMenu, HICON, HMENU, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterWindowMessageW, SM_CXSMICON,
+    SetForegroundWindow, SetMenuDefaultItem, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, WM_CONTEXTMENU, WM_NULL,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::session_end::SystemEventHandler;
+use twologit_core::UtcMillis;
 
 /// Tooltip of the icon.
-pub const TIP: &str = "2LogIt: tracking";
+fn tip(paused_until: Option<UtcMillis>) -> String {
+    match paused_until {
+        Some(until) => format!("2LogIt: paused until {}", clock_text(until)),
+        None => "2LogIt: tracking".into(),
+    }
+}
+
+/// Local time of day, as in the dashboard ("15:05").
+fn clock_text(utc_ms: UtcMillis) -> String {
+    let local = utc_ms / 60_000 + i64::from(crate::clock::tz_offset_at(utc_ms));
+    let minute = local.rem_euclid(24 * 60);
+    format!("{:02}:{:02}", minute / 60, minute % 60)
+}
 /// `uID` of our one icon.
 const ICON_ID: u32 = 1;
 /// `NIN_KEYSELECT` (not exported by the `windows` crate).
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const ID_OPEN: u32 = 1;
 const ID_STOP: u32 = 2;
+const ID_RESUME: u32 = 3;
+/// The pauses offered: menu id, minutes and text.
+const PAUSES: [(u32, u32, PCWSTR); 3] = [
+    (10, 15, w!("For 15 minutes")),
+    (11, 60, w!("For 1 hour")),
+    (12, 240, w!("For 4 hours")),
+];
 /// The dashboard's icon, also used by its window and installer.
 static ICON_FILE: &[u8] = include_bytes!("../../dashboard/icons/icon.ico");
 
@@ -58,6 +81,9 @@ static ICON_FILE: &[u8] = include_bytes!("../../dashboard/icons/icon.ico");
 pub enum Action {
     Open,
     Stop,
+    /// Pause tracking for this many minutes.
+    Pause(u32),
+    Resume,
 }
 
 /// A decoded icon callback message.
@@ -92,7 +118,11 @@ pub fn menu_command(id: u32) -> Option<Action> {
     match id {
         ID_OPEN => Some(Action::Open),
         ID_STOP => Some(Action::Stop),
-        _ => None,
+        ID_RESUME => Some(Action::Resume),
+        _ => PAUSES
+            .iter()
+            .find(|(pause, _, _)| *pause == id)
+            .map(|(_, minutes, _)| Action::Pause(*minutes)),
     }
 }
 
@@ -171,6 +201,8 @@ struct State {
     wanted: bool,
     /// Our `HICON` as an integer (0 = none); only used on the window thread.
     icon: isize,
+    /// When the user's pause ends, for the tooltip.
+    paused_until: Option<UtcMillis>,
 }
 
 /// Tray state shared with the window procedure. All methods run on the
@@ -187,6 +219,7 @@ impl Tray {
             state: Mutex::new(State {
                 wanted: false,
                 icon: 0,
+                paused_until: None,
             }),
             stop: watch::channel(false).0,
             menu_open: AtomicBool::new(false),
@@ -202,17 +235,31 @@ impl Tray {
 
     /// Create the icon image and add the icon.
     pub fn enable(&self, hwnd: HWND) {
-        let icon = {
+        let (icon, paused_until) = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.wanted = true;
-            state.icon
+            (state.icon, state.paused_until)
         };
         let icon = if icon != 0 { icon } else { load_icon(hwnd) };
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .icon = icon;
-        add_icon(hwnd, HICON(icon as *mut _));
+        add_icon(hwnd, HICON(icon as *mut _), &tip(paused_until));
+    }
+
+    /// The pause changed: say so in the tooltip.
+    pub fn refresh(&self, hwnd: HWND, paused_until: Option<UtcMillis>) {
+        let (wanted, icon) = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.paused_until = paused_until;
+            (state.wanted, state.icon)
+        };
+        if wanted {
+            let data = notify_data(hwnd, HICON(icon as *mut _), &tip(paused_until));
+            // SAFETY: `data` is fully initialised; a missing icon just fails.
+            let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+        }
     }
 
     /// Remove the icon and free its image, and close an open menu (the
@@ -240,17 +287,23 @@ impl Tray {
 
     /// Explorer restarted: its icons are gone, add ours again.
     pub fn taskbar_created(&self, hwnd: HWND) {
-        let (wanted, icon) = {
+        let (wanted, icon, paused_until) = {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            (state.wanted, state.icon)
+            (state.wanted, state.icon, state.paused_until)
         };
         if wanted {
-            add_icon(hwnd, HICON(icon as *mut _));
+            add_icon(hwnd, HICON(icon as *mut _), &tip(paused_until));
         }
     }
 
-    /// Handle the icon's callback message.
-    pub fn callback(&self, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
+    /// Handle the icon's callback message. `engine` takes the pause.
+    pub fn callback(
+        &self,
+        hwnd: HWND,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        engine: Option<&dyn SystemEventHandler>,
+    ) {
         match decode_callback(wparam.0, lparam.0) {
             Some(Callback::Select) => open_dashboard(),
             Some(Callback::ContextMenu { x, y }) => {
@@ -259,13 +312,25 @@ impl Tray {
                 if self.menu_open.swap(true, Ordering::SeqCst) {
                     return;
                 }
-                let action = show_menu(hwnd, x, y);
+                let paused_until = engine.and_then(|e| e.paused_until());
+                let action = show_menu(hwnd, x, y, paused_until);
                 self.menu_open.store(false, Ordering::SeqCst);
                 match action {
                     Some(Action::Open) => open_dashboard(),
                     Some(Action::Stop) => {
                         tracing::info!("Stop tracking chosen in the tray menu");
                         self.stop.send_replace(true);
+                    }
+                    // The tooltip follows through `refresh`.
+                    Some(Action::Pause(minutes)) => {
+                        if let Some(engine) = engine {
+                            engine.set_pause(Some(minutes));
+                        }
+                    }
+                    Some(Action::Resume) => {
+                        if let Some(engine) = engine {
+                            engine.set_pause(None);
+                        }
                     }
                     None => {}
                 }
@@ -299,7 +364,7 @@ fn load_icon(hwnd: HWND) -> isize {
     }
 }
 
-fn notify_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
+fn notify_data(hwnd: HWND, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
     let mut data = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -309,14 +374,14 @@ fn notify_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
         hIcon: icon,
         ..Default::default()
     };
-    for (slot, unit) in data.szTip.iter_mut().zip(TIP.encode_utf16()) {
+    for (slot, unit) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
         *slot = unit;
     }
     data
 }
 
-fn add_icon(hwnd: HWND, icon: HICON) {
-    let mut data = notify_data(hwnd, icon);
+fn add_icon(hwnd: HWND, icon: HICON, tip: &str) {
+    let mut data = notify_data(hwnd, icon, tip);
     // SAFETY: `data` is fully initialised and outlives the calls.
     unsafe {
         if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
@@ -332,21 +397,50 @@ fn add_icon(hwnd: HWND, icon: HICON) {
 }
 
 fn delete_icon(hwnd: HWND) {
-    let data = notify_data(hwnd, HICON::default());
+    let data = notify_data(hwnd, HICON::default(), "");
     // SAFETY: `data` is fully initialised; a missing icon just fails.
     let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
 }
 
+/// Fill the popup menu.
+///
+/// # Safety
+/// `menu` is a menu the caller owns.
+unsafe fn build_menu(menu: HMENU, paused_until: Option<UtcMillis>) -> windows::core::Result<()> {
+    // SAFETY: plain Win32 calls; the texts outlive them (menus copy text).
+    unsafe {
+        AppendMenuW(menu, MF_STRING, ID_OPEN as usize, w!("Open 2LogIt"))?;
+        AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+        if let Some(until) = paused_until {
+            let text = HSTRING::from(format!("Paused until {}", clock_text(until)));
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &text)?;
+            AppendMenuW(menu, MF_STRING, ID_RESUME as usize, w!("Resume tracking"))?;
+        } else {
+            let pauses = CreatePopupMenu()?;
+            let filled = PAUSES
+                .iter()
+                .try_for_each(|(id, _, text)| AppendMenuW(pauses, MF_STRING, *id as usize, *text))
+                .and_then(|()| {
+                    let text = w!("Pause tracking");
+                    AppendMenuW(menu, MF_POPUP, pauses.0 as usize, text)
+                });
+            if let Err(e) = filled {
+                // Not part of `menu`, which would free it.
+                let _ = DestroyMenu(pauses);
+                return Err(e);
+            }
+        }
+        AppendMenuW(menu, MF_STRING, ID_STOP as usize, w!("Stop tracking"))
+    }
+}
+
 /// Run the popup menu (modal) and return the chosen action.
-fn show_menu(hwnd: HWND, x: i32, y: i32) -> Option<Action> {
+fn show_menu(hwnd: HWND, x: i32, y: i32, paused_until: Option<UtcMillis>) -> Option<Action> {
     // SAFETY: plain Win32 calls on a menu created and destroyed here.
     unsafe {
         let menu = CreatePopupMenu().ok()?;
-        let built = AppendMenuW(menu, MF_STRING, ID_OPEN as usize, w!("Open 2LogIt")).is_ok()
-            && AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()).is_ok()
-            && AppendMenuW(menu, MF_STRING, ID_STOP as usize, w!("Stop tracking")).is_ok();
-        if !built {
-            tracing::warn!("could not build the tray menu");
+        if let Err(e) = build_menu(menu, paused_until) {
+            tracing::warn!(error = %e, "could not build the tray menu");
             let _ = DestroyMenu(menu);
             return None;
         }
@@ -452,9 +546,31 @@ mod tests {
     fn menu_commands_map_to_actions() {
         assert_eq!(menu_command(ID_OPEN), Some(Action::Open));
         assert_eq!(menu_command(ID_STOP), Some(Action::Stop));
+        assert_eq!(menu_command(ID_RESUME), Some(Action::Resume));
+        assert_eq!(menu_command(11), Some(Action::Pause(60)));
         // TrackPopupMenuEx returns 0 when the menu is dismissed.
         assert_eq!(menu_command(0), None);
         assert_eq!(menu_command(99), None);
+    }
+
+    #[test]
+    fn the_tooltip_and_menu_show_a_pause() {
+        use windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount;
+        assert_eq!(tip(None), "2LogIt: tracking");
+        let text = tip(Some(1_700_000_000_000));
+        let time = text.strip_prefix("2LogIt: paused until ").unwrap();
+        assert_eq!((time.len(), &time[2..3]), (5, ":"));
+        // The longest text fits the tooltip and its terminating zero.
+        assert!(text.encode_utf16().count() < 128);
+        for (paused, items) in [(None, 4), (Some(1_700_000_000_000), 5)] {
+            // SAFETY: a menu that is built and freed, never shown.
+            unsafe {
+                let menu = CreatePopupMenu().unwrap();
+                build_menu(menu, paused).unwrap();
+                assert_eq!(GetMenuItemCount(Some(menu)), items);
+                DestroyMenu(menu).unwrap();
+            }
+        }
     }
 
     #[test]

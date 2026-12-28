@@ -63,6 +63,9 @@ nav {
 .nav-group { display: grid; gap: 0.25rem; }
 .nav-divider { height: 1px; background: var(--rule); margin: 0 0.45rem; }
 .nav-bottom { display: grid; gap: 0.7rem; margin-top: auto; }
+.pause-status { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.3rem 0.5rem; padding: 0.5rem 0.7rem; border: 1px solid #6b4b1e; border-radius: 8px; font-size: 0.82rem; }
+.pause-status[hidden] { display: none; }
+nav .pause-status button { padding: 0.25rem 0.5rem; color: var(--accent-bright); }
 nav button {
   text-align: left;
   background: none;

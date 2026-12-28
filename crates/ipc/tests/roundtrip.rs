@@ -21,6 +21,7 @@ impl EngineApi for FakeEngine {
             pid: std::process::id(),
             db_schema_version: 8,
             provider_count: 3,
+            paused_until_ms: None,
         }
     }
     fn version(&self) -> String {

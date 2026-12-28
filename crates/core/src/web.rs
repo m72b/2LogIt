@@ -3,8 +3,13 @@
 
 /// Native messaging host name the extension connects to.
 pub const NATIVE_HOST: &str = "app.twologit.browser";
-/// Id of the Chrome / Edge extension (fixed by `key` in its manifest).
-pub const CHROME_EXTENSION_ID: &str = "kfbogfoagkjpciadfdcjfhpllajlpohi";
+/// Ids of the extension for Chrome, Edge and Brave: loaded from the folder
+/// 2LogIt writes (fixed by `key` in its manifest), and from the Chrome Web
+/// Store (given by Google).
+pub const CHROME_EXTENSION_IDS: [&str; 2] = [
+    "kfbogfoagkjpciadfdcjfhpllajlpohi",
+    "apbemkljapgppeppemcemodennobflna",
+];
 /// Id of the Firefox extension (`gecko.id` in its manifest).
 pub const FIREFOX_EXTENSION_ID: &str = "website-tracking@2logit.app";
 

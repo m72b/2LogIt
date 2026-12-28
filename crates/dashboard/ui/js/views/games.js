@@ -4,6 +4,7 @@ import { dateInputToMs, formatDuration, formatTime, startOfTodayMs } from "../fo
 import { setGamesBadge } from "../nav-badge.js";
 import { mountView } from "../view.js";
 import { mergeSection } from "./merge.js";
+import { sameGamesPanel } from "./same-games.js";
 
 const PAGE = 50;
 const MAX_DAYS = 400; // the engine's limit for one games_daily request
@@ -349,6 +350,12 @@ export function games(container) {
         pendingNotice = null;
       }
       if (candidates.length > 0) out.append(candidatesPanel(candidates, everyGame.items, { reload: () => view.reload() }));
+      // Only a help: the page works without it.
+      const same = await sameGamesPanel(everyGame.items, (text) => {
+        pendingNotice = { kind: "ok", text };
+        view.reload();
+      }).catch(() => null);
+      if (same) out.append(same);
       const daily = el("section", {}, ...(await dailySection()));
       out.append(...summarySection(page), daily);
       if (scrollToDaily) {

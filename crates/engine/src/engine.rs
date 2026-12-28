@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use std::path::PathBuf;
 
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use twologit_core::config::{MediaConfig, StremioConfig, WebConfig};
 use twologit_core::query::{HistoryEdit, HistoryResult, MediaSettings, Settings, StremioSettings};
 use twologit_core::query::{WebBrowser, WebSettings, WebStatus};
@@ -16,12 +16,12 @@ use twologit_core::{
 };
 use twologit_ipc::{
     Command, DataQuery, EngineApi, EngineStatus, ErrorCode, IpcError, IpcListener, IpcServer,
-    QueryFuture, Response, ServerTimeouts,
+    MAX_PAUSE_MINUTES, QueryFuture, Response, ServerTimeouts,
 };
 use twologit_storage::history;
 use twologit_storage::{
     Clock, Database, Error as StorageError, WriterClient, WriterConfig, WriterHandle, WriterStats,
-    edits, file_imports, games as store, merges, queries,
+    edits, file_imports, games as store, merges, meta, queries,
 };
 
 use crate::apps::{AppsControl, AppsInit, AppsProvider, GamesInit, SessionChange};
@@ -160,6 +160,8 @@ struct EngineService {
     music: Option<MusicControl>,
     /// Song covers (exclusions forget them).
     covers: CoverStore,
+    /// Holds the user's pause.
+    system: Arc<SystemEvents>,
 }
 
 impl EngineApi for EngineService {
@@ -170,6 +172,7 @@ impl EngineApi for EngineService {
             pid: std::process::id(),
             db_schema_version: self.db_schema_version,
             provider_count: self.provider_count,
+            paused_until_ms: self.system.paused_until(),
         }
     }
 
@@ -295,6 +298,7 @@ impl EngineApi for EngineService {
                 let status = self.web_status();
                 Box::pin(async move { Response::WebStatus(status) })
             }
+            Command::SetPause { minutes } => self.set_pause(minutes),
             Command::ReportSite {
                 browser,
                 helper,
@@ -363,6 +367,33 @@ impl EngineService {
             apps.site(helper, browser, site);
         }
         Response::SiteReported { recording: true }
+    }
+
+    fn set_pause(&self, minutes: Option<u32>) -> QueryFuture {
+        if minutes.is_some_and(|m| !(1..=MAX_PAUSE_MINUTES).contains(&m)) {
+            return Box::pin(async {
+                Response::error(
+                    ErrorCode::BadRequest,
+                    format!("a pause lasts 1 to {MAX_PAUSE_MINUTES} minutes"),
+                )
+            });
+        }
+        let system = self.system.clone();
+        let mut status = self.status();
+        Box::pin(async move {
+            // May wait for a sleep notification that is being handled.
+            let done = tokio::task::spawn_blocking(move || {
+                system.set_pause(minutes);
+                system.paused_until()
+            });
+            match done.await {
+                Ok(until) => {
+                    status.paused_until_ms = until;
+                    Response::Status(status)
+                }
+                Err(_) => unavailable(),
+            }
+        })
     }
 
     fn settings(&self) -> Settings {
@@ -679,6 +710,12 @@ struct SystemEvents {
     reported_sleep: AtomicBool,
     /// Wall clock and total sleep time at the last [`Self::check_sleep`].
     last_check: Mutex<(UtcMillis, u64)>,
+    /// When the user's pause ends. The trackers record only while there is
+    /// neither a pause nor a sleep.
+    paused: watch::Sender<Option<UtcMillis>>,
+    /// Held while the trackers are told about a pause or a sleep, so that
+    /// one ending never resumes them during the other.
+    switching: Mutex<()>,
 }
 
 /// How often the engine looks for a sleep Windows did not report.
@@ -716,7 +753,59 @@ impl SystemEvents {
     }
 }
 
-/// Run [`SystemEvents::check_sleep`] until the engine is gone.
+impl SystemEvents {
+    fn resume_trackers(&self, now: UtcMillis) {
+        if let Some(apps) = &self.apps {
+            apps.resume(now);
+        }
+        if let Some(media) = &self.media {
+            media.resume(now);
+        }
+    }
+
+    /// Set the pause and remember it for the next start of the engine.
+    fn store_pause(&self, until: Option<UtcMillis>) {
+        self.paused.send_replace(until);
+        let queued = self.writer.exec(move |conn| {
+            if let Err(e) = meta::set_paused_until(conn, until) {
+                tracing::warn!(error = %e, "could not save the pause; a restart would end it");
+            }
+        });
+        if queued.is_err() {
+            tracing::warn!("could not save the pause; a restart would end it");
+        }
+    }
+
+    /// End the pause if it is over (looked at every
+    /// [`SLEEP_CHECK_INTERVAL`] and after a sleep).
+    fn check_pause(&self) {
+        let _switching = self.switching.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.clock.now_ms();
+        if self.end_due_pause(now) && !self.suspended.load(Ordering::SeqCst) {
+            self.resume_trackers(now);
+        }
+    }
+
+    /// Call with `switching` held. True if a pause ended.
+    fn end_due_pause(&self, now: UtcMillis) -> bool {
+        let until = *self.paused.borrow();
+        if until.is_none_or(|until| pause_lasts(until, now)) {
+            return false;
+        }
+        tracing::info!("the pause is over; tracking goes on");
+        self.store_pause(None);
+        true
+    }
+}
+
+/// Whether a pause until `until` is still on. One further ahead than any
+/// pause can be (the clock was set back) is not.
+fn pause_lasts(until: UtcMillis, now: UtcMillis) -> bool {
+    until > now && until - now <= i64::from(MAX_PAUSE_MINUTES) * 60_000
+}
+
+/// Run [`SystemEvents::check_sleep`] and [`SystemEvents::check_pause`]
+/// until the engine is gone.
 fn watch_for_missed_sleep(events: &Arc<SystemEvents>) {
     let events = Arc::downgrade(events);
     tokio::spawn(async move {
@@ -730,6 +819,7 @@ fn watch_for_missed_sleep(events: &Arc<SystemEvents>) {
             // Ending spans waits for the writer: not on a runtime thread.
             let _ = tokio::task::spawn_blocking(move || {
                 events.check_sleep(crate::clock::slept_ms());
+                events.check_pause();
             })
             .await;
         }
@@ -740,12 +830,46 @@ impl SystemEventHandler for SystemEvents {
     fn on_system_event(&self, event: SystemEvent) {
         self.handle(event, self.clock.now_ms());
     }
+
+    fn paused_until(&self) -> Option<UtcMillis> {
+        *self.paused.borrow()
+    }
+
+    fn set_pause(&self, minutes: Option<u32>) {
+        let _switching = self.switching.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.clock.now_ms();
+        let was_paused = self.paused.borrow().is_some();
+        let asleep = self.suspended.load(Ordering::SeqCst);
+        match minutes {
+            Some(minutes) => {
+                if !was_paused && !asleep {
+                    if let Some(apps) = &self.apps {
+                        apps.pause(now);
+                    }
+                    if let Some(media) = &self.media {
+                        media.pause(now);
+                    }
+                }
+                tracing::info!(minutes, "tracking is paused");
+                self.store_pause(Some(now + i64::from(minutes) * 60_000));
+            }
+            None if was_paused => {
+                tracing::info!("the pause was ended; tracking goes on");
+                self.store_pause(None);
+                if !asleep {
+                    self.resume_trackers(now);
+                }
+            }
+            None => {}
+        }
+    }
 }
 
 impl SystemEvents {
     fn handle(&self, event: SystemEvent, now: UtcMillis) {
         match event {
             SystemEvent::Suspend => {
+                let switching = self.switching.lock().unwrap_or_else(|e| e.into_inner());
                 if self.suspended.swap(true, Ordering::SeqCst) {
                     tracing::debug!("duplicate suspend notification ignored");
                     return;
@@ -762,6 +886,7 @@ impl SystemEvents {
                         tracing::warn!("media tracking did not confirm the suspend");
                     }
                 }
+                drop(switching);
                 // ... then the writer commits and closes anything still open.
                 let (tx, rx) = mpsc::channel();
                 self.writer.close_all_open(
@@ -779,6 +904,7 @@ impl SystemEvents {
                 }
             }
             SystemEvent::Resume => {
+                let _switching = self.switching.lock().unwrap_or_else(|e| e.into_inner());
                 if self.suspended.load(Ordering::SeqCst) {
                     self.reported_sleep.store(true, Ordering::SeqCst);
                 }
@@ -787,11 +913,9 @@ impl SystemEvents {
                     return;
                 }
                 tracing::info!("system resumed");
-                if let Some(apps) = &self.apps {
-                    apps.resume(now);
-                }
-                if let Some(media) = &self.media {
-                    media.resume(now);
+                self.end_due_pause(now);
+                if self.paused.borrow().is_none() {
+                    self.resume_trackers(now);
                 }
                 if let Some(servers) = &self.servers {
                     servers.resume();
@@ -901,6 +1025,17 @@ impl Engine {
             Err(e) => tracing::warn!(error = %e, "could not update answered game candidates"),
         }
 
+        // A pause that was on when the engine stopped goes on.
+        let stored = writer.exec_blocking(|conn| meta::paused_until(conn))?;
+        let paused = stored.filter(|until| pause_lasts(*until, now));
+        if stored.is_some() && paused.is_none() {
+            // Over: it must not come back if the clock is ever set back.
+            writer.exec_blocking(|conn| meta::set_paused_until(conn, None))?;
+        }
+        if paused.is_some() {
+            tracing::info!("tracking is still paused");
+        }
+
         let source = settings.games.source;
         let scratch = paths.data_dir().join("tmp").join("gamelobby");
         let gamelobby = start_gamelobby(&settings.gamelobby_db, source, &writer, &clock, &scratch);
@@ -922,6 +1057,7 @@ impl Engine {
                 Some(
                     MediaProvider::new(settings.media, backend)
                         .with_init(MediaInit {
+                            paused: paused.is_some(),
                             excluded_apps,
                             idle_threshold_secs: settings.tracking.idle_threshold_secs,
                         })
@@ -937,6 +1073,7 @@ impl Engine {
         if settings.app_tracking {
             let mut init = load_apps_init(&writer, &settings.tracking, &settings.games)?;
             init.web = settings.web.clone();
+            init.paused = paused.is_some();
             init.excluded_sites = writer.exec_blocking(|conn| queries::excluded_websites(conn))?;
             tracing::info!(
                 known = init.known.len(),
@@ -1031,6 +1168,19 @@ impl Engine {
 
         let tracking = Arc::new(Mutex::new(settings.tracking.clone()));
         let games_config = Arc::new(Mutex::new(settings.games.clone()));
+        let system_events = Arc::new(SystemEvents {
+            apps: apps.clone(),
+            media: media.clone(),
+            servers: servers_control.clone(),
+            music: music_control.clone(),
+            writer: writer.client(),
+            clock: clock.clone(),
+            suspended: AtomicBool::new(false),
+            reported_sleep: AtomicBool::new(false),
+            last_check: Mutex::new((clock.now_ms(), crate::clock::slept_ms())),
+            paused: watch::Sender::new(paused),
+            switching: Mutex::new(()),
+        });
         let api = Arc::new(EngineService {
             started,
             db_schema_version,
@@ -1073,6 +1223,7 @@ impl Engine {
             imports: imports.clone(),
             music: music_control.clone(),
             covers: cover_store,
+            system: system_events.clone(),
         });
         let server = IpcServer::serve(listener, api, ServerTimeouts::default());
 
@@ -1083,18 +1234,6 @@ impl Engine {
         let running = providers.start_all(&ctx);
         tracing::info!(registered = providers.len(), running, "providers started");
 
-        let started_at = (clock.now_ms(), crate::clock::slept_ms());
-        let system_events = Arc::new(SystemEvents {
-            apps,
-            media,
-            servers: servers_control,
-            music: music_control,
-            writer: writer.client(),
-            clock,
-            suspended: AtomicBool::new(false),
-            reported_sleep: AtomicBool::new(false),
-            last_check: Mutex::new(started_at),
-        });
         watch_for_missed_sleep(&system_events);
         Ok(Self {
             server,
@@ -1124,6 +1263,11 @@ impl Engine {
     /// [`crate::session_end::SessionEndWatcher`] while the engine runs.
     pub fn system_event_handler(&self) -> Arc<dyn SystemEventHandler> {
         self.system_events.clone()
+    }
+
+    /// When the user's pause ends, now and on every change.
+    pub fn pause_state(&self) -> watch::Receiver<Option<UtcMillis>> {
+        self.system_events.paused.subscribe()
     }
 
     /// Resolves when a client asks the engine to shut down over IPC.
@@ -1326,23 +1470,106 @@ fn bind_pipe(pipe_name: &str) -> Result<IpcListener> {
 mod tests {
     use super::*;
 
+    use std::sync::atomic::AtomicI64;
+
+    struct TestClock(AtomicI64);
+    impl Clock for TestClock {
+        fn now_ms(&self) -> UtcMillis {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn tz_offset_min(&self) -> i16 {
+            0
+        }
+    }
+    const MIN: i64 = 60_000;
+
+    /// The trackers go on only when neither a pause nor a sleep is left, and
+    /// the pause is remembered until it ends.
+    #[test]
+    fn a_pause_and_a_sleep_do_not_end_each_other() {
+        use crate::apps::Input;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::open(&tmp.path().join("t.db")).unwrap();
+        let clock = Arc::new(TestClock(AtomicI64::new(100 * MIN)));
+        let writer = WriterHandle::start(db, clock.clone(), WriterConfig::default()).unwrap();
+        let provider = AppsProvider::new(AppsInit::default());
+        let events = SystemEvents {
+            apps: Some(provider.control()),
+            media: None,
+            servers: None,
+            music: None,
+            writer: writer.client(),
+            clock: clock.clone(),
+            suspended: AtomicBool::new(false),
+            reported_sleep: AtomicBool::new(false),
+            last_check: Mutex::new((100 * MIN, 0)),
+            paused: watch::Sender::new(None),
+            switching: Mutex::new(()),
+        };
+        let at = |minute: i64| clock.0.store(minute * MIN, Ordering::SeqCst);
+        let sent = || {
+            provider
+                .take_inputs()
+                .iter()
+                .map(|i| match i {
+                    Input::Pause { at_ms } => ("pause", at_ms / MIN),
+                    Input::Suspend { at_ms, .. } => ("sleep", at_ms / MIN),
+                    Input::Resume { at_ms } => ("resume", at_ms / MIN),
+                    _ => ("other", 0),
+                })
+                .collect::<Vec<_>>()
+        };
+        let stored = || writer.exec_blocking(|c| meta::paused_until(c)).unwrap();
+
+        // The pause outlasts a sleep.
+        events.set_pause(Some(60));
+        assert_eq!(sent(), [("pause", 100)]);
+        assert_eq!(stored(), Some(160 * MIN));
+        events.on_system_event(SystemEvent::Suspend);
+        at(120);
+        events.on_system_event(SystemEvent::Resume);
+        events.check_pause();
+        assert_eq!(sent(), [("sleep", 100)], "still paused");
+        // Longer or shorter: counted from now, the trackers stay paused.
+        events.set_pause(Some(15));
+        assert_eq!(events.paused_until(), Some(135 * MIN));
+        assert_eq!(sent(), []);
+        at(135);
+        events.check_pause();
+        events.check_pause();
+        assert_eq!(sent(), [("resume", 135)]);
+        assert_eq!((events.paused_until(), stored()), (None, None));
+
+        // Ended during a sleep: goes on after waking up, once.
+        events.set_pause(Some(15));
+        events.on_system_event(SystemEvent::Suspend);
+        sent();
+        at(160);
+        events.check_pause();
+        assert_eq!(sent(), [], "asleep");
+        events.on_system_event(SystemEvent::Resume);
+        assert_eq!(sent(), [("resume", 160)]);
+
+        // Ended by the user; ending it twice does nothing.
+        events.set_pause(Some(15));
+        events.set_pause(None);
+        events.set_pause(None);
+        assert_eq!(sent(), [("pause", 160), ("resume", 160)]);
+        assert_eq!(stored(), None);
+
+        // A clock set far back does not make the pause endless.
+        assert!(pause_lasts(160 * MIN, 159 * MIN));
+        assert!(!pause_lasts(10_000 * MIN, 160 * MIN));
+        writer.shutdown();
+    }
+
     /// A sleep Windows did not announce ends the open spans where the engine
     /// was last awake; an announced one is not handled twice.
     #[test]
     fn missed_sleep_is_not_counted() {
-        use std::sync::atomic::AtomicI64;
         use twologit_core::query::HistoryEdit;
 
-        struct TestClock(AtomicI64);
-        impl Clock for TestClock {
-            fn now_ms(&self) -> UtcMillis {
-                self.0.load(Ordering::SeqCst)
-            }
-            fn tz_offset_min(&self) -> i16 {
-                0
-            }
-        }
-        const MIN: i64 = 60_000;
         let tmp = tempfile::tempdir().unwrap();
         let db = Database::open(&tmp.path().join("t.db")).unwrap();
         let clock = Arc::new(TestClock(AtomicI64::new(100 * MIN)));
@@ -1357,6 +1584,8 @@ mod tests {
             suspended: AtomicBool::new(false),
             reported_sleep: AtomicBool::new(false),
             last_check: Mutex::new((100 * MIN, 0)),
+            paused: watch::Sender::new(None),
+            switching: Mutex::new(()),
         };
         let start = |name: &str, at: i64| {
             let edit = HistoryEdit::StartTimer { name: name.into() };

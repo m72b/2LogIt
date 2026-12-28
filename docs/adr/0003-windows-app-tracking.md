@@ -32,6 +32,8 @@ Feature 3 records which applications run and which one the user works in, on Win
 * `explorer.exe` counts only for file windows (`CabinetWClass`, `ExploreWClass`); its desktop, taskbar, Alt+Tab, task view and dialogs are the shell ("no app in front").
 * The **2LogIt dashboard is tracked like any app**: it is a real application the user spends time in, and the user can exclude it.
 
+**Amended in 0.7.0:** what the tracker finds passes a gate (`apps/gate.rs`) before it is stored, because known names also matched hidden helpers and scripts and filled the database. Stored are: `app_foreground` / `web_active` of at least 5 s; `app_running` only once the application was in front that long during this run, from the process start if it came to the front within 60 s of it, otherwise from that moment; no `app_running` for consoles, script hosts, runtimes and Explorer. A subject is created only with its first stored span. Time of switches under 5 s is no longer part of the totals. Game sessions and player detection are unaffected.
+
 ### Identity and names
 
 * Canonical key: lowercase executable file name (`discord.exe`) via `SubjectRef::application`; UWP apps: lowercase AUMID (`microsoft.windowscalculator_8wekyb3d8bbwe!app`). Display name: version resource FileDescription, else ProductName, else the file stem (`GetFileVersionInfoW` / `VerQueryValueW`, cached per image path in memory, at most 512 entries). Allow-listed metadata: `publisher` (CompanyName), `product_version`, and for UWP `app_id` and `exe_name`. Paths are used in memory only; titles and command lines are never read.

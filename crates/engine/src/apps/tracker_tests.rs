@@ -139,6 +139,7 @@ impl Harness {
                 } else {
                     init.idle_threshold_secs
                 },
+                record_all: true,
                 ..init
             },
         );
@@ -149,6 +150,13 @@ impl Harness {
             keys: HashMap::new(),
             starts: Vec::new(),
         }
+    }
+
+    /// As the engine runs it: only what the user really used is reported.
+    fn gated(init: AppsInit) -> Self {
+        let mut h = Self::new(init);
+        h.tracker.out.set_pass_all(false);
+        h
     }
 
     fn known(keys: &[&str]) -> Self {
@@ -657,6 +665,77 @@ fn sleep_closes_everything_and_resume_restarts_at_resume_time() {
 }
 
 #[test]
+fn a_pause_records_nothing_until_it_ends() {
+    let mut h = Harness::known(&["bg.exe"]);
+    h.spawn(10, "a.exe", Some("A"), 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.events();
+    h.advance_to(5_000);
+    h.input(Input::Pause { at_ms: 5_000 });
+    let mut events = h.events();
+    events.sort_by_key(|e| (e.2.clone(), e.1));
+    assert_eq!(
+        events,
+        [
+            end(RUN, "a.exe", 5_000, EndReason::Paused),
+            end(FG, "a.exe", 5_000, EndReason::Paused),
+        ]
+    );
+    // New programs, switching, locking and unlocking: nothing is recorded.
+    h.spawn(11, "bg.exe", Some("Bg"), 6_000);
+    h.spawn(12, "c.exe", Some("C"), 6_000);
+    h.window(2, 12, "W");
+    h.focus(2, 7_000);
+    h.input(Input::Session(SessionChange::Lock));
+    h.input(Input::Session(SessionChange::Unlock));
+    h.input(Input::GameMode { enabled: true });
+    h.input(Input::SetExcluded {
+        key: "z.exe".into(),
+        excluded: false,
+    });
+    h.advance_to(500_000);
+    assert_eq!(h.events(), []);
+    // What still runs then starts at the end of the pause, not before.
+    h.set_now(600_000);
+    h.input(Input::Resume { at_ms: 600_000 });
+    let mut events = h.events();
+    events.sort_by_key(|e| (e.2.clone(), e.1));
+    assert!(!events.is_empty());
+    for e in &events {
+        assert!(
+            *e == start(RUN, "a.exe", 600_000)
+                || *e == start(RUN, "bg.exe", 600_000)
+                || *e == start(RUN, "c.exe", 600_000)
+                || *e == start(FG, "c.exe", 600_000),
+            "{e:?}"
+        );
+    }
+}
+
+#[test]
+fn a_pause_goes_on_after_a_restart() {
+    let mut h = Harness::new(AppsInit {
+        known: vec!["a.exe".into()],
+        paused: true,
+        ..AppsInit::default()
+    });
+    h.spawn(10, "a.exe", Some("A"), 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.advance_to(200_000);
+    assert_eq!(h.events(), []);
+    h.set_now(300_000);
+    h.input(Input::Resume { at_ms: 300_000 });
+    assert_eq!(
+        h.events(),
+        [start(RUN, "a.exe", 300_000), start(FG, "a.exe", 300_000)]
+    );
+}
+
+#[test]
 fn exclusion_applies_live() {
     let mut h = Harness::new(AppsInit::default());
     h.spawn(10, "a.exe", Some("A"), 100);
@@ -997,6 +1076,158 @@ fn returning_from_idle_and_switching_at_once_credits_the_old_app() {
             start(RUN, "b.exe", 100),
             end(FG, "a.exe", 403_000, EndReason::Superseded),
             start(FG, "b.exe", 403_000)
+        ]
+    );
+}
+
+// ---------------------------------------------------------------- what is stored
+
+#[test]
+fn hidden_processes_of_known_programs_are_not_stored() {
+    let mut h = Harness::gated(AppsInit {
+        known: vec!["cmd.exe".into(), "tray.exe".into()],
+        ..AppsInit::default()
+    });
+    h.spawn(10, "tray.exe", Some("Tray"), 100);
+    h.tracker.start();
+    // Scripts open hidden consoles all day; a tray program runs along.
+    for i in 0..200_i64 {
+        let (pid, at) = (100 + i as u32, 10_000 + i * 120_000);
+        h.advance_to(at);
+        h.spawn(pid, "cmd.exe", Some("Command"), at);
+        h.exit(pid, at + 70_000);
+    }
+    h.exit(10, 200 * 120_000 + 20_000);
+    assert_eq!(h.events(), []);
+}
+
+#[test]
+fn a_program_runs_from_when_it_was_used() {
+    let mut h = Harness::gated(AppsInit {
+        known: vec!["tray.exe".into()],
+        ..AppsInit::default()
+    });
+    h.spawn(10, "tray.exe", Some("Tray"), 1_000);
+    h.spawn(20, "new.exe", Some("New"), 499_000);
+    h.window(1, 10, "W");
+    h.window(2, 20, "W");
+    h.tracker.start();
+    // Just launched: runs from its start.
+    h.focus(2, 500_000);
+    h.advance_to(504_999);
+    assert_eq!(h.events(), [], "not used yet");
+    h.advance_to(505_000);
+    assert_eq!(
+        h.events(),
+        [
+            start(RUN, "new.exe", 499_000),
+            start(FG, "new.exe", 500_000)
+        ]
+    );
+    assert_eq!(h.starts[1].parent, Some(h.starts[0].key.clone()));
+    // Hidden for minutes: runs from the moment it was opened. It keeps
+    // running in the background until it exits.
+    h.focus(1, 600_000);
+    h.focus(2, 610_000);
+    h.advance_to(620_000);
+    h.exit(10, 700_000);
+    assert_eq!(
+        h.events(),
+        [
+            end(FG, "new.exe", 600_000, EndReason::Superseded),
+            start(RUN, "tray.exe", 600_000),
+            start(FG, "tray.exe", 600_000),
+            end(FG, "tray.exe", 610_000, EndReason::Superseded),
+            start(FG, "new.exe", 610_000),
+            end(RUN, "tray.exe", 700_000, EndReason::Exited),
+        ]
+    );
+}
+
+#[test]
+fn switching_past_windows_is_not_stored() {
+    let mut h = Harness::gated(AppsInit::default());
+    for (pid, exe) in [(10, "a.exe"), (20, "b.exe"), (30, "c.exe")] {
+        h.spawn(pid, exe, None, 100);
+        h.window(pid as Hwnd, pid, "W");
+    }
+    h.tracker.start();
+    h.focus(10, 1_000);
+    h.focus(20, 10_000);
+    h.focus(30, 11_000);
+    // Left for the desktop just in time: its end is held for the lock, and
+    // must not count as in front meanwhile.
+    h.focus(0, 15_500);
+    h.focus(10, 18_000);
+    h.advance_to(30_000);
+    h.exit(20, 31_000);
+    assert_eq!(
+        h.events(),
+        [
+            start(RUN, "a.exe", 100),
+            start(FG, "a.exe", 1_000),
+            end(FG, "a.exe", 10_000, EndReason::Superseded),
+            start(FG, "a.exe", 18_000),
+        ]
+    );
+}
+
+#[test]
+fn consoles_count_only_in_front() {
+    let mut h = Harness::gated(AppsInit::default());
+    h.spawn(10, "cmd.exe", Some("Command"), 100);
+    h.spawn(11, "cmd.exe", Some("Command"), 100);
+    h.window(1, 10, "W");
+    h.tracker.start();
+    h.focus(1, 1_000);
+    h.exit(10, 20_000);
+    h.exit(11, 90_000);
+    let events = h.events();
+    assert_eq!(events[0], start(FG, "cmd.exe", 1_000));
+    assert_eq!(h.starts[0].parent, None);
+    assert!(events.iter().all(|e| e.1 == FG), "{events:?}");
+    assert_eq!(events.len(), 2);
+}
+
+#[test]
+fn games_and_sites_pass_the_gate() {
+    let mut h = Harness::gated(AppsInit {
+        games: GamesInit {
+            enabled: true,
+            links: vec![("game.exe".into(), game("steam:1", "Game"))],
+            ..GamesInit::default()
+        },
+        web: web_on(),
+        ..AppsInit::default()
+    });
+    h.spawn(10, "game.exe", Some("Game"), 500);
+    h.spawn(20, "firefox.exe", Some("Firefox"), 500);
+    h.window(2, 20, "W");
+    // A game counts from its process start, whatever is in front.
+    h.tracker.start();
+    assert_eq!(h.events(), [start(GAME, "steam:1", 500)]);
+    h.focus(2, 1_000);
+    let site = |h: &mut Harness, at, name: &str| {
+        h.advance_to(at);
+        h.input(Input::Site {
+            helper: 1,
+            browser: "firefox.exe".into(),
+            site: Some(name.into()),
+        });
+    };
+    site(&mut h, 2_000, "a.example");
+    site(&mut h, 12_000, "b.example");
+    site(&mut h, 13_000, "c.example");
+    h.advance_to(20_000);
+    use ActivityKind::WebActive as WEB;
+    assert_eq!(
+        h.events(),
+        [
+            start(RUN, "firefox.exe", 500),
+            start(FG, "firefox.exe", 1_000),
+            start(WEB, "a.example", 2_000),
+            end(WEB, "a.example", 12_000, EndReason::Superseded),
+            start(WEB, "c.example", 13_000),
         ]
     );
 }

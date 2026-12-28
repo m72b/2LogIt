@@ -321,6 +321,11 @@
 //!   (reader thread): `{"type":"list_media", ..}` with the inline fields of
 //!   `MediaLibraryQuery` -> `{"type":"media_library","items":[..],"total":..,
 //!   "limit":..,"offset":..}` (`MediaLibraryRow`).
+//! * 14: `{"type":"set_pause","minutes":60}` pauses tracking on this PC for
+//!   that long from now (1 to [`MAX_PAUSE_MINUTES`]; otherwise
+//!   `bad_request`), `"minutes":null` ends the pause. Answer: `status`.
+//!   `EngineStatus` gained `paused_until_ms`; `SpanQuery` gained
+//!   `skip_short`.
 
 use serde::{Deserialize, Serialize};
 use twologit_core::GameSource;
@@ -344,7 +349,10 @@ use twologit_core::secret::SecretString;
 
 /// Bump on any incompatible change to the messages below or to the records
 /// in `twologit_core::query`.
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
+
+/// Longest pause of tracking (`set_pause`).
+pub const MAX_PAUSE_MINUTES: u32 = 24 * 60;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -519,6 +527,10 @@ pub enum Request {
     SetWebSettings(WebSettings),
     /// -> [`Response::WebStatus`]
     WebStatus,
+    /// Pause tracking, or (`None`) end the pause. -> [`Response::Status`]
+    SetPause {
+        minutes: Option<u32>,
+    },
     /// From the browser helper. -> [`Response::SiteReported`]
     ReportSite {
         /// Executable name of the browser (`firefox.exe`).
@@ -826,6 +838,9 @@ pub enum Command {
     GetWebSettings,
     SetWebSettings(WebSettings),
     WebStatus,
+    SetPause {
+        minutes: Option<u32>,
+    },
     ReportSite {
         browser: String,
         helper: u32,
@@ -964,6 +979,7 @@ impl Command {
             Request::GetWebSettings => Command::GetWebSettings,
             Request::SetWebSettings(s) => Command::SetWebSettings(s.clone()),
             Request::WebStatus => Command::WebStatus,
+            Request::SetPause { minutes } => Command::SetPause { minutes: *minutes },
             Request::ReportSite {
                 browser,
                 helper,
@@ -1134,6 +1150,7 @@ impl DataQuery {
             | Request::GetWebSettings
             | Request::SetWebSettings(_)
             | Request::WebStatus
+            | Request::SetPause { .. }
             | Request::ReportSite { .. }
             | Request::TraktStatus
             | Request::TraktSignInStart { .. }
@@ -1266,6 +1283,9 @@ pub struct EngineStatus {
     pub pid: u32,
     pub db_schema_version: i64,
     pub provider_count: usize,
+    /// When the user's pause of tracking ends; `None`: not paused.
+    #[serde(default)]
+    pub paused_until_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1324,6 +1344,7 @@ mod tests {
             pid: 3,
             db_schema_version: 4,
             provider_count: 5,
+            paused_until_ms: None,
         });
         let json = serde_json::to_string(&status).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), status);
@@ -1774,7 +1795,9 @@ mod tests {
                 .unwrap()
                 .starts_with(r#"{"type":"music_service_test""#)
         );
-        assert_eq!(PROTOCOL_VERSION, 13);
+        assert_eq!(PROTOCOL_VERSION, 14);
+        let pause = serde_json::to_string(&Request::SetPause { minutes: Some(60) }).unwrap();
+        assert_eq!(pause, r#"{"type":"set_pause","minutes":60}"#);
     }
 
     #[test]

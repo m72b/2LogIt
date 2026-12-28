@@ -99,6 +99,14 @@ impl Client {
         }
     }
 
+    /// Pause tracking for `minutes` from now; `None` ends the pause.
+    pub async fn set_pause(&mut self, minutes: Option<u32>) -> Result<EngineStatus> {
+        match roundtrip(&mut self.pipe, &Request::SetPause { minutes }).await? {
+            Response::Status(status) => Ok(status),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Ask the engine to shut down. Returns once it has acknowledged.
     pub async fn shutdown(&mut self) -> Result<()> {
         match roundtrip(&mut self.pipe, &Request::Shutdown).await? {

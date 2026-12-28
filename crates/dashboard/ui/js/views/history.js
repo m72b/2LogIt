@@ -10,7 +10,7 @@ const GROUP_GAP_MS = 15 * 60000;
 const TYPES = [["", "Everything"], ["game_session", "Games"], ["media_playback", "Music, shows and videos"],
   ["app_foreground", "Apps"], ["web_active", "Websites"], ["custom", "My activities"]];
 const PERIODS = [["1", "Today"], ["7", "Last 7 days"], ["30", "Last 30 days"], ["all", "All time"], ["custom", "Custom range"]];
-const state = { type: "", period: "7", from: "", to: "", search: "", hidden: false, offset: 0 };
+const state = { type: "", period: "7", from: "", to: "", search: "", hidden: false, short: false, offset: 0 };
 
 const dayName = new Intl.DateTimeFormat(undefined, { weekday: "long", day: "numeric", month: "long", year: "numeric" });
 const clock = (ms) => formatTime(ms).slice(11, 16);
@@ -78,18 +78,19 @@ export function history(container) {
   custom.hidden = state.period !== "custom";
   const search = el("input", { type: "search", placeholder: "Name, show or artist", value: state.search, maxLength: 100 });
   const hidden = el("input", { type: "checkbox", checked: state.hidden });
+  const short = el("input", { type: "checkbox", checked: state.short });
   const detail = el("aside", { class: "detail", hidden: true, "aria-label": "Edit entry" });
   let selected = null;
   let view;
 
   const apply = () => {
     Object.assign(state, { type: type.value, period: period.value, from: from.value, to: to.value,
-      search: search.value.trim(), hidden: hidden.checked, offset: 0 });
+      search: search.value.trim(), hidden: hidden.checked, short: short.checked, offset: 0 });
     custom.hidden = state.period !== "custom";
     close();
     view.reload();
   };
-  for (const control of [type, period, from, to, search, hidden]) control.addEventListener("change", apply);
+  for (const control of [type, period, from, to, search, hidden, short]) control.addEventListener("change", apply);
 
   function close() {
     selected = null;
@@ -312,12 +313,14 @@ export function history(container) {
   view = mountView(container, {
     title: "History",
     toolbar: [labeled("Show", type), labeled("Period", period), custom, labeled("Search", search),
-      el("label", { class: "field check" }, hidden, el("span", {}, "Show hidden"))],
+      el("label", { class: "field check" }, hidden, el("span", {}, "Show hidden")),
+      el("label", { class: "field check", title: "Apps and websites in front for less than 5 seconds. They are no longer recorded; older ones still count in totals and reports." },
+        short, el("span", {}, "Show quick switches"))],
     async load(out) {
       const [from_ms, to_ms] = range();
       const [page, timers, known] = await Promise.all([
         api.spans({ kind: state.type || null, from_ms, to_ms, search: state.search || null,
-          shown_only: !state.hidden, active_only: true, limit: PAGE, offset: state.offset }),
+          shown_only: !state.hidden, active_only: true, skip_short: !state.short, limit: PAGE, offset: state.offset }),
         api.spans({ kind: "custom", status: "open", limit: 50 }),
         api.subjects({ kind: "custom", limit: 100 }),
       ]);

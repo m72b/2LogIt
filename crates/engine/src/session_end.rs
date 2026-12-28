@@ -67,6 +67,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::error::{EngineError, Result};
 use crate::tray::Tray;
+use twologit_core::UtcMillis;
 
 /// Posted to the window: show the tray icon.
 const WM_TRAY_ENABLE: u32 = WM_APP + 1;
@@ -74,6 +75,8 @@ const WM_TRAY_ENABLE: u32 = WM_APP + 1;
 const WM_TRAY_DISABLE: u32 = WM_APP + 2;
 /// Callback message of the tray icon.
 pub(crate) const WM_TRAY_CALLBACK: u32 = WM_APP + 3;
+/// Posted to the window: the pause changed, update the icon's tooltip.
+const WM_TRAY_REFRESH: u32 = WM_APP + 4;
 
 /// How long `WM_ENDSESSION` may be held while the engine shuts down. Kept
 /// below the ~5 s after which Windows considers an application hung during
@@ -136,6 +139,14 @@ impl SystemEvent {
 /// Receives [`SystemEvent`]s on the window thread.
 pub trait SystemEventHandler: Send + Sync {
     fn on_system_event(&self, event: SystemEvent);
+
+    /// When the user's pause of tracking ends; `None`: not paused.
+    fn paused_until(&self) -> Option<UtcMillis> {
+        None
+    }
+
+    /// Pause tracking for `minutes` from now, or end the pause.
+    fn set_pause(&self, _minutes: Option<u32>) {}
 }
 
 type HandlerSlot = Mutex<Option<Arc<dyn SystemEventHandler>>>;
@@ -150,13 +161,15 @@ struct Shared {
 }
 
 impl Shared {
-    fn dispatch(&self, event: SystemEvent) {
-        let handler = self
-            .handler
+    fn handler(&self) -> Option<Arc<dyn SystemEventHandler>> {
+        self.handler
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        match handler {
+            .clone()
+    }
+
+    fn dispatch(&self, event: SystemEvent) {
+        match self.handler() {
             Some(handler) => {
                 let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     handler.on_system_event(event)
@@ -274,6 +287,11 @@ impl SessionEndWatcher {
     /// Remove the tray icon (asynchronously, on the window thread).
     pub fn disable_tray(&self) {
         self.post_tray(WM_TRAY_DISABLE);
+    }
+
+    /// Show the current pause in the tray icon's tooltip (asynchronously).
+    pub fn refresh_tray(&self) {
+        self.post_tray(WM_TRAY_REFRESH);
     }
 
     /// Resolves when "Stop tracking" was chosen in the tray menu.
@@ -457,13 +475,20 @@ unsafe extern "system" fn window_proc(
                 }
                 LRESULT(0)
             }
-            WM_TRAY_ENABLE | WM_TRAY_DISABLE | WM_TRAY_CALLBACK => {
+            WM_TRAY_ENABLE | WM_TRAY_DISABLE | WM_TRAY_CALLBACK | WM_TRAY_REFRESH => {
                 let shared = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Shared;
                 if let Some(shared) = shared.as_ref() {
+                    let handler = shared.handler();
+                    let handler = handler.as_deref();
+                    let paused = handler.and_then(|h| h.paused_until());
                     match msg {
-                        WM_TRAY_ENABLE => shared.tray.enable(hwnd),
+                        WM_TRAY_ENABLE => {
+                            shared.tray.refresh(hwnd, paused);
+                            shared.tray.enable(hwnd);
+                        }
                         WM_TRAY_DISABLE => shared.tray.disable(hwnd),
-                        _ => shared.tray.callback(hwnd, wparam, lparam),
+                        WM_TRAY_REFRESH => shared.tray.refresh(hwnd, paused),
+                        _ => shared.tray.callback(hwnd, wparam, lparam, handler),
                     }
                 }
                 LRESULT(0)

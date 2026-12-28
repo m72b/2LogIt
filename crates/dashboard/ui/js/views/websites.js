@@ -88,6 +88,18 @@ export function websitesBlock(first, firstStatus, setup, error) {
   }
   repair.hidden = !current.enabled || setup.registered;
 
+  const firefox = el("button", { type: "button", class: "primary" }, "Add to Firefox");
+  firefox.addEventListener("click", async () => {
+    firefox.disabled = true;
+    try {
+      await api.addToFirefox();
+      show("ok", "Firefox is opening. Press “Add” there.");
+    } catch (err) {
+      show("err", errText(err));
+    }
+    firefox.disabled = false;
+  });
+
   const status = el("div", {});
   function paintStatus(s) {
     if (!s.enabled) {
@@ -132,16 +144,12 @@ export function websitesBlock(first, firstStatus, setup, error) {
     repair,
     status,
     el("details", { class: "howto" }, el("summary", {}, "Add to Firefox"),
-      el("p", {}, "To try it (Firefox removes it again when it closes):"),
       el("ol", { class: "steps" },
         el("li", {}, "Turn on “Record the sites I use” above."),
-        el("li", {}, "In Firefox, open this address:", copyable("about:debugging#/runtime/this-firefox")),
-        el("li", {}, "Press “Load Temporary Add-on…” and choose this file:", copyable(setup.firefox_manifest))),
-      el("p", {}, "To keep it, Mozilla has to sign your copy. This needs a Mozilla account:"),
-      el("ol", { class: "steps" },
-        el("li", {}, "Sign in at addons.mozilla.org, open the Developer Hub and submit a new add-on."),
-        el("li", {}, "Choose “On your own” so it is not listed publicly, and upload this file:", copyable(setup.firefox_zip)),
-        el("li", {}, "Download the signed file when it is ready and open it in Firefox."))),
+        el("li", {}, "Press this button. Firefox opens and asks whether to add the extension.", el("div", { class: "toolbar" }, firefox)),
+        el("li", {}, "Press “Add” in Firefox.")),
+      el("p", { class: "muted" }, "Needs Firefox 142 or newer. If nothing happens, drag this file into a Firefox window:"),
+      copyable(setup.firefox_file)),
     el("details", { class: "howto" }, el("summary", {}, "Add to Chrome, Edge or Brave"),
       el("ol", { class: "steps" },
         el("li", {}, "Turn on “Record the sites I use” above."),

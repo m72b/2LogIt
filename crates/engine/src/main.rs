@@ -248,6 +248,7 @@ fn run(
             () = wait_for_session_end(session_end) => {
                 tracing::info!("Windows session is ending, shutting down");
             }
+            () = keep_tray_current(session_end, engine.pause_state()) => {}
             () = wait_for_tray_stop(session_end) => {
                 tracing::info!("tray menu stop request received, shutting down");
             }
@@ -274,6 +275,19 @@ async fn wait_for_session_end(watcher: Option<&SessionEndWatcher>) {
         Some(watcher) => watcher.session_ending().await,
         None => std::future::pending().await,
     }
+}
+
+/// Updates the tray icon whenever the pause changes; never resolves.
+async fn keep_tray_current(
+    watcher: Option<&SessionEndWatcher>,
+    mut paused: tokio::sync::watch::Receiver<Option<twologit_core::UtcMillis>>,
+) {
+    if let Some(watcher) = watcher {
+        while paused.changed().await.is_ok() {
+            watcher.refresh_tray();
+        }
+    }
+    std::future::pending().await
 }
 
 async fn wait_for_tray_stop(watcher: Option<&SessionEndWatcher>) {

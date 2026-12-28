@@ -15,16 +15,12 @@ The page shows the exact file paths for the next steps, each with a **Copy** but
 
 ## Firefox
 
-**To try it.** Open `about:debugging#/runtime/this-firefox`, press **Load Temporary Add-on…** and choose the `manifest.json` shown in 2LogIt. Firefox removes it when it closes.
+1. In **Settings → Websites**, open **Add to Firefox** and press the button.
+2. Firefox opens and asks whether to add the extension. Press **Add**.
 
-**To keep it.** Firefox only keeps extensions that Mozilla has signed. You can have your own copy signed without listing it publicly:
+The extension is signed by Mozilla and stays installed. Firefox does not update it by itself: if a new version of 2LogIt brings a newer one, press the button again.
 
-1. Sign in at <https://addons.mozilla.org/developers/> with your Mozilla account.
-2. Submit a new add-on and choose **On your own**.
-3. Upload the `2logit-firefox.zip` shown in 2LogIt.
-4. When it is signed, download the file and open it in Firefox.
-
-Firefox 140 or newer is needed.
+Firefox 142 or newer is needed.
 
 ## Chrome, Edge and Brave
 

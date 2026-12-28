@@ -3,6 +3,7 @@ import { overview } from "./views/overview.js";
 import { games } from "./views/games.js";
 import { media } from "./views/media.js";
 import { refreshGamesBadge } from "./nav-badge.js";
+import { refreshPause } from "./pause.js";
 import { totals } from "./views/totals.js";
 import { history } from "./views/history.js";
 import { spans, spanSelection } from "./views/spans.js";
@@ -38,11 +39,14 @@ function show(name) {
   });
   else views[name](container);
   refreshGamesBadge();
+  refreshPause();
 }
 
 for (const b of buttons) b.addEventListener("click", () => show(b.dataset.view));
 
 windowBar();
+// The tray menu can pause tracking while the window is open.
+window.addEventListener("focus", refreshPause);
 
 // Optional dev-only start view (TWOLOGIT_DASHBOARD_VIEW), used for screenshots.
 api.initialView().then(

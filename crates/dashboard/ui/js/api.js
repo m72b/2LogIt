@@ -15,6 +15,9 @@ export const api = {
   gameLobbyCover: (key) => invoke("game_lobby_cover", { key }),
   runningAppIcon: (exe) => invoke("running_app_icon", { exe }),
   status: () => invoke("engine_status"),
+  // Pause tracking for `minutes` from now, or end the pause (null).
+  // Resolves to the engine status (paused_until_ms).
+  setPause: (minutes) => invoke("set_pause", { minutes }),
   dbInfo: () => invoke("db_info"),
   devices: () => invoke("list_devices"),
   sources: () => invoke("list_sources"),
@@ -84,6 +87,8 @@ export const api = {
   setWebSettings: (settings) => invoke("set_web_settings", { settings }),
   webStatus: () => invoke("web_status"),
   webSetupInfo: () => invoke("web_setup_info"),
+  // Firefox opens and asks whether to add the signed extension.
+  addToFirefox: () => invoke("add_to_firefox"),
   // file imports (protocol 7). importPickFile opens the Windows file dialog
   // (kind "auto" | "spotify" | "youtube") and starts the import; it resolves
   // to the ImportRecord (state "running"), or null if the dialog was closed.

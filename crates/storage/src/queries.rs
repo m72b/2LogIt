@@ -527,7 +527,9 @@ const SPAN_FILTER: &str = "(?1 IS NULL OR e.kind = ?1)
      AND (NOT ?9 OR (e.excluded = 0 AND e.status <> 'merged' AND NOT EXISTS (
          SELECT 1 FROM subjects AS s JOIN subject_effective AS sp ON sp.id = s.parent_subject_id
          WHERE s.id = e.subject_id AND sp.excluded = 1)))
-     AND (NOT ?10 OR e.kind NOT IN ('app_running', 'web_open'))";
+     AND (NOT ?10 OR e.kind NOT IN ('app_running', 'web_open'))
+     AND (?11 IS NULL OR e.kind NOT IN ('app_foreground', 'web_active') OR e.corrected
+          OR e.end_utc_ms IS NULL OR e.end_utc_ms - e.start_utc_ms >= ?11)";
 
 pub fn list_spans(conn: &Connection, q: &SpanQuery) -> Result<Page<SpanRecord>> {
     snapshot(conn, |c| list_spans_in(c, q))
@@ -543,6 +545,7 @@ fn list_spans_in(conn: &Connection, q: &SpanQuery) -> Result<Page<SpanRecord>> {
     let kind = q.kind.map(|k| k.as_str());
     let status = q.status.map(|s| s.as_str());
     let search = search_pattern(q.search.as_deref())?;
+    let shortest = q.skip_short.then_some(twologit_core::query::SHORT_SPAN_MS);
     let filter = params![
         kind,
         q.subject_id,
@@ -553,7 +556,8 @@ fn list_spans_in(conn: &Connection, q: &SpanQuery) -> Result<Page<SpanRecord>> {
         status,
         search,
         q.shown_only,
-        q.active_only
+        q.active_only,
+        shortest
     ];
     let total: i64 = conn.query_row(
         &format!("SELECT count(*) FROM activity_effective AS e WHERE {SPAN_FILTER}"),
@@ -567,7 +571,7 @@ fn list_spans_in(conn: &Connection, q: &SpanQuery) -> Result<Page<SpanRecord>> {
     let sql = format!(
         "SELECT {SPAN_COLUMNS} {SPAN_FROM} {MEDIA_PARENT_JOIN} {TRACK_METADATA_JOIN}
          WHERE e.id IN (SELECT e.id FROM activity_effective AS e WHERE {SPAN_FILTER}
-                        ORDER BY +e.start_utc_ms DESC, +e.id DESC LIMIT ?11 OFFSET ?12)
+                        ORDER BY +e.start_utc_ms DESC, +e.id DESC LIMIT ?12 OFFSET ?13)
          ORDER BY e.start_utc_ms DESC, e.id DESC"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -583,6 +587,7 @@ fn list_spans_in(conn: &Connection, q: &SpanQuery) -> Result<Page<SpanRecord>> {
             search,
             q.shown_only,
             q.active_only,
+            shortest,
             q.limit,
             offset_param(q.offset)?
         ],

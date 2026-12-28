@@ -16,7 +16,7 @@ use std::io::Read;
 use std::process::ExitCode;
 
 use serde::Deserialize;
-use twologit_core::web::{CHROME_EXTENSION_ID, FIREFOX_EXTENSION_ID, site_of_host};
+use twologit_core::web::{CHROME_EXTENSION_IDS, FIREFOX_EXTENSION_ID, site_of_host};
 use twologit_ipc::Client;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -38,9 +38,12 @@ struct Message {
 /// pass the extension's origin first; Firefox passes the path of the host
 /// manifest, then the extension's id.
 pub fn is_browser_launch(args: &[OsString]) -> bool {
-    let chrome = format!("chrome-extension://{CHROME_EXTENSION_ID}/");
-    args.first().is_some_and(|a| *a == *chrome)
-        || (args.len() == 2 && args[1] == *FIREFOX_EXTENSION_ID)
+    let chrome = |a: &OsString| {
+        CHROME_EXTENSION_IDS
+            .iter()
+            .any(|id| *a == *format!("chrome-extension://{id}/"))
+    };
+    args.first().is_some_and(chrome) || (args.len() == 2 && args[1] == *FIREFOX_EXTENSION_ID)
 }
 
 /// Relay until the browser closes the connection.
@@ -174,9 +177,13 @@ mod tests {
     #[test]
     fn only_our_extension_starts_the_helper() {
         let args = |list: &[&str]| -> Vec<OsString> { list.iter().map(OsString::from).collect() };
-        let ours = format!("chrome-extension://{CHROME_EXTENSION_ID}/");
-        assert!(is_browser_launch(&args(&[&ours])));
-        assert!(is_browser_launch(&args(&[&ours, "--parent-window=0"])));
+        for id in CHROME_EXTENSION_IDS {
+            // 32 letters from a to p, or Chrome rejects the registration.
+            assert!(id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b)));
+            let ours = format!("chrome-extension://{id}/");
+            assert!(is_browser_launch(&args(&[&ours])));
+            assert!(is_browser_launch(&args(&[&ours, "--parent-window=0"])));
+        }
         assert!(is_browser_launch(&args(&[
             r"C:\x\native-firefox.json",
             FIREFOX_EXTENSION_ID

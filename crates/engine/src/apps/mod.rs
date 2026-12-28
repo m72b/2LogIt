@@ -17,6 +17,7 @@
 //! calls in [`os_win`].
 
 pub mod games;
+pub mod gate;
 pub mod os_win;
 pub mod tracker;
 
@@ -109,6 +110,12 @@ impl AppsControl {
         done_rx.recv_timeout(SUSPEND_ACK_TIMEOUT).is_ok()
     }
 
+    /// The user pauses tracking: end every span with reason `paused` and
+    /// record nothing until [`Self::resume`].
+    pub fn pause(&self, at_ms: UtcMillis) {
+        self.send(Input::Pause { at_ms });
+    }
+
     pub fn resume(&self, at_ms: UtcMillis) {
         self.send(Input::Resume { at_ms });
     }
@@ -194,6 +201,15 @@ impl AppsProvider {
 
     pub fn control(&self) -> AppsControl {
         self.control.clone()
+    }
+
+    /// The inputs sent to a provider that is not started.
+    #[cfg(test)]
+    pub(crate) fn take_inputs(&self) -> Vec<Input> {
+        let rx = self.rx.lock().unwrap_or_else(PoisonError::into_inner);
+        rx.as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default()
     }
 }
 

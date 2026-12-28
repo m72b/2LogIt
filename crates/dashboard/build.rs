@@ -71,6 +71,8 @@ fn main() {
             "set_web_settings",
             "web_status",
             "web_setup_info",
+            "add_to_firefox",
+            "set_pause",
             "import_pick_file",
             "import_status",
             "list_imports",

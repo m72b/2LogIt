@@ -539,17 +539,26 @@ impl<O: MediaOs> MediaTracker<O> {
 
     /// End everything at `at_ms` (reason `sleep`) and pause until resume.
     pub fn suspend(&mut self, at_ms: UtcMillis) {
+        self.pause(at_ms, EndReason::Sleep);
+    }
+
+    /// End everything at `at_ms` and record nothing until resume.
+    pub fn pause(&mut self, at_ms: UtcMillis, reason: EndReason) {
         if self.suspended {
             return;
         }
         let ids: Vec<TrackId> = self.watches.keys().copied().collect();
         for id in ids {
-            self.finish(id, at_ms, EndReason::Sleep);
+            self.finish(id, at_ms, reason);
         }
         self.suspended = true;
-        // Server sessions are re-sent after the resume (reconnect / refresh).
-        self.remotes.clear();
-        self.remote_ids.clear();
+        if reason == EndReason::Sleep {
+            // Server sessions are re-sent after the resume (reconnect /
+            // refresh). During the user's pause the servers stay connected
+            // and only report changes, so what they said last is kept.
+            self.remotes.clear();
+            self.remote_ids.clear();
+        }
         self.mpc_poll_at = None;
         self.publish();
     }

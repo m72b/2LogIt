@@ -190,6 +190,35 @@ fn search_finds_names_shows_and_renamed_items() {
 }
 
 #[test]
+fn quick_switches_can_be_left_out() {
+    let mut db = Db::new();
+    let app = SubjectRef::application("code.exe", "Code").unwrap();
+    let site = SubjectRef::website("example.com").unwrap();
+    let front = ActivityKind::AppForeground;
+    let pass = db.play(app.clone(), front, H, H + 4_999);
+    let used = db.play(app.clone(), front, 2 * H, 2 * H + 5_000);
+    let page = db.play(site, ActivityKind::WebActive, 3 * H, 3 * H + 1_000);
+    // Only apps and websites in front: a short game or song is no switch.
+    let run = db.play(app, ActivityKind::AppRunning, 4 * H, 4 * H + 1_000);
+    let clip = db.play(episode(), ActivityKind::MediaPlayback, 5 * H, 5 * H + 1_000);
+    let list = |db: &Db, skip_short| {
+        db.list(SpanQuery {
+            skip_short,
+            ..SpanQuery::default()
+        })
+    };
+    assert_eq!(list(&db, false), [clip, run, page, used, pass]);
+    assert_eq!(list(&db, true), [clip, run, used]);
+    // An entry the user shortened stays where they can find it.
+    db.span(HistoryEdit::SetTimes {
+        span_id: used,
+        start_ms: 2 * H,
+        end_ms: 2 * H + 1_000,
+    });
+    assert_eq!(list(&db, true), [clip, run, used]);
+}
+
+#[test]
 fn own_activities_by_timer_and_by_hand() {
     let mut db = Db::new();
     let start = |name: &str| HistoryEdit::StartTimer { name: name.into() };

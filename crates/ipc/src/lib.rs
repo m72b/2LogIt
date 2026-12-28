@@ -41,8 +41,8 @@ pub use client::Client;
 pub use error::{IpcError, Result};
 pub use frame::MAX_FRAME_LEN;
 pub use protocol::{
-    Command, DataQuery, EngineStatus, ErrorCode, ImportCommand, MediaServerCommand,
-    MusicServiceCommand, PROTOCOL_VERSION, Request, Response,
+    Command, DataQuery, EngineStatus, ErrorCode, ImportCommand, MAX_PAUSE_MINUTES,
+    MediaServerCommand, MusicServiceCommand, PROTOCOL_VERSION, Request, Response,
 };
 pub use security::{current_user_sid_string, pipe_name_for_current_user, pipe_name_for_sid};
 pub use server::{EngineApi, IpcListener, IpcServer, QueryFuture, ServerTimeouts};

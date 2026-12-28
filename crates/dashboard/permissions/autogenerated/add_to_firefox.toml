@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-add-to-firefox"
+description = "Enables the add_to_firefox command without any pre-configured scope."
+commands.allow = ["add_to_firefox"]
+
+[[permission]]
+identifier = "deny-add-to-firefox"
+description = "Denies the add_to_firefox command without any pre-configured scope."
+commands.deny = ["add_to_firefox"]

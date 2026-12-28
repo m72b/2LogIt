@@ -2,6 +2,7 @@ import { api, describeError } from "../api.js";
 import { badge, el, keyValues } from "../dom.js";
 import { startEngineButton } from "../engine-controls.js";
 import { formatTime } from "../format.js";
+import { onPauseChange, pauseControls } from "../pause.js";
 import { mountView } from "../view.js";
 import { importsBlock } from "./imports.js";
 import { mediaServersBlock, stremioBlock } from "./media-servers.js";
@@ -497,14 +498,14 @@ export function settings(container, technicalViews, openView) {
   }
 
   function stopControl(slot) {
-    const stop = el("button", { type: "button" }, "Pause tracking");
+    const stop = el("button", { type: "button" }, "Stop tracking");
     stop.addEventListener("click", () => {
       const cancel = el("button", { type: "button" }, "Cancel");
-      const confirm = el("button", { type: "button", class: "danger" }, "Pause tracking");
+      const confirm = el("button", { type: "button", class: "danger" }, "Stop tracking");
       const box = el(
         "div",
         { class: "confirm-box", role: "alertdialog", "aria-label": "Confirm stopping the engine" },
-        el("p", { class: "empty-title" }, "Pause tracking?"),
+        el("p", { class: "empty-title" }, "Stop tracking?"),
         el(
           "p",
           {},
@@ -516,13 +517,13 @@ export function settings(container, technicalViews, openView) {
       confirm.addEventListener("click", async () => {
         confirm.disabled = true;
         cancel.disabled = true;
-        confirm.textContent = "Pausing…";
+        confirm.textContent = "Stopping…";
         try {
           const gone = await api.stopEngine();
           reload(
             gone
-              ? { kind: "ok", text: "Tracking is paused until you start it again or sign in next time." }
-              : { kind: "err", text: "Tracking is still pausing. Refresh in a moment to see the updated status." },
+              ? { kind: "ok", text: "Tracking is off until you start it again or sign in next time." }
+              : { kind: "err", text: "Tracking is still stopping. Refresh in a moment to see the updated status." },
           );
         } catch (err) {
           fail(err);
@@ -538,10 +539,18 @@ export function settings(container, technicalViews, openView) {
     const slot = el("div", { class: "toolbar" });
     const parts = [el("h2", {}, "Tracking status")];
     if (status) {
-      parts.push(
-        keyValues([["Status", badge("On", "ok")]]),
-        slot,
+      // Drawn again when the pause ends by itself, or in the sidebar or tray.
+      const live = el("div", {});
+      const draw = (until) => live.replaceChildren(
+        keyValues([["Status", until ? badge("Paused", "warn") : badge("On", "ok")]]),
         el("p", { class: "muted" }, "Activity tracking continues when you close the dashboard."),
+        ...pauseControls(until, (text) => reload({ kind: "ok", text }), fail),
+      );
+      draw(status.paused_until_ms);
+      onPauseChange(draw);
+      parts.push(
+        live,
+        slot,
       );
       stopControl(slot);
     } else if (statusError && statusError.code === "engine_not_running") {

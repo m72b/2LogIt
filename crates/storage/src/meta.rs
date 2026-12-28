@@ -7,6 +7,26 @@ use crate::error::Result;
 pub const KEY_DEVICE_ID: &str = "device_id";
 pub const KEY_CREATED_AT: &str = "created_at";
 
+const KEY_PAUSED_UNTIL: &str = "tracking_paused_until_ms";
+
+/// When the user's timed pause of tracking ends (kept so that a restart of
+/// the engine or the PC does not end it early).
+pub fn paused_until(conn: &Connection) -> Result<Option<i64>> {
+    Ok(AppMeta::new(conn)
+        .get(KEY_PAUSED_UNTIL)?
+        .and_then(|v| v.parse().ok()))
+}
+
+pub fn set_paused_until(conn: &Connection, until_ms: Option<i64>) -> Result<()> {
+    match until_ms {
+        Some(until) => AppMeta::new(conn).set(KEY_PAUSED_UNTIL, &until.to_string()),
+        None => {
+            conn.execute("DELETE FROM app_meta WHERE key = ?1", [KEY_PAUSED_UNTIL])?;
+            Ok(())
+        }
+    }
+}
+
 /// Repository for the `app_meta` key/value table.
 pub struct AppMeta<'a> {
     conn: &'a Connection,
