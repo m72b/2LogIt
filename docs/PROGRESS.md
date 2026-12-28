@@ -112,6 +112,11 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### Helper update retry (2026-12-28, 0.7.1)
+
+* Updating the browser helper is tried again for about a second when Windows briefly holds the file; before, one refusal left the old helper in place until the next start.
+* GitHub's checks had failed for 0.6.0 (the Last.fm backfill test read the total before the sync had ended) and for 0.7.0 (the helper test met such a held file). Both tests are corrected; plays and progress were always stored together.
+
 ### Timed pause, matching games, quick switches (2026-12-28, 0.7.0)
 
 * **Timed pause:** 15 minutes, 1 hour or 4 hours, from the tray menu or Settings > General; "Resume" there and in the sidebar. The trackers use the same path as for a sleep, with end reason `paused`; they go on only when neither a pause nor a sleep is left (`SystemEvents`). The user's own timers keep running. Kept in `app_meta` (`tracking_paused_until_ms`), so a restart does not end it. The end is looked at every 30 s and after a wake-up. Connected services keep their own history, so their syncs can still add what they saw during a pause; Settings says so.

@@ -129,9 +129,23 @@ impl BrowserSetup {
         }
     }
 
-    /// Bring the helper up to date. A running one cannot be overwritten, but
-    /// Windows lets it be renamed; it is deleted once it has ended.
+    /// Bring the helper up to date. Windows (a virus scanner, a program that
+    /// is just starting) can hold a file for a moment: try again for a second.
     fn copy_helper(&self) -> std::io::Result<()> {
+        for _ in 0..10 {
+            match self.try_copy_helper() {
+                Err(e) if is_in_use(&e) => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                done => return done,
+            }
+        }
+        self.try_copy_helper()
+    }
+
+    /// A running one cannot be overwritten, but
+    /// Windows lets it be renamed; it is deleted once it has ended.
+    fn try_copy_helper(&self) -> std::io::Result<()> {
         for entry in std::fs::read_dir(&self.dir)?.flatten() {
             if entry.path().extension().is_some_and(|e| e == "old") {
                 let _ = std::fs::remove_file(entry.path());
@@ -212,6 +226,11 @@ fn open_with_firefox(file: &Path) -> bool {
     };
     // ShellExecuteW returns a value > 32 on success.
     result.0 as usize > 32
+}
+
+/// Access denied, sharing violation or lock violation.
+fn is_in_use(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5 | 32 | 33))
 }
 
 #[cfg(test)]
@@ -321,9 +340,43 @@ mod tests {
         let _ = running.wait();
         updated.unwrap();
         assert_eq!(std::fs::read(&helper).unwrap(), b"new");
-        // The old one goes away at the next start.
+        // The old one goes away at a next start, once nothing holds it.
+        let files = || std::fs::read_dir(&setup.dir).unwrap().count();
+        for _ in 0..100 {
+            setup.copy_helper().unwrap();
+            if files() == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(files(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_briefly_locked_file_is_tried_again() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("2LogIt-test-locked-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("browser")).unwrap();
+        let engine = dir.join("engine.exe");
+        std::fs::write(&engine, b"new").unwrap();
+        let setup = BrowserSetup::new(&dir, engine);
+        let helper = setup.dir.join(HELPER);
+        std::fs::write(&helper, b"old").unwrap();
+        // Nobody else may read, write, rename or delete it meanwhile.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&helper)
+            .unwrap();
+        assert!(is_in_use(&setup.try_copy_helper().unwrap_err()));
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            drop(held);
+        });
         setup.copy_helper().unwrap();
-        assert_eq!(std::fs::read_dir(&setup.dir).unwrap().count(), 1);
+        release.join().unwrap();
+        assert_eq!(std::fs::read(&helper).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

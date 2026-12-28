@@ -1039,7 +1039,8 @@ async fn lastfm_backfill_resumes_incremental_now_playing_and_errors() {
     h.restart_engine(cfg.clone()).await;
     let r = h
         .wait(rec.id, "backfill done", |r| {
-            r.backfill.as_ref().is_some_and(|b| b.done)
+            // The total is counted when the sync ends.
+            !r.syncing && r.backfill.as_ref().is_some_and(|b| b.done)
         })
         .await;
     assert_eq!(r.counts.imported, 23, "{r:?}");
