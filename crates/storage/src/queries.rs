@@ -364,7 +364,13 @@ const SPAN_COLUMNS: &str = "e.id, e.uuid, e.kind, e.device_id, e.source_id, \
      e.excluded, e.created_utc_ms, e.updated_utc_ms, \
      CASE WHEN subj.kind = 'music_track' AND p.kind = 'artist' THEN coalesce(p.user_name, p.detected_name) END, \
      json_extract(a.provider_metadata, '$.album'), coalesce(p.excluded, 0), \
-     json_extract(a.provider_metadata, '$.album_artist')";
+     json_extract(a.provider_metadata, '$.album_artist'), \
+     CASE WHEN p.kind = 'tv_show' THEN coalesce(p.user_name, p.detected_name) END, \
+     CASE WHEN p.kind = 'tv_show' THEN p.id END, \
+     CASE WHEN subj.kind = 'tv_episode' THEN json_extract(a.provider_metadata, '$.media_length_ms') END, \
+     CASE WHEN subj.kind = 'tv_episode' THEN \
+       max(1, coalesce(json_extract(a.provider_metadata, '$.episode_end_number') \
+         - json_extract(a.provider_metadata, '$.episode_number') + 1, 1)) END";
 
 const SPAN_FROM: &str =
     "FROM activity_effective AS e JOIN subjects AS subj ON subj.id = e.subject_id";
@@ -374,7 +380,7 @@ const MEDIA_PARENT_JOIN: &str = "LEFT JOIN subjects AS p ON p.id = subj.parent_s
     AND p.kind IN ('tv_show', 'artist', 'music_album', 'podcast')";
 
 const TRACK_METADATA_JOIN: &str = "LEFT JOIN activity_spans AS a ON a.id = e.id
-    AND subj.kind = 'music_track' AND e.subject_id = e.original_subject_id";
+    AND subj.kind IN ('music_track', 'tv_episode') AND e.subject_id = e.original_subject_id";
 
 fn span_from_row(r: &Row<'_>) -> rusqlite::Result<Result<SpanRecord>> {
     let need = |v: Option<String>| v.unwrap_or_default();
@@ -410,6 +416,10 @@ fn span_from_row(r: &Row<'_>) -> rusqlite::Result<Result<SpanRecord>> {
     let track_album = r.get(29)?;
     let parent_subject_excluded = r.get(30)?;
     let track_album_artist = r.get(31)?;
+    let show_name = r.get(32)?;
+    let show_subject_id = r.get(33)?;
+    let episode_length_ms = r.get(34)?;
+    let episode_count = r.get(35)?;
     Ok((|| {
         Ok(SpanRecord {
             id,
@@ -428,6 +438,10 @@ fn span_from_row(r: &Row<'_>) -> rusqlite::Result<Result<SpanRecord>> {
             track_artist,
             track_album,
             track_album_artist,
+            show_name,
+            show_subject_id,
+            episode_length_ms,
+            episode_count,
             effective_subject_kind: parse("subjects.kind", eff_kind)?,
             effective_start_utc_ms: eff_start,
             effective_end_utc_ms: eff_end,

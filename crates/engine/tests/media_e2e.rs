@@ -139,6 +139,8 @@ async fn media_status_settings_and_views_over_ipc() {
 
     // The views over spans as the provider stores them.
     let now = twologit_storage::clock::system_now_ms();
+    // A UTC offset that makes it midday, so the span never crosses midnight.
+    let tz = i16::try_from(12 * 60 - now.rem_euclid(86_400_000) / M).unwrap();
     let source = SourceId::new("windows.media.players").unwrap();
     let sink = engine.event_sink();
     sink.emit(ProviderEvent::RegisterSource {
@@ -153,7 +155,7 @@ async fn media_status_settings_and_views_over_ipc() {
         episode,
         ActivityKind::MediaPlayback,
         now - 50 * M,
-        0,
+        tz,
     );
     start.metadata = Some(
         ProviderMetadata::new()
@@ -166,7 +168,7 @@ async fn media_status_settings_and_views_over_ipc() {
     sink.emit(ProviderEvent::SpanEnded {
         key: SpanKey::new(source, 1),
         at_ms: now - 20 * M,
-        tz_offset_min: 0,
+        tz_offset_min: tz,
         reason: EndReason::Exited,
     });
     engine.writer().flush_blocking().unwrap();

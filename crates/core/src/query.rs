@@ -227,6 +227,17 @@ pub struct SpanRecord {
     pub track_album: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_album_artist: Option<String>,
+    /// Name and id of the show an episode belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_subject_id: Option<i64>,
+    /// Length of the played episode, when its player or server reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_length_ms: Option<i64>,
+    /// Episodes in the played file: 2 for `S01E01-E02`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_count: Option<i64>,
     pub effective_subject_kind: SubjectKind,
     pub effective_start_utc_ms: UtcMillis,
     pub effective_end_utc_ms: Option<UtcMillis>,

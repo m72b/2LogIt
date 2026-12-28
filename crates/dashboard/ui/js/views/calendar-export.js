@@ -1,15 +1,21 @@
 import { el, labeled, select } from "../dom.js";
 import { api, describeError } from "../api.js";
 import { formatDuration } from "../format.js";
-import { calendarActivity, dateKey, dayFill, groupedActivity, heatLevel, mergeIntervals } from "./activity-data.js";
+import { calendarActivity, dateKey, dayFill, dayLevel, groupedActivity, mergeIntervals } from "./activity-data.js";
 import { musicBrainzPicker, savedRelease } from "./musicbrainz-picker.js";
 import { customCoverPicker } from "./custom-cover-picker.js";
+import { artistImagePicker } from "./artist-image-picker.js";
 
 const weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const ink = "#f4f5f7";
-const muted = "#a9adb6";
+const muted = "#c0c4cd";
 const amber = "#f5a623";
 const margin = 56;
+const maxTop = 20;
+const maxAlbums = 50;
+const topStorageKey = "2logit.calendar-export.top";
+// The movie and show the user picked for a week, month or year.
+const pickStorageKey = "2logit.calendar-export.picks";
 const exportSizes = {
   auto: { label: "Fit content", width: 1080 },
   phone: { label: "Phone (9:16)", width: 1080, height: 1920 },
@@ -19,10 +25,44 @@ const exportSizes = {
 const normalize = (value) => value.trim().normalize().toLowerCase();
 const albumKey = ({ name, artist }) => JSON.stringify(["album", normalize(name), normalize(artist || "")]);
 const highlightKey = (id, item) => id === "album" ? albumKey(item)
-  : id === "game" ? JSON.stringify([id, item.subjectId ?? normalize(item.name)])
+  : ["game", "movie", "show"].includes(id) ? JSON.stringify([id, item.subjectId ?? normalize(item.name)])
   : JSON.stringify([id, normalize(item.name), normalize(item.artist || "")]);
-const placeholders = { song: "Track", artist: "Artist", album: "Album", game: "Game" };
+const placeholders = { song: "Track", artist: "Artist", album: "Album", game: "Game", movie: "Movie", show: "Show" };
+// Shown with tall posters rather than square covers.
+const hasPoster = (id) => ["game", "movie", "show"].includes(id);
 const artistPhotoKey = (item) => JSON.stringify(["artist-photo", normalize(item.name)]);
+
+// How many entries each ranking shows, remembered on this PC.
+function savedChoices(storageKey) {
+  try {
+    return JSON.parse(localStorage.getItem(storageKey)) || {};
+  } catch {
+    return {};
+  }
+}
+
+function saveChoices(storageKey, choices) {
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(choices));
+  } catch {
+    // The choice still applies to this export.
+  }
+}
+
+function topCount(value, max = maxTop) {
+  const count = Math.round(Number(value));
+  return Number.isFinite(count) && count >= 1 ? Math.min(count, max) : null;
+}
+
+// A thin amber line that fades out, like the dividers in the app.
+function rule(ctx, x, y, width) {
+  const line = ctx.createLinearGradient(x, 0, x + width, 0);
+  line.addColorStop(0, "rgba(255, 181, 71, 0.5)");
+  line.addColorStop(0.55, "rgba(217, 119, 6, 0.3)");
+  line.addColorStop(1, "rgba(225, 75, 66, 0.12)");
+  ctx.fillStyle = line;
+  ctx.fillRect(x, y, width, 1);
+}
 
 // `covers` is a layered store: picked (a release the user chose), local (exportable
 // covers kept by 2LogIt) and online (fetched on request). get() answers in that order.
@@ -37,7 +77,10 @@ function layeredCovers() {
 }
 
 function coverFor(covers, custom, id, item, inRanking = false) {
-  if (id === "artist" && inRanking) return covers.get(artistPhotoKey(item));
+  if (id === "artist" && inRanking) {
+    // The image the user chose, the photo, or an album of theirs.
+    return custom.get(artistPhotoKey(item)) || covers.get(artistPhotoKey(item)) || (item.cover && albumCover(covers, custom, item.cover));
+  }
   const key = highlightKey(id, item);
   const keys = [key];
   if (id === "song" && item.cover) keys.push(albumKey(item.cover));
@@ -56,11 +99,40 @@ function albumCover(covers, custom, album) {
   return custom.get(key) || covers.get(key);
 }
 
-function playedTime(ms) {
+function shortTime(ms) {
   const minutes = Math.floor(ms / 60000);
-  if (!minutes) return "Less than 1m played";
+  if (!minutes) return "less than 1m";
   const hours = Math.floor(minutes / 60);
-  return (hours ? hours + "h " : "") + minutes % 60 + "m played";
+  return (hours ? hours + "h " : "") + minutes % 60 + "m";
+}
+
+const episodeText = (count) => count + (count === 1 ? " episode" : " episodes");
+
+// The line below a game, movie or show. Movies have none: their time is not shown.
+function posterInfo(id, item) {
+  if (id === "movie") return "";
+  if (id === "show" && item.episodes) return episodeText(item.episodes) + " watched (" + shortTime(item.duration) + ")";
+  const time = shortTime(item.duration) + (id === "game" ? " played" : " watched");
+  return time[0].toUpperCase() + time.slice(1);
+}
+
+// An episode counts as watched once more than half of it was played. Without a known
+// length, the usual length of the show's other episodes is used, or 20 minutes.
+function watchedEpisodes(groups, spans) {
+  const lengths = new Map();
+  const showLengths = new Map();
+  for (const span of spans) {
+    if (!(span.episode_length_ms > 0) || lengths.has(span.effective_subject_id)) continue;
+    lengths.set(span.effective_subject_id, span.episode_length_ms);
+    if (!showLengths.has(span.show_subject_id)) showLengths.set(span.show_subject_id, []);
+    showLengths.get(span.show_subject_id).push(span.episode_length_ms);
+  }
+  for (const known of showLengths.values()) known.sort((a, b) => a - b);
+  return groups.filter(({ span, duration }) => {
+    const known = showLengths.get(span.show_subject_id);
+    const length = lengths.get(span.effective_subject_id) ?? known?.[Math.floor(known.length / 2)] ?? 20 * 60000;
+    return duration > length / 2;
+  });
 }
 
 // Track subject ids behind a ranked item, most played first. They only locate local
@@ -112,6 +184,15 @@ export function calendarHighlights(spans, start, end) {
       return { ...group, span: { ...span, track, artist } };
     });
   const games = groupedActivity(eligible.filter((span) => span.kind === "game_session"), +start, +end);
+  const films = groupedActivity(eligible.filter((span) => span.effective_subject_kind === "movie"), +start, +end);
+  const episodeSpans = eligible.filter((span) => span.effective_subject_kind === "tv_episode" && span.show_name);
+  const episodes = watchedEpisodes(groupedActivity(episodeSpans, +start, +end), episodeSpans);
+  const episodeCounts = new Map();
+  for (const { span } of episodes) {
+    episodeCounts.set(span.show_subject_id, (episodeCounts.get(span.show_subject_id) || 0) + (span.episode_count || 1));
+  }
+  // Some players only report the show, not the episode.
+  const wholeShows = groupedActivity(eligible.filter((span) => span.effective_subject_kind === "tv_show"), +start, +end);
   const albumOf = (span) => ({
     name: span.track_album?.trim(),
     artist: span.track_album_artist?.trim() || span.artist,
@@ -130,27 +211,40 @@ export function calendarHighlights(spans, start, end) {
     const album = albumOf(span);
     return album.name && album.artist ? album : null;
   };
+  // Everything watched in this period; the user can make any of it the pick.
+  const movies = rank(films, (span) => ({ name: span.effective_subject_name, subjectId: span.effective_subject_id }));
+  const shows = rank([...episodes, ...wholeShows], (span) => span.effective_subject_kind === "tv_show"
+    ? { name: span.effective_subject_name, subjectId: span.effective_subject_id }
+    : { name: span.show_name, subjectId: span.show_subject_id })
+    .map((show) => ({ ...show, episodes: episodeCounts.get(show.subjectId) || 0 }));
   const top = {
-    song: rank(songs, (span) => ({ name: span.track, artist: span.artist, cover: coverOf(span) })).slice(0, 5),
-    artist: rank(songs, (span) => ({ name: span.artist, cover: coverOf(span) })).slice(0, 5),
+    song: rank(songs, (span) => ({ name: span.track, artist: span.artist, cover: coverOf(span) })).slice(0, maxTop),
+    artist: rank(songs, (span) => ({ name: span.artist, cover: coverOf(span) })).slice(0, maxTop),
     game: rank(games, (span, group) => ({
       name: span.effective_subject_name, subjectId: span.effective_subject_id, fromGameLobby: group.fromGameLobby,
-    })).slice(0, 5),
+    })).slice(0, maxTop),
+    movie: movies.slice(0, maxTop),
+    show: shows.slice(0, maxTop),
   };
   return {
     song: top.song[0],
     artist: top.artist[0],
     album: albums[0],
     game: top.game[0],
-    albums: albums.slice(0, 25),
+    movie: top.movie[0],
+    show: top.show[0],
+    albums: albums.slice(0, maxAlbums),
     albumTracks,
     top,
+    watched: { movie: movies, show: shows },
   };
 }
 
 function artworkTile(ctx, image, label, x, y, tileWidth, tileHeight = tileWidth) {
-  ctx.fillStyle = "#202631";
-  ctx.fillRect(x, y, tileWidth, tileHeight);
+  if (!image) {
+    ctx.fillStyle = "#17171a";
+    ctx.fillRect(x, y, tileWidth, tileHeight);
+  }
   if (image) {
     const scale = Math.min(tileWidth / image.naturalWidth, tileHeight / image.naturalHeight);
     const w = image.naturalWidth * scale;
@@ -171,7 +265,7 @@ logo.src = "wordmark.svg";
 const logoReady = logo.decode().catch(() => {});
 
 function text(ctx, value, x, y, size, color, bold = false, max = Infinity) {
-  ctx.font = (bold ? "600 " : "") + size + "px Inter, Segoe UI, sans-serif";
+  ctx.font = (bold ? "700 " : "600 ") + size + "px Inter, Segoe UI, sans-serif";
   ctx.fillStyle = color;
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
@@ -181,6 +275,44 @@ function text(ctx, value, x, y, size, color, bold = false, max = Infinity) {
     value = characters.join("") + "…";
   }
   ctx.fillText(value, x, y);
+}
+
+// The size of each album tile: fewer albums, bigger covers. In a fixed image size the
+// columns are the ones that leave the covers largest once everything has to fit.
+function albumLayout(count, inside, wide, height, otherHeight) {
+  const gap = 12;
+  const layout = (columns) => {
+    const tile = Math.min(wide ? 560 : 640, Math.floor((inside - (columns - 1) * gap) / columns));
+    const nameSize = Math.min(28, Math.max(13, Math.round(tile * 0.07)));
+    const artistSize = Math.min(23, Math.max(11, Math.round(tile * 0.058)));
+    const caption = nameSize + artistSize + 26;
+    const row = tile + caption + gap;
+    const total = 72 + Math.ceil(count / columns) * row;
+    const scale = height ? Math.min(1, height / (otherHeight + total)) : 1;
+    return { columns, tile, nameSize, artistSize, caption, row, gap, total, fit: tile * scale ** 2 };
+  };
+  if (!height) return layout(Math.ceil(Math.sqrt(count)));
+  let best = layout(1);
+  for (let columns = 2; columns <= Math.min(count, 14); columns++) {
+    const next = layout(columns);
+    if (next.fit > best.fit) best = next;
+  }
+  return best;
+}
+
+// The date in the middle of its day, on a see-through badge.
+function dayNumber(ctx, value, centerX, centerY) {
+  ctx.fillStyle = "rgba(10, 12, 16, 0.55)";
+  ctx.beginPath();
+  ctx.roundRect(centerX - 22, centerY - 15, 44, 30, 8);
+  ctx.fill();
+  ctx.font = "700 21px Inter, Segoe UI, sans-serif";
+  ctx.fillStyle = ink;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "alphabetic";
+  // Centred on the digits themselves rather than on the line of text.
+  const { actualBoundingBoxAscent: up, actualBoundingBoxDescent: down } = ctx.measureText(value);
+  ctx.fillText(value, centerX, centerY + (up - down) / 2);
 }
 
 function chart(ctx, mode, cells, offset, y, colors, inside) {
@@ -195,7 +327,7 @@ function chart(ctx, mode, cells, offset, y, colors, inside) {
         lastMonth = date.getMonth();
         text(ctx, date.toLocaleDateString(undefined, { month: "short" }), x, y, 16, muted);
       }
-      ctx.fillStyle = colors[heatLevel(ms)];
+      ctx.fillStyle = colors[dayLevel(ms)];
       ctx.fillRect(x, y + 32 + (index % 7) * step, step - 3, step - 3);
     });
     return y + 32 + 7 * step;
@@ -208,7 +340,7 @@ function chart(ctx, mode, cells, offset, y, colors, inside) {
       const bar = dayFill(ms) * 145;
       ctx.fillStyle = colors[0];
       ctx.fillRect(x, y + 36, step - 20, 145);
-      ctx.fillStyle = colors[heatLevel(ms)];
+      ctx.fillStyle = colors[dayLevel(ms)];
       ctx.fillRect(x, y + 181 - bar, step - 20, bar);
       text(ctx, formatDuration(ms), x, y + 195, 18, ink);
     });
@@ -221,11 +353,9 @@ function chart(ctx, mode, cells, offset, y, colors, inside) {
     const fill = dayFill(ms) * 46;
     ctx.fillStyle = colors[0];
     ctx.fillRect(x, row, step - 6, 46);
-    ctx.fillStyle = colors[heatLevel(ms)];
+    ctx.fillStyle = colors[dayLevel(ms)];
     ctx.fillRect(x, row + 46 - fill, step - 6, fill);
-    ctx.fillStyle = "#141922";
-    ctx.fillRect(x + 8, row + 7, 34, 30);
-    text(ctx, String(date.getDate()), x + 13, row + 10, 22, ink, true);
+    dayNumber(ctx, String(date.getDate()), x + (step - 6) / 2, row + 23);
   });
   return y + 36 + 52 * Math.ceil((cells.length + offset) / 7);
 }
@@ -239,24 +369,30 @@ function paint(canvas, { mode, title, cells, offset, size }, highlights, ranking
   const colors = [0, 1, 2, 3, 4].map((level) => theme.getPropertyValue(`--heat-${level}`).trim());
   const chartBottom = mode === "Year" ? 164 + 32 + 7 * inside / Math.ceil((cells.length + offset) / 7)
     : mode === "Week" ? 384 : 200 + 52 * Math.ceil((cells.length + offset) / 7);
-  const columnCount = wide ? 8 : albums.length > 16 ? 5 : albums.length > 9 ? 4 : 3;
   const gap = 12;
-  const tile = Math.floor((inside - (columnCount - 1) * gap) / columnCount);
-  const albumRow = tile + 72;
   const highlightRow = 156;
-  const game = highlights.find(({ id }) => id === "game");
-  const music = highlights.filter(({ id }) => id !== "game");
+  // Games, movies and shows get a large card with their whole poster.
+  const posters = highlights.filter(({ id }) => hasPoster(id));
+  const music = highlights.filter(({ id }) => !hasPoster(id));
   const coverHeight = 228;
-  const gameRow = coverHeight + 24 + gap;
+  const posterRow = coverHeight + 24 + gap;
+  const posterColumns = wide ? Math.max(1, posters.length) : 1;
+  const postersHeight = Math.ceil(posters.length / posterColumns) * posterRow;
   const musicColumns = wide ? 3 : 2;
   const rankingHeader = 48;
-  const rankingRow = (id) => id === "game" ? 152 : 100;
+  const rankingRow = (id) => hasPoster(id) ? 152 : 100;
   const rankingHeight = ({ id, items }) => rankingHeader + rankingRow(id) * items.length + gap;
-  const rankingsHeight = wide ? Math.max(0, ...rankings.map(rankingHeight))
-    : rankings.reduce((sum, ranking) => sum + rankingHeight(ranking), 0);
-  const contentHeight = Math.ceil(chartBottom + 124 + Math.ceil(music.length / musicColumns) * highlightRow
-    + (game ? gameRow : 0) + rankingsHeight
-    + (albums.length ? 54 + Math.ceil(albums.length / columnCount) * albumRow : 0));
+  // Up to three lists side by side in the wide image, one below the other elsewhere.
+  const rankingRows = [];
+  for (let i = 0; i < rankings.length; i += wide ? 3 : 1) {
+    const lists = rankings.slice(i, i + (wide ? 3 : 1));
+    rankingRows.push({ lists, height: Math.max(...lists.map(rankingHeight)) });
+  }
+  const rankingsHeight = rankingRows.reduce((sum, row) => sum + row.height, 0);
+  const otherHeight = Math.ceil(chartBottom + 124 + Math.ceil(music.length / musicColumns) * highlightRow
+    + postersHeight + rankingsHeight);
+  const albumGrid = albums.length ? albumLayout(albums.length, inside, wide, height, otherHeight) : null;
+  const contentHeight = otherHeight + (albumGrid?.total ?? 0);
   canvas.width = width;
   canvas.height = height ?? contentHeight;
   ctx.fillStyle = "#050506";
@@ -279,79 +415,90 @@ function paint(canvas, { mode, title, cells, offset, size }, highlights, ranking
     ctx.fillRect(margin + 50 + 24 * i, y, 17, 17);
   });
   text(ctx, "More", margin + 172, y, 17, muted);
-  if (mode !== "Year") text(ctx, "Full bar = 24 hours", margin + 255, y, 17, muted);
   y += 44;
 
   const card = (inside - (musicColumns - 1) * gap) / musicColumns;
   music.forEach(({ id, label, item }, i) => {
     const x = margin + i % musicColumns * (card + gap);
     const top = y + Math.floor(i / musicColumns) * highlightRow;
-    ctx.fillStyle = "#141922";
-    ctx.fillRect(x, top, card, highlightRow - gap);
+    rule(ctx, x + 18, top, card - 36);
     const album = id === "artist" && item.cover ? albumCover(covers, custom, item.cover) : null;
-    artworkTile(ctx, coverFor(covers, custom, id, item) || album, placeholders[id], x + 12, top + 12, 120);
-    const textX = x + 148;
-    text(ctx, label, textX, top + 25, 17, amber);
-    text(ctx, item.name, textX, top + 53, 24, ink, true, card - 164);
+    artworkTile(ctx, coverFor(covers, custom, id, item) || album, placeholders[id], x + 18, top + 18, 120);
+    const textX = x + 156;
+    const textWidth = card - 174;
+    text(ctx, label, textX, top + 35, 17, amber, false, textWidth);
+    text(ctx, item.name, textX, top + 63, 24, ink, true, textWidth);
     const info = [item.artist, formatDuration(item.duration)].filter(Boolean).join(" · ");
-    text(ctx, info, textX, top + 88, 18, muted, false, card - 164);
+    text(ctx, info, textX, top + 98, 18, muted, false, textWidth);
   });
   y += Math.ceil(music.length / musicColumns) * highlightRow;
 
-  if (game) {
-    const cover = covers.get(highlightKey("game", game.item));
-    const coverWidth = cover ? Math.min(440, coverHeight * cover.naturalWidth / cover.naturalHeight) : 152;
-    ctx.fillStyle = "#141922";
-    ctx.fillRect(margin, y, inside, gameRow - gap);
-    artworkTile(ctx, cover, placeholders.game, margin + 12, y + 12, coverWidth, coverHeight);
-    const textX = margin + coverWidth + 36;
-    const textWidth = margin + inside - textX - 24;
-    text(ctx, game.label, textX, y + 76, 18, amber);
-    text(ctx, game.item.name, textX, y + 106, 28, ink, true, textWidth);
-    text(ctx, playedTime(game.item.duration), textX, y + 148, 20, muted);
-    y += gameRow;
-  }
+  const posterCard = (inside - (posterColumns - 1) * gap) / posterColumns;
+  posters.forEach(({ id, label, item }, i) => {
+    const x = margin + i % posterColumns * (posterCard + gap);
+    const top = y + Math.floor(i / posterColumns) * posterRow;
+    const cover = coverFor(covers, custom, id, item);
+    const coverWidth = cover ? Math.min(440, posterCard * 0.55, coverHeight * cover.naturalWidth / cover.naturalHeight) : 152;
+    rule(ctx, x + 18, top, posterCard - 36);
+    artworkTile(ctx, cover, placeholders[id], x + 18, top + 18, coverWidth, coverHeight);
+    const textX = x + coverWidth + 42;
+    const textWidth = x + posterCard - textX - 18;
+    const info = posterInfo(id, item);
+    const textY = top + (info ? 84 : 102);
+    text(ctx, label, textX, textY, 18, amber, false, textWidth);
+    text(ctx, item.name, textX, textY + 30, 28, ink, true, textWidth);
+    if (info) text(ctx, info, textX, textY + 72, 20, muted, false, textWidth);
+  });
+  y += postersHeight;
 
-  const rankingWidth = wide ? (inside - gap * (rankings.length - 1)) / Math.max(1, rankings.length) : inside;
   let rankingY = y;
-  for (const [column, { id, label, items }] of rankings.entries()) {
-    const x = wide ? margin + column * (rankingWidth + gap) : margin;
+  const placed = rankingRows.flatMap(({ lists, height: rowsHeight }) => {
+    const listY = rankingY;
+    rankingY += rowsHeight;
+    const listWidth = (inside - gap * (lists.length - 1)) / lists.length;
+    return lists.map((list, column) => ({ ...list, label: list.label, items: list.items, rankingWidth: listWidth, x: margin + column * (listWidth + gap), listY }));
+  });
+  for (const { id, label, items, rankingWidth, x, listY } of placed) {
     const rowHeight = rankingRow(id);
     const timeX = x + rankingWidth - 108;
-    text(ctx, label, x + 18, rankingY + 13, 25, ink, true);
-    text(ctx, "Time spent", timeX, rankingY + 18, 17, muted);
+    text(ctx, label, x + 18, listY + 13, 25, ink, true);
+    // Movies show no time; shows have theirs next to the episode count.
+    const timed = id !== "movie" && id !== "show";
+    if (timed) text(ctx, "Time spent", timeX, listY + 18, 17, muted);
     for (const [index, item] of items.entries()) {
-      const rowY = rankingY + rankingHeader + index * rowHeight;
+      const rowY = listY + rankingHeader + index * rowHeight;
       const middle = rowY + rowHeight / 2;
-      ctx.fillStyle = "rgba(245, 166, 35, 0.28)";
-      ctx.fillRect(x + 18, rowY, rankingWidth - 36, 1);
+      rule(ctx, x + 18, rowY, rankingWidth - 36);
       text(ctx, String(index + 1), x + 18, middle - 11, 19, amber, true);
       const cover = coverFor(covers, custom, id, item, true);
-      const ratio = cover ? cover.naturalWidth / cover.naturalHeight : id === "game" ? 2 / 3 : 1;
-      const posterWidth = Math.min(id === "game" ? 148 : 84, (rowHeight - 16) * ratio);
+      const ratio = cover ? cover.naturalWidth / cover.naturalHeight : hasPoster(id) ? 2 / 3 : 1;
+      const posterWidth = Math.min(hasPoster(id) ? 148 : 84, (rowHeight - 16) * ratio);
       const posterHeight = Math.min(rowHeight - 16, posterWidth / ratio);
       if (cover) ctx.drawImage(cover, x + 48, middle - posterHeight / 2, posterWidth, posterHeight);
-      const nameX = x + 66 + (id === "game" ? posterWidth : 84);
-      const nameWidth = timeX - nameX - 14;
-      text(ctx, item.name, nameX, middle - (item.artist ? 25 : 12), 22, ink, true, nameWidth);
-      if (item.artist) text(ctx, item.artist, nameX, middle + 5, 17, muted, false, nameWidth);
-      text(ctx, formatDuration(item.duration), timeX, middle - 12, 20, ink);
+      const nameX = x + 66 + (hasPoster(id) ? posterWidth : 84);
+      const nameWidth = (timed ? timeX - 14 : x + rankingWidth - 18) - nameX;
+      const info = id === "show" ? posterInfo(id, item) : item.artist;
+      text(ctx, item.name, nameX, middle - (info ? 25 : 12), 22, ink, true, nameWidth);
+      if (info) text(ctx, info, nameX, middle + 5, 17, muted, false, nameWidth);
+      if (timed) text(ctx, formatDuration(item.duration), timeX, middle - 12, 20, ink);
     }
-    if (!wide) rankingY += rankingHeight({ id, items });
   }
   y += rankingsHeight;
 
   if (albums.length) {
-    text(ctx, "Album grid", margin, y, 28, ink, true);
-    y += 44;
+    rule(ctx, margin + 18, y, inside - 36);
+    text(ctx, "Album grid", margin, y + 16, 28, ink, true);
+    y += 62;
+    const { columns, tile, nameSize, artistSize, caption, row } = albumGrid;
     albums.forEach((album, i) => {
-      const x = margin + i % columnCount * (tile + gap);
-      const top = y + Math.floor(i / columnCount) * albumRow;
+      // Each row is centred, so a short last row does not look cut off.
+      const line = Math.floor(i / columns);
+      const inRow = Math.min(columns, albums.length - line * columns);
+      const x = margin + (inside - inRow * tile - (inRow - 1) * gap) / 2 + i % columns * (tile + gap);
+      const top = y + line * row;
       artworkTile(ctx, albumCover(covers, custom, album), "Cover unavailable", x, top, tile);
-      ctx.fillStyle = "#141922";
-      ctx.fillRect(x, top + tile, tile, 60);
-      text(ctx, album.name, x + 10, top + tile + 9, 19, ink, true, tile - 20);
-      text(ctx, album.artist, x + 10, top + tile + 34, 16, muted, false, tile - 20);
+      text(ctx, album.name, x, top + tile + 10, nameSize, ink, true, tile);
+      text(ctx, album.artist || "", x, top + tile + nameSize + 16, artistSize, muted, false, tile);
     });
   }
 }
@@ -366,18 +513,74 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
   const size = select(Object.entries(exportSizes).map(([key, value]) => [key, value.label]), "auto");
   size.addEventListener("change", redraw);
   const selected = [];
-  const options = Object.entries({ song: "Song", artist: "Artist", album: "Album", game: "Game" }).map(([id, name]) => {
+  const options = Object.entries({ song: "Song", artist: "Artist", album: "Album", game: "Game", movie: "Movie", show: "Show" }).map(([id, name]) => {
     const label = name + " of the " + period;
     const input = el("input", { type: "checkbox", disabled: !ranks[id], onchange: redraw });
-    selected.push({ id, label, item: ranks[id], input });
-    return el("label", {}, input, ranks[id] ? label : label + " · no data");
+    const entry = { id, label, item: ranks[id], input };
+    selected.push(entry);
+    const option = el("label", {}, input, ranks[id] ? label : label + " · no data");
+    const watched = ranks.watched[id];
+    return watched?.length > 1 ? el("div", {}, option, watchedChoice(entry, watched)) : option;
   });
-  const rankings = Object.entries({ game: "Top 5 games", song: "Top 5 songs", artist: "Top 5 artists" }).map(([id, label]) => {
-    const items = ranks.top[id];
-    const input = el("input", { type: "checkbox", disabled: !items.length, onchange: redraw });
-    return { id, label, items, input };
+
+  // Any movie or show watched in this period can be the pick, whatever its time.
+  function watchedChoice(entry, watched) {
+    const picks = savedChoices(pickStorageKey);
+    const slot = JSON.stringify([entry.id, period, dateKey(start)]);
+    const idOf = (item) => String(item.subjectId ?? item.name);
+    const choice = select(watched.map((item) => [idOf(item), item.episodes ? item.name + " · " + episodeText(item.episodes) : item.name]), idOf(entry.item));
+    choice.setAttribute("aria-label", entry.label);
+    const apply = () => {
+      entry.item = watched.find((item) => idOf(item) === choice.value) || watched[0];
+    };
+    if (watched.some((item) => idOf(item) === picks[slot])) choice.value = picks[slot];
+    apply();
+    choice.addEventListener("change", () => {
+      apply();
+      saveChoices(pickStorageKey, { ...savedChoices(pickStorageKey), [slot]: choice.value });
+      entry.input.checked = true;
+      redraw();
+    });
+    return el("div", { class: "watched-choice" }, choice);
+  }
+  const tops = savedChoices(topStorageKey);
+  function saveTop(id, count) {
+    tops[id] = count;
+    saveChoices(topStorageKey, tops);
+  }
+  const rankings = Object.entries({ game: "games", song: "songs", artist: "artists", movie: "movies", show: "shows" }).map(([id, name]) => {
+    const all = ranks.top[id];
+    const input = el("input", { type: "checkbox", disabled: !all.length, onchange: redraw, "aria-label": "Top " + name });
+    const number = el("input", { type: "number", min: 1, max: maxTop, step: 1, value: topCount(tops[id]) ?? 5, disabled: !all.length, "aria-label": "Number of top " + name });
+    const ranking = { id, name, input, number, count: topCount(number.value) };
+    Object.defineProperties(ranking, {
+      items: { get: () => all.slice(0, ranking.count) },
+      label: { get: () => ranking.items.length === 1 ? "Top " + name.slice(0, -1) : "Top " + ranking.items.length + " " + name },
+    });
+    number.addEventListener("input", () => {
+      const count = topCount(number.value);
+      if (!count) return;
+      ranking.count = count;
+      saveTop(id, count);
+      input.checked = true;
+      redraw();
+    });
+    number.addEventListener("change", () => { number.value = ranking.count; });
+    return ranking;
   });
-  const grid = el("input", { type: "checkbox", disabled: !ranks.albums.length, onchange: redraw });
+  const grid = el("input", { type: "checkbox", disabled: !ranks.albums.length, onchange: redraw, "aria-label": "Album grid" });
+  let albumCount = topCount(tops.albums, maxAlbums) ?? 9;
+  const albumNumber = el("input", { type: "number", min: 1, max: maxAlbums, step: 1, value: albumCount, disabled: !ranks.albums.length, "aria-label": "Number of albums in the grid" });
+  albumNumber.addEventListener("input", () => {
+    const count = topCount(albumNumber.value, maxAlbums);
+    if (!count) return;
+    albumCount = count;
+    saveTop("albums", count);
+    grid.checked = true;
+    redraw();
+  });
+  albumNumber.addEventListener("change", () => { albumNumber.value = albumCount; });
+  const gridAlbums = () => ranks.albums.slice(0, albumCount);
   const online = el("div", { class: "calendar-export-online", hidden: true });
   const progress = el("p", { class: "muted", role: "status" });
   const message = el("p", { class: "muted", role: "status" });
@@ -400,9 +603,15 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
   const custom = customCoverPicker(() => {
     if (dialog.open) redraw();
   });
+  const artistImages = artistImagePicker({
+    choices: (name) => api.calendarArtistChoices(name),
+    save: (key, url) => custom.choose(key, url),
+    chosen: (key) => custom.images.get(key),
+  });
+  let fetched = null; // Keys of the items the last lookup covered.
   const localGames = new Map();
   const load = el("button", { type: "button", onclick: loadArtwork }, "Fetch artwork");
-  online.append(el("p", { class: "muted" }, "Sends track, artist, album and game names from the selected parts of the export to MusicBrainz, Wikidata or Steam as needed."), load, progress);
+  online.append(el("p", { class: "muted" }, "Sends track, artist, album, game, movie and show names from the selected parts of the export to MusicBrainz, Apple, Deezer, Wikipedia, Wikidata, Steam or Stremio's catalog as needed."), load, progress);
   const save = el("button", { type: "button", class: "primary", onclick: saveImage }, "Save PNG");
   const dialog = el("dialog", { class: "calendar-export-dialog", "aria-labelledby": "calendar-export-title",
     onclose: () => dialog.remove() },
@@ -412,10 +621,13 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
     el("div", { class: "calendar-export-options" }, el("fieldset", {},
       el("legend", {}, "Format"), labeled("Image size", size)),
     el("fieldset", {}, el("legend", {}, "Include in image"),
-      options, el("label", {}, grid, ranks.albums.length ? "Album grid" : "Album grid · no data")),
-    el("fieldset", {}, el("legend", {}, "Rankings by time spent"),
-      rankings.map(({ label, input, items }) => el("label", {}, input, items.length ? label : label + " · no data"))),
-    custom.panel, online, picker.panel, save, message),
+      options, el("div", { class: "ranking-option" }, el("label", {}, grid, "Grid of"), albumNumber,
+        el("span", {}, ranks.albums.length ? "albums" : "albums · no data"))),
+    el("fieldset", {}, el("legend", {}, "Top lists"),
+      rankings.map(({ name, input, number }) => el("div", { class: "ranking-option" }, el("label", {}, input, "Top"), number,
+        el("span", {}, input.disabled ? name + " · no data" : name))),
+      el("p", { class: "muted" }, "Choose 1 to " + maxTop + " for each list.")),
+    online, artistImages.panel, custom.panel, picker.panel, save, message),
     canvas));
   container.append(dialog);
   dialog.showModal();
@@ -427,8 +639,12 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
     const activeRankings = rankings.filter(({ input }) => input.checked);
     const entries = [...highlights, ...rankingEntries(activeRankings)];
     online.hidden = !grid.checked && !entries.length;
+    if (fetched && !load.disabled && entries.some(({ id, item }) => !fetched.has(highlightKey(id, item)))) {
+      progress.textContent = "New items were added. Press Fetch artwork again for their pictures.";
+    }
     const targets = new Map();
     const customTargets = new Map();
+    const artistTargets = new Map();
     const addAlbum = (album) => {
       const key = albumKey(album);
       const label = [album.name, album.artist].filter(Boolean).join(" · ");
@@ -437,6 +653,16 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
     };
     for (const { id, item, inRanking } of entries) {
       if (id === "game") continue;
+      if (id === "movie" || id === "show") {
+        const key = highlightKey(id, item);
+        customTargets.set(key, { key, label: placeholders[id] + " · " + item.name });
+        continue;
+      }
+      if (id === "artist") {
+        const key = artistPhotoKey(item);
+        artistTargets.set(key, { key, label: item.name });
+        customTargets.set(key, { key, label: "Artist · " + item.name });
+      }
       if (id === "artist" && inRanking) continue;
       if (id === "song") {
         const key = highlightKey(id, item);
@@ -451,9 +677,10 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
           label: (id === "artist" ? "Artist · " : "Song · ") + item.name });
       }
     }
-    if (grid.checked) ranks.albums.forEach(addAlbum);
+    if (grid.checked) gridAlbums().forEach(addAlbum);
     picker.setTargets([...targets.values()]);
     custom.setTargets([...customTargets.values()]);
+    artistImages.setTargets([...artistTargets.values()]);
     for (const { id, item } of entries) {
       if (id !== "game" || !item.fromGameLobby) continue;
       const key = highlightKey(id, item);
@@ -466,11 +693,11 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
         requestLocal(highlightKey(id, item), item.trackIds);
         if (item.cover) requestAlbumLocal(item.cover);
       } else if (id === "album") requestAlbumLocal(item);
-      else if (id === "artist" && !inRanking && item.cover) requestAlbumLocal(item.cover);
+      else if (id === "artist" && item.cover) requestAlbumLocal(item.cover);
     }
-    if (grid.checked) ranks.albums.forEach(requestAlbumLocal);
+    if (grid.checked) gridAlbums().forEach(requestAlbumLocal);
     paint(canvas, { mode, title, cells, offset: start.getDay(), size: size.value },
-      highlights, activeRankings, grid.checked ? ranks.albums : [], covers, custom.images);
+      highlights, activeRankings, grid.checked ? gridAlbums() : [], covers, custom.images);
   }
 
   function requestAlbumLocal(album) {
@@ -599,13 +826,35 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
     if ((cover && !overridable) || !dialog.open || !input.checked) return cover;
     if (releaseId) return (await remember(key, await api.calendarAlbumCover(null, "", null, releaseId), true)) || cover;
     if (cover) return cover;
-    if (id === "artist") return remember(artistPhotoKey(item), await api.calendarHighlightArt(id, item.name));
+    if (id === "artist") return; // Photos were asked for together, in loadArtistPhotos.
     if (id !== "song") return remember(key, await api.calendarHighlightArt(id, item.name));
     const album = await albumImage(item.cover);
     if (!album && item.artist && dialog.open && input.checked) {
       return remember(key, await api.calendarAlbumCover(null, item.artist, item.name));
     }
     return album;
+  }
+
+  // All artists of the export in one go: asking one by one gets refused.
+  async function loadArtistPhotos(jobs) {
+    const names = new Map();
+    for (const { id, item, input } of jobs) {
+      if (id === "artist" && input.checked && !covers.get(artistPhotoKey(item)) && !custom.images.get(artistPhotoKey(item))) names.set(item.name.trim(), item);
+    }
+    if (!names.size) return false;
+    progress.textContent = "Looking for " + (names.size === 1 ? "an artist photo…" : names.size + " artist photos…");
+    const waiting = [...names.keys()];
+    let busy = false;
+    // In groups of ten, so closing the export stops the rest.
+    while (waiting.length && dialog.open) {
+      const result = await api.calendarArtistPhotos(waiting.splice(0, 10));
+      busy ||= result.busy;
+      for (const [name, url] of Object.entries(result.photos)) {
+        const item = names.get(name);
+        if (item) await remember(artistPhotoKey(item), url).catch(() => {});
+      }
+    }
+    return busy;
   }
 
   async function loadArtwork() {
@@ -616,7 +865,9 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
       if (!dialog.open) return;
       const jobs = selected.filter(({ input }) => input.checked);
       jobs.push(...rankingEntries(rankings.filter(({ input }) => input.checked)));
-      if (grid.checked) jobs.push(...ranks.albums.map((item) => ({ id: "album", item, input: grid })));
+      if (grid.checked) jobs.push(...gridAlbums().map((item) => ({ id: "album", item, input: grid })));
+      fetched = new Set([...(fetched || []), ...jobs.map(({ id, item }) => highlightKey(id, item))]);
+      const busy = await loadArtistPhotos(jobs).catch(() => true);
       let found = 0;
       let finished = 0;
       const attempts = new Map();
@@ -630,13 +881,14 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
             ? artistPhotoKey(item) : highlightKey(id, item);
           if (!attempts.has(key)) attempts.set(key, highlightImage(id, item, input, inRanking));
           const image = await attempts.get(key);
-          const fallback = !image && id === "artist" && !inRanking && input.checked && await albumImage(item.cover);
+          const fallback = !image && id === "artist" && input.checked && await albumImage(item.cover);
           if (image || fallback) found++;
         } catch {
           // Leave the labeled tile when the catalog has no usable image.
         }
       }
-      progress.textContent = found + " of " + jobs.length + " artwork slots filled.";
+      progress.textContent = found + " of " + jobs.length + " artwork slots filled."
+        + (busy ? " The photo services did not answer for some artists. Try again in a minute." : "");
     } catch (error) {
       progress.textContent = describeError(error).text;
     } finally {

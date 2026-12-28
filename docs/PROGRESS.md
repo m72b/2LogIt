@@ -117,6 +117,26 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 * `crates/dashboard/ui/icon.svg` is the master: "2L" in Roboto Bold outlines with one yellow-orange-red gradient on a transparent background. `icons/icon.ico` (16 to 256 px) and `icons/icon.png` are rendered from it. The sidebar uses the SVG. Every Calendar export shows `wordmark.svg`, "2LogIt" in the same font and gradient.
 * The window has no Windows title bar. `js/window-bar.js` provides minimize, maximize and close, and the top strip and logo drag the window. The page gets only the matching `core:window` permissions. The owner confirmed it in the installed 0.1.13.
 
+### Export: movies and shows, artist image choice, album count (2026-12-28, 0.3.3)
+
+* 0.3.3: highlight cards and album captions are black, separated by the amber gradient line used in the app.
+* 0.3.2: movies show no time. Shows read "4 episodes watched (1h 32m)": an episode counts once more than half of it was played inside the period, and the time is the sum of those episodes. Shows without such an episode are left out. `SpanRecord` has the optional fields `episode_length_ms` and `episode_count` (2 for a double-episode file). Without a known length the show's usual length is used, or 20 minutes. Movies and shows are still ordered by time.
+* 0.3.1: movies and shows use the large poster card of games. The user picks the movie and show of the period from everything watched in it (kept in `localStorage` under `2logit.calendar-export.picks`); the default is the most watched. All lists count only the time inside the selected week, month or year. Dates sit centered on a see-through badge in the Calendar and the export. The export says when newly ticked items still need **Fetch artwork**.
+* Movie and Show of the period, plus Top movies and Top shows. Episodes count towards their show: `SpanRecord` has the optional fields `show_name` and `show_subject_id`, so dashboards and engines of different builds still work together, without episodes. Movie posters and show posters come from Cinemeta (Stremio's public catalog) and `images.metahub.space`, by exact title and by year when the name has one.
+* **Choose artist images** offers Deezer photos of every artist with that name, the Wikipedia photo and Deezer album covers (`calendar_artist_choices`). The choice is kept in the custom cover store on this PC and beats every automatic image. Own files now work for artists, movies and shows too.
+* The album grid shows 1 to 50 albums (default 9). Fewer albums give bigger covers; fixed image sizes pick the column count that keeps covers largest.
+* Calendar and export colors change at every quarter of the day (`dayLevel`: 6, 12, 18 hours). Overview and Reports keep their own scale. The "Full bar = 24 hours" text is gone. Export text is semibold or bold, with lighter grey.
+* Spotify artwork is **not** used in exports. Its Developer Terms (updated 2026-12-08) do not allow persistent copies of Spotify content or derivative works other than resizing (IV.2.1.2, IV.3.1.1), and its Policy (effective 2027-01-07) does not allow integration with content from other services (III.5). An exported PNG is a lasting copy that mixes sources. Neither text mentions user-saved images directly.
+* Open question for the owner: Policy III.13 also bars analyzing Spotify content to create usage statistics, which may affect the existing Spotify history feature (8b).
+
+### Artist photos, ranking length and amber dividers (2026-12-28)
+
+* Artist photos failed for two reasons: Wikimedia now serves resized pictures from `thumb.wikimedia.org`, which the image allow-list refused, and three Wikidata requests per artist ran into HTTP 429. `calendar_artist_photos` asks Deezer first (exact name, most fans, no sign-in), then Wikipedia for ten of the remaining artists per request, accepts only pages described as musicians, and reports `busy` when Wikipedia does not answer. Live check with 22 public artists: 22 photos in 3.3 s.
+* A ranked artist without a photo uses the cover of one of their albums.
+* Calendar export rankings show 1 to 20 entries per list (default 5), remembered in `localStorage` under `2logit.calendar-export.top`. Long lists shrink in the phone, post and wide sizes; Fit content keeps them readable.
+* Dividers across the dashboard and the export use one thin amber gradient (`--rule`, `--rule-down` in `style.css`).
+* Checks: dashboard tests 50 passed, 1 ignored; clippy and fmt clean; pages checked in a hidden browser with sample data.
+
 ### Song covers (2026-12-28)
 
 See [adr/0005-media-tracking.md](adr/0005-media-tracking.md).

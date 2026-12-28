@@ -81,6 +81,11 @@ export function heatLevel(ms) {
   return ms <= 0 ? 0 : ms < 1800000 ? 1 : ms < 7200000 ? 2 : ms < 14400000 ? 3 : 4;
 }
 
+// Calendar colours: one step for every quarter of the day.
+export function dayLevel(ms) {
+  return ms <= 0 ? 0 : Math.min(4, Math.floor(dayFill(ms) * 4) + 1);
+}
+
 export function dayFill(ms) {
   return Math.min(1, Math.max(0, ms / 86_400_000));
 }

@@ -6,6 +6,10 @@ export const api = {
   artwork: (kind, name, artist = null, steamId = null) => invoke("find_artwork", { kind, name, artist, steamId }),
   calendarAlbumCover: (album, artist, track = null, releaseId = null) => invoke("calendar_album_cover", { album, artist, track, releaseId }),
   calendarMusicBrainzReleases: (title, artist) => invoke("calendar_musicbrainz_releases", { title, artist }),
+  // {photos: {name: data URI}, busy}: all artists of an export in one go.
+  calendarArtistPhotos: (names) => invoke("calendar_artist_photos", { names }),
+  // [{label, image}]: pictures the user can choose from for one artist.
+  calendarArtistChoices: (name) => invoke("calendar_artist_choices", { name }),
   calendarHighlightArt: (kind, name) => invoke("calendar_highlight_art", { kind, name }),
   saveCalendarPng: (fileName, png) => invoke("save_calendar_png", { fileName, png }),
   gameLobbyCover: (key) => invoke("game_lobby_cover", { key }),

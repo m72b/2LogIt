@@ -10,6 +10,8 @@ fn main() {
             "calendar_album_cover",
             "calendar_musicbrainz_releases",
             "calendar_highlight_art",
+            "calendar_artist_photos",
+            "calendar_artist_choices",
             "save_calendar_png",
             "game_lobby_cover",
             "running_app_icon",

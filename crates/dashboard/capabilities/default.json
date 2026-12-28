@@ -79,6 +79,8 @@
     "allow-calendar-album-cover",
       "allow-calendar-musicbrainz-releases",
     "allow-calendar-highlight-art",
+    "allow-calendar-artist-photos",
+    "allow-calendar-artist-choices",
     "allow-save-calendar-png",
     "allow-game-lobby-cover",
     "allow-running-app-icon",

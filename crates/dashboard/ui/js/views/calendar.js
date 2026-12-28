@@ -1,7 +1,7 @@
 import { describeError } from "../api.js";
 import { el } from "../dom.js";
 import { formatDuration } from "../format.js";
-import { calendarActivity, dailyTotals, dateKey, dayFill, heatLevel, spansBetween } from "./activity-data.js";
+import { calendarActivity, dailyTotals, dateKey, dayFill, dayLevel, spansBetween } from "./activity-data.js";
 import { activityEntries, activityList } from "./activity-list.js";
 import { openCalendarExport } from "./calendar-export.js";
 import { mountView } from "../view.js";
@@ -123,7 +123,7 @@ export function calendar(container) {
       const total = days.get(key) || 0;
       const label = key + " · " + formatDuration(total);
       const cellClass = (weekView ? "calendar-bar-day" : yearView ? "heatmap-cell" : "calendar-day")
-        + " heat-" + heatLevel(total);
+        + " heat-" + dayLevel(total);
       const cell = el("button", { type: "button", class: cellClass,
         title: label, "aria-label": label, "aria-pressed": "false", onclick: () => { selected = date; showDay(date, cell); } });
       const height = dayFill(total) * 100 + "%";
@@ -145,7 +145,6 @@ export function calendar(container) {
       el("section", { class: "surface-card" }, el("div", { class: "section-heading" }, el("h2", {}, title),
         el("div", { class: "calendar-export-actions" }, controls, exportButton)),
         exportStatus,
-        yearView ? null : el("p", { class: "muted calendar-fill-label" }, "Full bar = 24 hours"),
         yearView ? el("div", { class: "year-heatmap-wrap" }, el("div", { class: "heatmap-weekdays" },
           weekdays.map((day, i) => el("span", {}, i % 2 ? day[0] : ""))), grid) : grid,
         weekView ? null : el("div", { class: "heatmap-legend" }, "Less", ...[1, 2, 3, 4].map((level) => el("span", { class: "heatmap-cell heat-" + level })), "More")),

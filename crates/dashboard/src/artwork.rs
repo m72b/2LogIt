@@ -562,6 +562,421 @@ fn artist_matches(candidate: &str, wanted: &str) -> bool {
     candidates.len() > 1 && candidates == wanteds
 }
 
+/// Artists looked up in one Wikipedia request (five page names each, and the
+/// API takes at most 50).
+const ARTISTS_PER_REQUEST: usize = 10;
+/// Artists one export may ask for.
+const MAX_ARTISTS: usize = 40;
+
+/// The Wikipedia pages an artist may have, most specific first, so "Queen"
+/// finds the band rather than the title.
+fn artist_page_names(name: &str) -> [String; 5] {
+    [
+        format!("{name} (band)"),
+        format!("{name} (musician)"),
+        format!("{name} (singer)"),
+        format!("{name} (rapper)"),
+        name.to_owned(),
+    ]
+}
+
+/// Whether a page's short description is about someone who makes music.
+fn describes_a_musician(description: &str) -> bool {
+    const WORDS: [&str; 18] = [
+        "musician",
+        "band",
+        "singer",
+        "rapper",
+        "composer",
+        "songwriter",
+        "duo",
+        "trio",
+        "vocalist",
+        "guitarist",
+        "pianist",
+        "drummer",
+        "dj",
+        "orchestra",
+        "choir",
+        "producer",
+        "supergroup",
+        "instrumentalist",
+    ];
+    let description = description.to_lowercase();
+    if [
+        "music project",
+        "music group",
+        "musical group",
+        "musical project",
+        "musical ensemble",
+    ]
+    .iter()
+    .any(|act| description.contains(act))
+    {
+        return true;
+    }
+    let is_work = [
+        "album",
+        "song",
+        "single",
+        "film",
+        "soundtrack",
+        "discography",
+    ]
+    .iter()
+    .any(|work| {
+        description
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w == *work)
+    });
+    !is_work
+        && description
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| {
+                WORDS
+                    .iter()
+                    .any(|w| word == *w || word.strip_suffix('s') == Some(w))
+            })
+}
+
+/// Pick each artist's photo address from one Wikipedia answer.
+fn wikipedia_artist_images(response: &Value, names: &[&str]) -> Vec<(String, String)> {
+    let query = &response["query"];
+    let resolve = |title: &str| {
+        let mut title = title.to_owned();
+        for list in ["normalized", "redirects"] {
+            for entry in query[list].as_array().into_iter().flatten() {
+                if entry["from"].as_str() == Some(title.as_str())
+                    && let Some(to) = entry["to"].as_str()
+                {
+                    title = to.to_owned();
+                }
+            }
+        }
+        title
+    };
+    let pages = query["pages"].as_array();
+    names
+        .iter()
+        .filter_map(|name| {
+            let page = artist_page_names(name).iter().find_map(|title| {
+                let title = resolve(title);
+                pages.into_iter().flatten().find(|page| {
+                    page["title"].as_str() == Some(title.as_str())
+                        && page["description"]
+                            .as_str()
+                            .is_some_and(describes_a_musician)
+                })
+            })?;
+            let url = page["thumbnail"]["source"].as_str()?;
+            is_wikimedia_image(url).then(|| ((*name).to_owned(), url.to_owned()))
+        })
+        .collect()
+}
+
+/// Photo addresses for up to [`ARTISTS_PER_REQUEST`] artists in one request.
+/// `None` when Wikipedia did not answer (offline, or too many requests).
+async fn wikipedia_artists(
+    client: &reqwest::Client,
+    names: &[&str],
+) -> Option<Vec<(String, String)>> {
+    let titles = names
+        .iter()
+        .flat_map(|name| artist_page_names(name))
+        .collect::<Vec<_>>()
+        .join("|");
+    let response = artwork_json(client.get("https://en.wikipedia.org/w/api.php").query(&[
+        ("action", "query"),
+        ("format", "json"),
+        ("formatversion", "2"),
+        ("redirects", "1"),
+        ("prop", "pageimages|description"),
+        ("piprop", "thumbnail"),
+        ("pithumbsize", "500"),
+        ("pilimit", "50"),
+        ("titles", titles.as_str()),
+    ]))
+    .await?;
+    response["query"]
+        .is_object()
+        .then(|| wikipedia_artist_images(&response, names))
+}
+
+/// Characters Wikipedia page names cannot contain.
+fn valid_artist_name(name: &str) -> bool {
+    valid_artwork_name(name) && !name.contains(['|', '#', '<', '>', '[', ']', '{', '}'])
+}
+
+/// Artists asked from Deezer at the same time, well under its request limit.
+const DEEZER_AT_ONCE: usize = 2;
+
+/// A Deezer picture address, unless it is the blank placeholder.
+fn deezer_picture(value: &Value) -> Option<String> {
+    const BLANK: &str = "d41d8cd98f00b204e9800998ecf8427e";
+    value
+        .as_str()
+        .filter(|url| !url.contains("/artist//") && !url.contains("/cover//"))
+        .filter(|url| !url.contains(BLANK) && approved_image_url(url).is_some())
+        .map(str::to_owned)
+}
+
+/// The photo of the artist with exactly this name. When several share it, the
+/// one with the most fans wins; Deezer's blank placeholder is not a photo.
+fn deezer_artist_image(response: &Value, name: &str) -> Option<String> {
+    let artist = response["data"]
+        .as_array()?
+        .iter()
+        .filter(|artist| {
+            artist["name"]
+                .as_str()
+                .is_some_and(|found| same_artwork_name(found, name))
+        })
+        .max_by_key(|artist| artist["nb_fan"].as_u64().unwrap_or(0))?;
+    deezer_picture(&artist["picture_big"])
+}
+
+/// An artist's photo from Deezer as a data URI. The outer `None` means Deezer
+/// did not answer, the inner one that it has no photo for this name.
+async fn deezer_artist_photo(client: &reqwest::Client, name: &str) -> Option<Option<String>> {
+    let response = artwork_json(
+        client
+            .get("https://api.deezer.com/search/artist")
+            .query(&[("q", name), ("limit", "10")]),
+    )
+    .await?;
+    // Errors such as a reached request limit also arrive with status 200.
+    response["data"].as_array()?;
+    match deezer_artist_image(&response, name) {
+        Some(url) => fetch_online_image(client, &url).await.map(Some),
+        None => Some(None),
+    }
+}
+
+/// Images offered for one artist: photos first, then album covers.
+const MAX_ARTIST_PHOTOS: usize = 3;
+const MAX_ARTIST_ALBUMS: usize = 8;
+
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub struct ArtistImage {
+    /// What the picture is, e.g. "Photo · Deezer".
+    label: String,
+    /// Data URI.
+    image: String,
+}
+
+/// Artists with exactly this name that have a photo, most fans first, as
+/// (Deezer id, photo address).
+fn deezer_same_name(response: &Value, name: &str) -> Vec<(u64, String)> {
+    let mut artists: Vec<&Value> = response["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|artist| {
+            artist["name"]
+                .as_str()
+                .is_some_and(|found| same_artwork_name(found, name))
+        })
+        .collect();
+    artists.sort_by_key(|artist| std::cmp::Reverse(artist["nb_fan"].as_u64().unwrap_or(0)));
+    artists
+        .into_iter()
+        .filter_map(|artist| {
+            Some((
+                artist["id"].as_u64()?,
+                deezer_picture(&artist["picture_big"])?,
+            ))
+        })
+        .collect()
+}
+
+/// Different albums from a Deezer list, as (title, cover address).
+fn deezer_albums(response: &Value) -> Vec<(String, String)> {
+    let mut albums: Vec<(String, String)> = Vec::new();
+    for album in response["data"].as_array().into_iter().flatten() {
+        let (Some(title), Some(cover)) =
+            (album["title"].as_str(), deezer_picture(&album["cover_big"]))
+        else {
+            continue;
+        };
+        if !albums
+            .iter()
+            .any(|(known, url)| same_artwork_name(known, title) || *url == cover)
+        {
+            albums.push((title.to_owned(), cover));
+        }
+    }
+    albums
+}
+
+/// Pictures the user can choose from for one artist: photos of every Deezer
+/// artist with this name, the Wikipedia photo, and covers of the best known
+/// one's albums.
+#[tauri::command]
+pub async fn calendar_artist_choices(name: String) -> Vec<ArtistImage> {
+    let name = name.trim();
+    let mut choices = Vec::new();
+    let Some(client) = artwork_client().filter(|_| valid_artwork_name(name)) else {
+        return choices;
+    };
+    let mut wanted: Vec<(String, String)> = Vec::new();
+    let search = artwork_json(
+        client
+            .get("https://api.deezer.com/search/artist")
+            .query(&[("q", name), ("limit", "10")]),
+    )
+    .await
+    .unwrap_or_default();
+    let artists = deezer_same_name(&search, name);
+    for (_, url) in artists.iter().take(MAX_ARTIST_PHOTOS) {
+        wanted.push(("Photo · Deezer".to_owned(), url.clone()));
+    }
+    if valid_artist_name(name)
+        && let Some((_, url)) = wikipedia_artists(client, &[name])
+            .await
+            .unwrap_or_default()
+            .pop()
+    {
+        wanted.push(("Photo · Wikipedia".to_owned(), url));
+    }
+    if let Some((id, _)) = artists.first() {
+        let albums = artwork_json(
+            client
+                .get(format!("https://api.deezer.com/artist/{id}/albums"))
+                .query(&[("limit", "50")]),
+        )
+        .await
+        .unwrap_or_default();
+        for (title, url) in deezer_albums(&albums).into_iter().take(MAX_ARTIST_ALBUMS) {
+            wanted.push((format!("{title} · Deezer"), url));
+        }
+    }
+    for (label, url) in wanted {
+        if let Some(image) = fetch_online_image(client, &url).await {
+            choices.push(ArtistImage { label, image });
+        }
+    }
+    choices
+}
+
+/// The poster id of the film or show with exactly this name (and year, when
+/// known) in Cinemeta, Stremio's public catalogue. Its best known match is first.
+fn cinemeta_id(response: &Value, title: &str, year: Option<&str>) -> Option<String> {
+    response["metas"]
+        .as_array()?
+        .iter()
+        .find(|item| {
+            item["name"]
+                .as_str()
+                .is_some_and(|name| same_artwork_name(name, title))
+                && year.is_none_or(|year| {
+                    item["releaseInfo"]
+                        .as_str()
+                        .is_some_and(|released| released.starts_with(year))
+                })
+        })
+        .and_then(|item| item["imdb_id"].as_str().or_else(|| item["id"].as_str()))
+        .filter(|id| id.strip_prefix("tt").is_some_and(valid_numeric_id))
+        .map(str::to_owned)
+}
+
+async fn cinemeta_poster(client: &reqwest::Client, kind: &str, name: &str) -> Option<String> {
+    let (title, year) = match title_and_year(name) {
+        Some((title, year)) => (title.trim(), Some(year)),
+        None => (name, None),
+    };
+    let mut url = reqwest::Url::parse("https://v3-cinemeta.strem.io/catalog").ok()?;
+    url.path_segments_mut().ok()?.extend([
+        if kind == "movie" { "movie" } else { "series" },
+        "top",
+        &format!("search={title}.json"),
+    ]);
+    let id = cinemeta_id(&artwork_json(client.get(url)).await?, title, year)?;
+    fetch_online_image(
+        client,
+        &format!("https://images.metahub.space/poster/small/{id}/img"),
+    )
+    .await
+}
+
+fn artist_photo_key(name: &str) -> ArtworkKey {
+    ArtworkKey::Online {
+        kind: "artist".into(),
+        name: name.to_owned(),
+        artist: None,
+        steam_id: None,
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct ArtistPhotos {
+    /// Artist name as asked, and its photo as a data URI.
+    photos: std::collections::HashMap<String, String>,
+    /// A service did not answer for some artists: worth trying again later.
+    busy: bool,
+}
+
+/// Photos for the artists of an export: Deezer first, then Wikipedia for the
+/// rest. Wikipedia is asked for ten artists per request, because it refuses
+/// clients that ask for them one by one.
+#[tauri::command]
+pub async fn calendar_artist_photos(names: Vec<String>) -> ArtistPhotos {
+    let mut result = ArtistPhotos {
+        photos: std::collections::HashMap::new(),
+        busy: false,
+    };
+    let mut wanted: Vec<&str> = Vec::new();
+    let mut unanswered: Vec<String> = Vec::new();
+    for name in names.iter().take(MAX_ARTISTS) {
+        let trimmed = name.trim();
+        if let Some(data) = cached_artwork(&artist_photo_key(trimmed)) {
+            result.photos.insert(trimmed.to_owned(), data);
+        } else if valid_artwork_name(trimmed) && !wanted.contains(&trimmed) {
+            wanted.push(trimmed);
+        }
+    }
+    let Some(client) = artwork_client() else {
+        return result;
+    };
+    for group in wanted.chunks(DEEZER_AT_ONCE) {
+        let mut lookups = tokio::task::JoinSet::new();
+        for name in group {
+            let name = (*name).to_owned();
+            lookups.spawn(async move {
+                let photo = deezer_artist_photo(client, &name).await;
+                (name, photo)
+            });
+        }
+        while let Some(lookup) = lookups.join_next().await {
+            match lookup {
+                Ok((name, Some(Some(data)))) => {
+                    let data = cache_artwork(artist_photo_key(&name), data);
+                    result.photos.insert(name, data);
+                }
+                Ok((_, Some(None))) => {}
+                Ok((name, None)) => unanswered.push(name),
+                Err(_) => {}
+            }
+        }
+    }
+    wanted.retain(|name| !result.photos.contains_key(*name) && valid_artist_name(name));
+    for group in wanted.chunks(ARTISTS_PER_REQUEST) {
+        let Some(found) = wikipedia_artists(client, group).await else {
+            result.busy = true;
+            break;
+        };
+        for (name, url) in found {
+            if let Some(data) = fetch_online_image(client, &url).await {
+                let data = cache_artwork(artist_photo_key(&name), data);
+                result.photos.insert(name, data);
+            }
+        }
+    }
+    result.busy |= unanswered
+        .iter()
+        .any(|name| !result.photos.contains_key(name));
+    result
+}
+
 async fn wikidata_artwork(
     client: &reqwest::Client,
     kind: &str,
@@ -666,7 +1081,7 @@ async fn wikidata_artwork(
                 .as_str()
                 .or_else(|| page["imageinfo"][0]["url"].as_str())
         }) {
-            if url.starts_with("https://upload.wikimedia.org/") {
+            if is_wikimedia_image(url) {
                 return Some(url.to_owned());
             }
         }
@@ -732,6 +1147,21 @@ pub async fn find_artwork(
                 fetch_online_image(client, &url).await
             }
             "app" | "website" | "artist" => {
+                if kind == "artist"
+                    && let Some(Some(data)) = deezer_artist_photo(client, name).await
+                {
+                    return Some(data);
+                }
+                if kind == "artist"
+                    && valid_artist_name(name)
+                    && let Some((_, url)) = wikipedia_artists(client, &[name])
+                        .await
+                        .unwrap_or_default()
+                        .pop()
+                    && let Some(data) = fetch_online_image(client, &url).await
+                {
+                    return Some(data);
+                }
                 let url = wikidata_artwork(client, &kind, name, None).await?;
                 fetch_online_image(client, &url).await
             }
@@ -984,6 +1414,16 @@ async fn apple_artwork(
     None
 }
 
+/// Wikimedia serves originals from `upload` and resized pictures from `thumb`.
+fn is_wikimedia_image(url: &str) -> bool {
+    [
+        "https://upload.wikimedia.org/",
+        "https://thumb.wikimedia.org/",
+    ]
+    .iter()
+    .any(|host| url.starts_with(host))
+}
+
 fn approved_image_url(url: &str) -> Option<reqwest::Url> {
     let url = reqwest::Url::parse(url).ok()?;
     let host = url.host_str()?;
@@ -996,8 +1436,12 @@ fn approved_image_url(url: &str) -> Option<reqwest::Url> {
     }
     (matches!(
         host,
-        "upload.wikimedia.org" | "shared.akamai.steamstatic.com" | "images.metahub.space"
-    ) || host.starts_with("is") && host.ends_with(".mzstatic.com"))
+        "upload.wikimedia.org"
+            | "thumb.wikimedia.org"
+            | "shared.akamai.steamstatic.com"
+            | "images.metahub.space"
+    ) || host.starts_with("is") && host.ends_with(".mzstatic.com")
+        || host.ends_with(".dzcdn.net"))
     .then_some(url)
 }
 
@@ -1444,11 +1888,14 @@ fn retry_delay(
 #[tauri::command]
 pub async fn calendar_highlight_art(kind: String, name: String) -> Option<String> {
     let name = name.trim();
-    if !valid_artwork_name(name) || !matches!(kind.as_str(), "artist" | "game") {
+    if !valid_artwork_name(name) || !matches!(kind.as_str(), "artist" | "game" | "movie" | "show") {
         return None;
     }
     let client = artwork_client()?;
     tokio::time::timeout(Duration::from_secs(10), async {
+        if matches!(kind.as_str(), "movie" | "show") {
+            return cinemeta_poster(client, &kind, name).await;
+        }
         if kind == "game"
             && let Some(url) = steam_game_cover(client, name).await
             && let Some(image) = fetch_online_image(client, &url).await
@@ -1498,6 +1945,157 @@ async fn export_image_data(client: &reqwest::Client, url: &str) -> Option<String
 #[cfg(test)]
 mod artwork_tests {
     use super::*;
+
+    #[test]
+    fn artist_choices_keep_same_names_and_different_albums() {
+        let url = |id: &str| format!("https://cdn-images.dzcdn.net/images/x/{id}/500x500.jpg");
+        let response = serde_json::json!({ "data": [
+            { "id": 1, "name": "Queen", "nb_fan": 10, "picture_big": url("one") },
+            { "id": 2, "name": "queen", "nb_fan": 99, "picture_big": url("two") },
+            { "id": 3, "name": "Queen B", "nb_fan": 999, "picture_big": url("three") },
+        ]});
+        assert_eq!(
+            deezer_same_name(&response, "Queen"),
+            [(2, url("two")), (1, url("one"))]
+        );
+        let albums = serde_json::json!({ "data": [
+            { "title": "Jazz", "cover_big": url("jazz") },
+            { "title": "JAZZ", "cover_big": url("jazz2") },
+            { "title": "Jazz (Deluxe)", "cover_big": url("jazz") },
+            { "title": "Bad host", "cover_big": "https://example.com/a.jpg" },
+            { "title": "Hot Space", "cover_big": url("hot") },
+        ]});
+        assert_eq!(
+            deezer_albums(&albums),
+            [
+                ("Jazz".to_owned(), url("jazz")),
+                ("Hot Space".to_owned(), url("hot"))
+            ]
+        );
+        assert!(deezer_albums(&serde_json::json!({ "error": {} })).is_empty());
+    }
+
+    #[test]
+    fn posters_need_the_exact_title_and_year() {
+        let response = serde_json::json!({ "metas": [
+            { "id": "tt9", "name": "The Office Party", "releaseInfo": "2005" },
+            { "imdb_id": "tt0386676", "name": "The Office", "releaseInfo": "2005–2013" },
+            { "imdb_id": "tt0290978", "name": "The Office", "releaseInfo": "2001–2003" },
+            { "id": "../evil", "name": "Bad", "releaseInfo": "2020" },
+        ]});
+        let id = |title, year| cinemeta_id(&response, title, year);
+        assert_eq!(id("the office", None).as_deref(), Some("tt0386676"));
+        assert_eq!(id("The Office", Some("2001")).as_deref(), Some("tt0290978"));
+        assert_eq!(id("The Office", Some("1999")), None);
+        assert_eq!(id("Office", None), None);
+        assert_eq!(id("Bad", None), None);
+    }
+
+    #[test]
+    fn deezer_photo_is_the_best_known_exact_name() {
+        let photo =
+            |id: &str| format!("https://cdn-images.dzcdn.net/images/artist/{id}/500x500.jpg");
+        let artist = |name: &str, fans: u64, picture: String| serde_json::json!({ "name": name, "nb_fan": fans, "picture_big": picture });
+        let response = serde_json::json!({ "data": [
+            artist("Queen", 487, photo("small")),
+            artist("Queen Tribute", 99_000_000, photo("tribute")),
+            artist("QUEEN", 12_930_876, photo("queen")),
+            artist("Blank", 5, photo("")),
+            artist("Placeholder", 5, photo("d41d8cd98f00b204e9800998ecf8427e")),
+            artist("Elsewhere", 5, "https://dzcdn.net.example.com/x.jpg".into()),
+        ]});
+        assert_eq!(
+            deezer_artist_image(&response, "Queen"),
+            Some(photo("queen"))
+        );
+        for name in ["Que", "Blank", "Placeholder", "Elsewhere"] {
+            assert_eq!(deezer_artist_image(&response, name), None, "{name}");
+        }
+        let limit = serde_json::json!({ "error": { "code": 4 } });
+        assert_eq!(deezer_artist_image(&limit, "Queen"), None);
+        for bad in [
+            "http://cdn-images.dzcdn.net/a.jpg",
+            "https://evildzcdn.net/a.jpg",
+            "https://cdn-images.dzcdn.net@example.com/a.jpg",
+        ] {
+            assert!(approved_image_url(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn artist_photos_come_from_the_musicians_page() {
+        let image = |name: &str| serde_json::json!({ "source": format!("https://thumb.wikimedia.org/{name}.jpg") });
+        let response = serde_json::json!({ "query": {
+            "normalized": [{ "from": "yOASOBI", "to": "YOASOBI" }],
+            "redirects": [
+                { "from": "YOASOBI", "to": "Yoasobi" },
+                { "from": "عمرو دياب", "to": "Amr Diab" },
+            ],
+            "pages": [
+                { "title": "Queen", "description": "Title of a female monarch", "thumbnail": image("crown") },
+                { "title": "Queen (band)", "description": "British rock band", "thumbnail": image("queen") },
+                { "title": "Yoasobi", "description": "Japanese musical duo", "thumbnail": image("yoasobi") },
+                { "title": "Amr Diab", "description": "Egyptian singer and actor (born 1961)", "thumbnail": image("amr") },
+                { "title": "Earth", "description": "Third planet from the Sun", "thumbnail": image("planet") },
+                { "title": "Ado", "description": "Japanese singer (born 2002)" },
+                { "title": "Tame Impala", "description": "Australian psychedelic music project", "thumbnail": image("tame") },
+                { "title": "Elsewhere", "description": "British band", "thumbnail": { "source": "https://example.com/x.jpg" } },
+                { "title": "Nobody (band)", "missing": true },
+            ],
+        }});
+        let names = [
+            "Queen",
+            "yOASOBI",
+            "عمرو دياب",
+            "Earth",
+            "Ado",
+            "Tame Impala",
+            "Elsewhere",
+            "Nobody",
+        ];
+        let found = wikipedia_artist_images(&response, &names);
+        let url = |name: &str| format!("https://thumb.wikimedia.org/{name}.jpg");
+        assert_eq!(
+            found,
+            [
+                ("Queen".to_owned(), url("queen")),
+                ("yOASOBI".to_owned(), url("yoasobi")),
+                ("عمرو دياب".to_owned(), url("amr")),
+                ("Tame Impala".to_owned(), url("tame")),
+            ]
+        );
+        assert!(wikipedia_artist_images(&serde_json::json!({}), &names).is_empty());
+    }
+
+    #[test]
+    fn works_and_places_are_not_musicians() {
+        for yes in [
+            "American singer-songwriter",
+            "Kuwaiti musical group",
+            "French electronic music duo",
+            "Norwegian DJ and record producer",
+            "American rock bands",
+        ] {
+            assert!(describes_a_musician(yes), "{yes}");
+        }
+        for no in [
+            "2001 studio album by a band",
+            "Song by the singer Drake",
+            "Third planet from the Sun",
+            "1978 stage musical",
+            "Male duck",
+            "Bandung district",
+            "",
+        ] {
+            assert!(!describes_a_musician(no), "{no}");
+        }
+        assert!(
+            !valid_artist_name("A|B")
+                && !valid_artist_name(" ".trim())
+                && valid_artist_name("AC/DC")
+        );
+        assert!(artist_page_names("x").len() * ARTISTS_PER_REQUEST <= 50);
+    }
 
     #[test]
     fn music_artwork_needs_the_track_and_artist() {
@@ -1563,6 +2161,19 @@ mod artwork_tests {
     fn provider_image_urls_use_the_expected_https_hosts() {
         assert!(approved_image_url("https://is1-ssl.mzstatic.com/image").is_some());
         assert!(approved_image_url("https://upload.wikimedia.org/image").is_some());
+        for (url, allowed) in [
+            (
+                "https://thumb.wikimedia.org/wikipedia/a.jpg?utm_source=x",
+                true,
+            ),
+            ("http://thumb.wikimedia.org/a.jpg", false),
+            ("https://thumb.wikimedia.org.example.com/a.jpg", false),
+            ("https://thumb.wikimedia.org@example.com/a.jpg", false),
+            ("https://other.wikimedia.org/a.jpg", false),
+        ] {
+            assert_eq!(approved_image_url(url).is_some(), allowed, "{url}");
+            assert_eq!(is_wikimedia_image(url), allowed, "{url}");
+        }
         assert!(approved_image_url("https://is1.mzstatic.com.example/image").is_none());
         assert!(approved_image_url("https://upload.wikimedia.org@example.com/image").is_none());
         assert!(approved_image_url("http://images.metahub.space/image").is_none());

@@ -70,7 +70,7 @@ export function customCoverPicker(onChange) {
     el("summary", {}, "Add your own cover"),
     el("p", { class: "muted" }, "Choose a PNG, JPEG or WebP up to 10 MB. Covers are saved on this device."),
     el("form", { onsubmit: (event) => event.preventDefault() },
-      labeled("Song or album", target), labeled("Cover image", file), remove),
+      labeled("Used for", target), labeled("Cover image", file), remove),
     status);
 
   async function accessStore(mode, action) {
@@ -117,8 +117,8 @@ export function customCoverPicker(onChange) {
     updateControls();
   }
 
-  async function saveCover(key, selectedFile) {
-    let url;
+  async function saveCover(key, selectedFile, chosenUrl = null) {
+    let url = chosenUrl;
     try {
       if (selectedFile) url = await importCover(selectedFile);
     } catch (error) {
@@ -131,6 +131,7 @@ export function customCoverPicker(onChange) {
       images.set(key, image);
       if (target.value === key) status.textContent = image ? "Custom cover saved." : "Custom cover removed.";
       onChange();
+      return true;
     } catch {
       status.textContent = "The cover could not be saved to this device.";
     }
@@ -144,5 +145,16 @@ export function customCoverPicker(onChange) {
     updateControls();
   }
 
-  return { panel, images, setTargets, ready: () => Promise.all([...pending.values(), change]) };
+  // Keep a picture the user picked from a list, or remove it with null.
+  async function choose(key, url) {
+    await change;
+    change = saveCover(key, null, url);
+    updateControls();
+    const saved = await change;
+    change = null;
+    updateControls();
+    return saved === true;
+  }
+
+  return { panel, images, setTargets, choose, ready: () => Promise.all([...pending.values(), change]) };
 }

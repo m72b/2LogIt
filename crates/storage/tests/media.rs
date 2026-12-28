@@ -130,6 +130,48 @@ fn daily(db: &Db, from: i64, to: i64, types: &[MediaType]) -> twologit_core::que
 }
 
 #[test]
+fn spans_name_the_show_of_an_episode() {
+    let mut db = Db::new();
+    let app = "mpc-be64.exe";
+    let file = [
+        (MetaKey::MediaLengthMs, 1_500_000),
+        (MetaKey::EpisodeNumber, 1),
+        (MetaKey::EpisodeEndNumber, 2),
+    ];
+    db.play(
+        "windows.media",
+        &episode(1),
+        D0,
+        Some(D0 + M),
+        0,
+        app,
+        &file,
+    );
+    db.play(
+        "windows.media",
+        &track("Song"),
+        D0 + H,
+        Some(D0 + H + M),
+        0,
+        app,
+        &[],
+    );
+    let show_id = db.id("tv_show", "test show");
+    let records = queries::list_spans(db.db.connection(), &SpanQuery::default()).unwrap();
+    assert_eq!(records.items.len(), 2);
+    for span in &records.items {
+        let expected = if span.effective_subject_kind == SubjectKind::TvEpisode {
+            (Some("Test Show"), Some(show_id))
+        } else {
+            (None, None)
+        };
+        assert_eq!((span.show_name.as_deref(), span.show_subject_id), expected);
+        let expected = expected.1.map(|_| (1_500_000, 2)).unzip();
+        assert_eq!((span.episode_length_ms, span.episode_count), expected);
+    }
+}
+
+#[test]
 fn episodes_group_by_show_and_sources_merge() {
     let mut db = Db::new();
     let ep1 = episode(1);

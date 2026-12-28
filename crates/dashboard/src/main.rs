@@ -817,6 +817,8 @@ fn main() {
             artwork::calendar_album_cover,
             artwork::calendar_musicbrainz_releases,
             artwork::calendar_highlight_art,
+            artwork::calendar_artist_photos,
+            artwork::calendar_artist_choices,
             file_dialog::save_calendar_png,
             artwork::game_lobby_cover,
             artwork::running_app_icon,

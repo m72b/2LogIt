@@ -218,7 +218,7 @@ export function overview(container) {
         el("section", { class: "surface-card mini-heatmap-card" }, el("div", { class: "section-heading" }, el("div", {}, el("h2", {}, "Weekly heatmap")), el("button", { type: "button", class: "text-button", onclick: () => document.querySelector('[data-view="calendar"]').click() }, "Open calendar →")), weeklyHeatmap(weekDate, groups), el("div", { class: "heatmap-legend" }, "Less", ...[1, 2, 3, 4].map((level) => el("span", { class: `heatmap-cell heat-${level}` })), "More")),
         el("section", { class: "surface-card recent-card" },
           el("label", {}, artworkToggle, " Look up online artwork"),
-          el("p", { id: "overview-artwork-disclosure", class: "muted" }, "This sends app, website, artist, game, movie and show names to Wikidata, and artist, track, movie and show names to Apple. Artwork downloads send image identifiers to Wikimedia, Apple, Steam or MetaHub. These services receive your IP address."),
+          el("p", { id: "overview-artwork-disclosure", class: "muted" }, "This sends app, website, artist, game, movie and show names to Wikidata, artist names to Deezer and Wikipedia, and artist, track, movie and show names to Apple. Artwork downloads send image identifiers to Wikimedia, Deezer, Apple, Steam or MetaHub. These services receive your IP address."),
         ),
         wall,
         el("details", { class: "surface-card recent-card" }, el("summary", {}, "Recent activity", el("small", { class: "muted" }, `${recent.length} recently active`)), activityList(recent, "Your recent activity will appear here.")),
