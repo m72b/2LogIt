@@ -1,7 +1,7 @@
 //! User edits: span corrections (stored beside the original, with history),
 //! exclusion, tags and categories.
 //!
-//! These are not reachable over IPC in Feature 2. They must run on the
+//! Most user edits reach these through [`crate::history`]. They run on the
 //! writer's connection (e.g. via [`crate::WriterHandle::exec`]) so the
 //! single-writer rule holds.
 
@@ -325,7 +325,7 @@ pub fn tag_subject(conn: &Connection, subject_id: i64, tag_id: i64) -> Result<()
     Ok(())
 }
 
-fn check_name(what: &'static str, s: &str, max: usize) -> Result<()> {
+pub(crate) fn check_name(what: &'static str, s: &str, max: usize) -> Result<()> {
     let s_trim = s.trim();
     if s_trim.is_empty() || s.chars().count() > max || s.chars().any(char::is_control) {
         return Err(ValidationError::new(

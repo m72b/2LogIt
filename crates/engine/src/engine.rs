@@ -8,15 +8,16 @@ use std::path::PathBuf;
 
 use tokio::sync::oneshot;
 use twologit_core::config::{MediaConfig, StremioConfig};
-use twologit_core::query::{MediaSettings, Settings, StremioSettings};
+use twologit_core::query::{HistoryEdit, HistoryResult, MediaSettings, Settings, StremioSettings};
 use twologit_core::{
     AppPaths, Config, EndReason, GameSource, GamesConfig, ProviderContext, ProviderRegistry,
-    SharedSink, SubjectKind, TrackingConfig,
+    SharedSink, SubjectKind, TrackingConfig, UtcMillis,
 };
 use twologit_ipc::{
     Command, DataQuery, EngineApi, EngineStatus, ErrorCode, IpcError, IpcListener, IpcServer,
     QueryFuture, Response, ServerTimeouts,
 };
+use twologit_storage::history;
 use twologit_storage::{
     Clock, Database, Error as StorageError, WriterClient, WriterConfig, WriterHandle, WriterStats,
     edits, file_imports, games as store, queries,
@@ -175,6 +176,7 @@ impl EngineApi for EngineService {
                 subject_id,
                 excluded,
             } => self.set_subject_excluded(subject_id, excluded),
+            Command::EditHistory(edit) => self.edit_history(edit),
             Command::GetSettings => {
                 let settings = self.settings();
                 Box::pin(async move { Response::Settings(settings) })
@@ -342,6 +344,36 @@ impl EngineService {
         })
     }
 
+    /// Runs on the writer connection, one transaction per edit.
+    fn edit_history(&self, edit: HistoryEdit) -> QueryFuture {
+        let (tx, rx) = oneshot::channel();
+        let now = self.clock.now_ms();
+        let queued = self.writer.exec(move |conn| {
+            let result = history::apply(conn, &edit, now, crate::clock::tz_offset_at);
+            let _ = tx.send(result);
+        });
+        Box::pin(async move {
+            if queued.is_err() {
+                return unavailable();
+            }
+            match rx.await {
+                Ok(Ok(HistoryResult::Span(detail))) => Response::Span(detail),
+                Ok(Ok(HistoryResult::Subject(subject))) => Response::Subject(subject),
+                Ok(Ok(HistoryResult::Categories(items))) => Response::Categories { items },
+                Ok(Err(StorageError::NotFound(m))) => Response::error(ErrorCode::NotFound, m),
+                Ok(Err(StorageError::Conflict(m))) => Response::error(ErrorCode::Conflict, m),
+                Ok(Err(StorageError::Invalid(v))) => {
+                    Response::error(ErrorCode::BadRequest, v.to_string())
+                }
+                Ok(Err(e)) => {
+                    tracing::error!(error = %e, "could not apply a history edit");
+                    Response::error(ErrorCode::Internal, "the change failed; see the engine log")
+                }
+                Err(_) => unavailable(),
+            }
+        })
+    }
+
     /// Validate, then hand the change to the settings writer (persist to
     /// config.toml atomically, then apply live).
     fn set_settings(&self, change: SettingsChange) -> QueryFuture {
@@ -497,6 +529,7 @@ fn apply_settings(live: &LiveSettings, change: SettingsChange) -> Response {
         }
     }
 }
+
 fn unavailable() -> Response {
     Response::error(
         ErrorCode::Unavailable,
@@ -516,11 +549,75 @@ struct SystemEvents {
     /// report them twice (WM_POWERBROADCAST plus the suspend/resume
     /// registration, RESUMEAUTOMATIC plus RESUMESUSPEND).
     suspended: AtomicBool,
+    /// A sleep Windows did report since the last [`Self::check_sleep`].
+    reported_sleep: AtomicBool,
+    /// Wall clock and total sleep time at the last [`Self::check_sleep`].
+    last_check: Mutex<(UtcMillis, u64)>,
+}
+
+/// How often the engine looks for a sleep Windows did not report.
+const SLEEP_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// Shorter gaps are not worth interrupting spans for.
+const MIN_MISSED_SLEEP_MS: u64 = 60_000;
+
+impl SystemEvents {
+    /// Windows does not always announce a sleep (critical battery, some
+    /// standby transitions). `slept_ms` is the total time this PC has slept
+    /// since it started; if it grew without a notification, end the open
+    /// spans where the engine was last awake and start again now, so sleep
+    /// never counts as activity.
+    fn check_sleep(&self, slept_ms: u64) {
+        let now = self.clock.now_ms();
+        let (awake_until, slept_before) = {
+            let mut last = self.last_check.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *last, (now, slept_ms))
+        };
+        // `suspended` first: a resume sets `reported_sleep` before it clears
+        // `suspended`, so a resume at this very moment is always noticed.
+        let suspended = self.suspended.load(Ordering::SeqCst);
+        let reported = self.reported_sleep.swap(false, Ordering::SeqCst);
+        if slept_ms.saturating_sub(slept_before) < MIN_MISSED_SLEEP_MS {
+            return;
+        }
+        if suspended {
+            // Awake again, but the resume was not announced (yet).
+            self.handle(SystemEvent::Resume, now);
+        } else if !reported {
+            tracing::warn!("the PC slept without a notification; ending spans before the sleep");
+            self.handle(SystemEvent::Suspend, awake_until.min(now));
+            self.handle(SystemEvent::Resume, now);
+        }
+    }
+}
+
+/// Run [`SystemEvents::check_sleep`] until the engine is gone.
+fn watch_for_missed_sleep(events: &Arc<SystemEvents>) {
+    let events = Arc::downgrade(events);
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(SLEEP_CHECK_INTERVAL);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            timer.tick().await;
+            let Some(events) = events.upgrade() else {
+                return;
+            };
+            // Ending spans waits for the writer: not on a runtime thread.
+            let _ = tokio::task::spawn_blocking(move || {
+                events.check_sleep(crate::clock::slept_ms());
+            })
+            .await;
+        }
+    });
 }
 
 impl SystemEventHandler for SystemEvents {
     fn on_system_event(&self, event: SystemEvent) {
-        let now = self.clock.now_ms();
+        self.handle(event, self.clock.now_ms());
+    }
+}
+
+impl SystemEvents {
+    fn handle(&self, event: SystemEvent, now: UtcMillis) {
         match event {
             SystemEvent::Suspend => {
                 if self.suspended.swap(true, Ordering::SeqCst) {
@@ -556,6 +653,9 @@ impl SystemEventHandler for SystemEvents {
                 }
             }
             SystemEvent::Resume => {
+                if self.suspended.load(Ordering::SeqCst) {
+                    self.reported_sleep.store(true, Ordering::SeqCst);
+                }
                 if !self.suspended.swap(false, Ordering::SeqCst) {
                     tracing::debug!("resume notification without a suspend ignored");
                     return;
@@ -851,6 +951,7 @@ impl Engine {
         let running = providers.start_all(&ctx);
         tracing::info!(registered = providers.len(), running, "providers started");
 
+        let started_at = (clock.now_ms(), crate::clock::slept_ms());
         let system_events = Arc::new(SystemEvents {
             apps,
             media,
@@ -859,7 +960,10 @@ impl Engine {
             writer: writer.client(),
             clock,
             suspended: AtomicBool::new(false),
+            reported_sleep: AtomicBool::new(false),
+            last_check: Mutex::new(started_at),
         });
+        watch_for_missed_sleep(&system_events);
         Ok(Self {
             server,
             providers,
@@ -1030,4 +1134,80 @@ fn bind_pipe(pipe_name: &str) -> Result<IpcListener> {
         }
         e.into()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sleep Windows did not announce ends the open spans where the engine
+    /// was last awake; an announced one is not handled twice.
+    #[test]
+    fn missed_sleep_is_not_counted() {
+        use std::sync::atomic::AtomicI64;
+        use twologit_core::query::HistoryEdit;
+
+        struct TestClock(AtomicI64);
+        impl Clock for TestClock {
+            fn now_ms(&self) -> UtcMillis {
+                self.0.load(Ordering::SeqCst)
+            }
+            fn tz_offset_min(&self) -> i16 {
+                0
+            }
+        }
+        const MIN: i64 = 60_000;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::open(&tmp.path().join("t.db")).unwrap();
+        let clock = Arc::new(TestClock(AtomicI64::new(100 * MIN)));
+        let writer = WriterHandle::start(db, clock.clone(), WriterConfig::default()).unwrap();
+        let events = SystemEvents {
+            apps: None,
+            media: None,
+            servers: None,
+            music: None,
+            writer: writer.client(),
+            clock: clock.clone(),
+            suspended: AtomicBool::new(false),
+            reported_sleep: AtomicBool::new(false),
+            last_check: Mutex::new((100 * MIN, 0)),
+        };
+        let start = |name: &str, at: i64| {
+            let edit = HistoryEdit::StartTimer { name: name.into() };
+            writer
+                .exec_blocking(move |c| history::apply(c, &edit, at, |_| 0).map(|_| ()))
+                .unwrap();
+        };
+        let ends = || {
+            writer
+                .exec_blocking(|c| {
+                    let mut stmt =
+                        c.prepare("SELECT end_utc_ms FROM activity_spans ORDER BY id")?;
+                    let rows = stmt.query_map([], |r| r.get::<_, Option<i64>>(0))?;
+                    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+                })
+                .unwrap()
+        };
+        start("a", 100 * MIN);
+        // Awake: a changed wall clock alone is no sleep.
+        clock.0.store(130 * MIN, Ordering::SeqCst);
+        events.check_sleep(0);
+        assert_eq!(ends(), [None]);
+        // Eight hours asleep, unannounced.
+        clock.0.store(610 * MIN, Ordering::SeqCst);
+        events.check_sleep(480 * 60_000);
+        assert_eq!(ends(), [Some(130 * MIN)]);
+        // An announced sleep: only the spans open at its start end, and the
+        // one started after waking up goes on.
+        start("b", 611 * MIN);
+        clock.0.store(620 * MIN, Ordering::SeqCst);
+        events.on_system_event(SystemEvent::Suspend);
+        clock.0.store(700 * MIN, Ordering::SeqCst);
+        events.on_system_event(SystemEvent::Resume);
+        start("c", 700 * MIN);
+        clock.0.store(701 * MIN, Ordering::SeqCst);
+        events.check_sleep(560 * 60_000);
+        assert_eq!(ends(), [Some(130 * MIN), Some(620 * MIN), None]);
+        writer.shutdown();
+    }
 }

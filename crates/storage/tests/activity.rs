@@ -1202,7 +1202,8 @@ fn reports_use_foreground_time_and_uncapped_period_totals() {
     };
     let totals = report(&summary);
     assert_eq!(totals.rows.len(), 1);
-    assert_eq!(totals.rows[0].total_ms, HOUR + 501_000);
+    // All 501 short apps overlap the ranked one: that hour counts once.
+    assert_eq!(totals.rows[0].total_ms, HOUR);
     let previous = report(&TotalsQuery {
         from_ms: 0,
         to_ms: DAY,

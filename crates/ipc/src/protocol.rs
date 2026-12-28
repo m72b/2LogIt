@@ -291,6 +291,16 @@
 //!     fits). `source: "spotify"` covers live only in engine memory (at most
 //!     24 and 4 MiB, 24 h, gone when the engine stops) and have
 //!     `exportable: false`: show them, never export or save them.
+//! * 11: the user's own changes to the history (Features 4 and 11). `SpanQuery`
+//!   gained `search`, `shown_only` and `active_only`. One engine command,
+//!   `{"type":"edit_history","action":..}` with the actions of
+//!   `HistoryEdit`: `set_times`, `restore_times` and `set_hidden` (one
+//!   finished entry), `rename` and `set_category` (one item),
+//!   `save_category` and `delete_category`, `add_entry`, `start_timer` and
+//!   `stop_timer` (own activities: `custom` spans of source `manual`).
+//!   Answer: `span`, `subject` or `categories`, after the change. Errors:
+//!   `not_found`, `bad_request` (times, names) and `conflict` (entry still
+//!   running, timer already running, category name taken or built in).
 
 use serde::{Deserialize, Serialize};
 use twologit_core::GameSource;
@@ -304,16 +314,16 @@ use twologit_core::query::{
     SpanQuery, SpanRecord, StremioSettings, StremioStatus, SubjectQuery, SubjectRecord, Totals,
     TotalsQuery,
 };
+use twologit_core::query::{HistoryEdit, SongCovers, SongCoversQuery};
 use twologit_core::query::{
     MusicServiceKind, MusicServiceRecord, MusicServiceTest, SpotifySignIn, SpotifySignInStatus,
 };
-use twologit_core::query::{SongCovers, SongCoversQuery};
 use twologit_core::query::{TraktSignIn, TraktSignInStatus, TraktStatus};
 use twologit_core::secret::SecretString;
 
 /// Bump on any incompatible change to the messages below or to the records
 /// in `twologit_core::query`.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -357,6 +367,9 @@ pub enum Request {
         subject_id: i64,
         excluded: bool,
     },
+    /// A user edit (protocol 11). -> [`Response::Span`],
+    /// [`Response::Subject`] or [`Response::Categories`].
+    EditHistory(HistoryEdit),
     /// -> [`Response::Settings`]
     GetSettings,
     /// Change the idle threshold (seconds). -> [`Response::Settings`], or
@@ -737,6 +750,7 @@ pub enum Command {
         subject_id: i64,
         excluded: bool,
     },
+    EditHistory(HistoryEdit),
     GetSettings,
     SetSettings {
         idle_threshold_secs: u32,
@@ -783,6 +797,7 @@ impl Command {
                 subject_id: *subject_id,
                 excluded: *excluded,
             },
+            Request::EditHistory(edit) => Command::EditHistory(edit.clone()),
             Request::GetSettings => Command::GetSettings,
             Request::SetSettings {
                 idle_threshold_secs,
@@ -1023,6 +1038,7 @@ impl DataQuery {
             | Request::GetStatus
             | Request::Shutdown
             | Request::SetSubjectExcluded { .. }
+            | Request::EditHistory(_)
             | Request::GetSettings
             | Request::SetSettings { .. }
             | Request::AnswerGameCandidate { .. }
@@ -1658,7 +1674,28 @@ mod tests {
                 .unwrap()
                 .starts_with(r#"{"type":"music_service_test""#)
         );
-        assert_eq!(PROTOCOL_VERSION, 10);
+        assert_eq!(PROTOCOL_VERSION, 11);
+    }
+
+    #[test]
+    fn history_edit_wire_forms() {
+        let r: Request = serde_json::from_str(
+            r#"{"type":"edit_history","action":"set_hidden","span_id":7,"hidden":true}"#,
+        )
+        .unwrap();
+        let edit = HistoryEdit::SetHidden {
+            span_id: 7,
+            hidden: true,
+        };
+        assert_eq!(Command::from_request(&r), Some(Command::EditHistory(edit)));
+        assert_eq!(DataQuery::from_request(&r), None);
+        for bad in [
+            r#"{"type":"edit_history"}"#,
+            r#"{"type":"edit_history","action":"erase","span_id":7}"#,
+            r#"{"type":"edit_history","action":"set_hidden","span_id":7}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

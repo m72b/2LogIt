@@ -13,7 +13,7 @@ use autostart::{Autostart, AutostartError, Info as AutostartInfo, Keys};
 use engine_proc::{ProcError, StartResult};
 use serde::Serialize;
 use twologit_ipc::model::SongCover;
-use twologit_ipc::model::{ActivityDailyQuery, ReportTotals};
+use twologit_ipc::model::{ActivityDailyQuery, HistoryEdit, HistoryResult, ReportTotals};
 use twologit_ipc::model::{
     CandidateAnswer, CategoryRecord, DbInfo, DeviceRecord, GameCandidateRecord, GameLobbyStatus,
     GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, MediaDaily,
@@ -143,6 +143,14 @@ async fn activity_daily(query: ActivityDailyQuery) -> CmdResult<Vec<i64>> {
 async fn set_subject_excluded(subject_id: i64, excluded: bool) -> CmdResult<SubjectRecord> {
     let mut client = Client::connect_current_user().await?;
     Ok(client.set_subject_excluded(subject_id, excluded).await?)
+}
+
+/// Corrections, hidden entries, names, categories and the user's own
+/// activities; the engine validates every edit.
+#[tauri::command]
+async fn edit_history(edit: HistoryEdit) -> CmdResult<HistoryResult> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.edit_history(edit).await?)
 }
 
 #[tauri::command]
@@ -839,6 +847,7 @@ fn main() {
             report_totals,
             activity_daily,
             set_subject_excluded,
+            edit_history,
             get_settings,
             set_settings,
             list_game_candidates,

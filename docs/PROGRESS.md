@@ -112,6 +112,17 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### History, own activities, session accuracy, reliability (2026-12-28, 0.4.0)
+
+* **Totals (10):** overlapping time counts once per item, and once per kind across all items, except background runtime and open tabs, which stay a sum (`queries::merged_totals`).
+* **History page (11):** entries by day with period, type and search; corrected times with "Restore recorded times", names, categories, hide and show again. Recorded values are never overwritten. An entry the user hid is not shown again by a later sync. Entries of one item with a break of at most 15 minutes are one row that opens to the single entries (display only; within one page of 100 entries).
+* **Own activities (4):** timer or past entry (at most 24 h, not in the future), source `manual`, kind `custom`. Categories can be added, renamed and deleted; built-in ones only renamed. Names must not be web addresses or paths.
+* **IPC protocol 11:** `edit_history` (`HistoryEdit`); `SpanQuery` gained `search`, `shown_only`, `active_only`. No migration. Engine and dashboard must be updated together.
+* **Missed sleep (12):** every 30 s the engine compares the PC's total sleep time; a sleep of a minute or more that Windows did not announce ends open spans where the engine was last awake. Limits: up to 30 s before such a sleep are lost, and Modern Standby may not count as sleep.
+* **Copy before updates (12):** `2logit.db.before-update` is written before a schema change, without sign-ins and pictures, and deleted after 14 days. To go back: stop the engine, install the older version, replace `2logit.db` with the copy (remove `2logit.db-wal` and `-shm`), and sign in to the services again.
+* An independent review found no loss or corruption of history. Fixed from it: private data in the copy, addresses in names, a sleep race, lost typing and a stale panel in History.
+* Not checked live: a real unannounced sleep, and the grouped rows in the real app window (checked in a hidden browser with sample data). The owner tried the rest of 0.4.0 in the installed app.
+
 ### App icon (2026-12-28)
 
 * `crates/dashboard/ui/icon.svg` is the master: "2L" in Roboto Bold outlines with one yellow-orange-red gradient on a transparent background. `icons/icon.ico` (16 to 256 px) and `icons/icon.png` are rendered from it. The sidebar uses the SVG. Every Calendar export shows `wordmark.svg`, "2LogIt" in the same font and gradient.
@@ -328,6 +339,14 @@ Calendar PNG export (2026-11-29):
 * Clippy and the workspace suite passed with 446 tests and 7 ignored. A Chromium fixture verified all three periods, compilation grouping, exclusions, cover lookup consent, and a valid 1080 px PNG payload. The native save dialog still needs a manual check.
 
 ## Performance measurements
+
+0.4.0, release build, 2026-12-28. Tests `load` (storage) and `idle` (engine), both ignored by default:
+
+| Metric | Result |
+| --- | --- |
+| History page query, 300,000 entries (100 MiB), all time / 7 days / search | 258 / 97 / 117 ms (before the fix: 1161 / 986 / 983 ms) |
+| Report totals, 300,000 entries, 30 days / all time | 100 / 306 ms |
+| Engine with all trackers, 60 s | 0 ms CPU, 25.2 MB working set, 3.9 MB private |
 
 Feature 1, release build, Windows 11, 16 logical cores, engine idle with no providers (2026-11-22):
 

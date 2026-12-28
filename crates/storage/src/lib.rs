@@ -12,6 +12,7 @@ mod error;
 pub mod file_imports;
 pub mod game_queries;
 pub mod games;
+pub mod history;
 pub mod imports;
 pub mod media_queries;
 pub mod media_servers;

@@ -44,19 +44,3 @@ export function sources(container) {
     "Sources appear when a tracking provider or importer registers (tracking starts in a later feature).",
   );
 }
-
-export function categories(container) {
-  listView(
-    container,
-    "Categories",
-    api.categories,
-    [
-      { label: "Name", render: (c) => c.name },
-      { label: "Key", class: "mono", render: (c) => c.key || "" },
-      { label: "", render: (c) => (c.builtin ? badge("built-in") : badge("custom", "info")) },
-      { label: "Parent ID", class: "num", render: (c) => (c.parent_id === null ? "" : c.parent_id) },
-      { label: "ID", class: "num", render: (c) => c.id },
-    ],
-    "No categories defined.",
-  );
-}

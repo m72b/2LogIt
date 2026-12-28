@@ -18,6 +18,7 @@
     "allow-report-totals",
     "allow-activity-daily",
     "allow-set-subject-excluded",
+    "allow-edit-history",
     "allow-get-settings",
     "allow-set-settings",
     "allow-initial-view",

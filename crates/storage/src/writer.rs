@@ -471,6 +471,11 @@ impl Writer {
                         tracing::error!(error = %e, "could not roll back");
                     }
                 }
+                // The job may have opened a span itself (a manual timer);
+                // the checkpoint stops again when nothing is open.
+                if self.next_checkpoint.is_none() {
+                    self.next_checkpoint = Some(Instant::now() + self.config.checkpoint_interval);
+                }
             }
             Msg::Shutdown => {}
         }
@@ -565,9 +570,8 @@ impl Writer {
     }
 
     fn update_checkpoint_schedule(&mut self) {
-        if self.open.is_empty() {
-            self.next_checkpoint = None;
-        } else if self.next_checkpoint.is_none() {
+        // `checkpoint` ends the schedule once nothing is open any more.
+        if !self.open.is_empty() && self.next_checkpoint.is_none() {
             self.next_checkpoint = Some(Instant::now() + self.config.checkpoint_interval);
         }
     }
@@ -580,12 +584,10 @@ impl Writer {
             self.next_checkpoint = Some(Instant::now() + self.config.checkpoint_interval);
             return;
         }
-        if self.open.is_empty() {
-            self.next_checkpoint = None;
-            return;
-        }
         let now = self.clock.now_ms();
+        self.next_checkpoint = None;
         match spans::checkpoint_open(self.db.connection_mut(), &self.local_device, now) {
+            Ok(0) => return,
             Ok(n) => {
                 add(&self.counters.checkpoints, 1);
                 tracing::trace!(spans = n, "checkpointed open spans");

@@ -26,6 +26,9 @@ export const api = {
   reportTotals: (query) => invoke("report_totals", { query }),
   activityDaily: (query) => invoke("activity_daily", { query }),
   setSubjectExcluded: (subjectId, excluded) => invoke("set_subject_excluded", { subjectId, excluded }),
+  // The user's changes to the history (protocol 11), e.g. {action: "set_hidden",
+  // span_id, hidden}. Resolves to the changed entry, item or category list.
+  editHistory: (edit) => invoke("edit_history", { edit }),
   getSettings: () => invoke("get_settings"),
   setSettings: (idleThresholdSecs) => invoke("set_settings", { idleThresholdSecs }),
   initialView: () => invoke("initial_view"),
@@ -167,7 +170,7 @@ export function describeError(err) {
     case "not_found":
       return { title: "Not found", text: message };
     case "conflict":
-      return { title: "Already answered", text: "This was already changed or answered elsewhere. The list has been refreshed. " + message };
+      return { title: "Not changed", text: message };
     case "dialog_error":
       return { title: "Could not open the file dialog", text: message };
     case "bad_request":

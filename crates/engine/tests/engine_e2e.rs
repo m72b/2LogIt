@@ -367,3 +367,57 @@ async fn suspend_closes_spans_once_per_sleep() {
     drop(handler);
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn history_edits_over_ipc() {
+    use twologit_ipc::model::{HistoryEdit, HistoryResult};
+    let tmp = tempfile::tempdir().unwrap();
+    let pipe_name = format!(r"\\.\pipe\2LogIt.test.history.{}", std::process::id());
+    let engine = Engine::start(EngineOptions {
+        paths: AppPaths::under_root(tmp.path()),
+        pipe_name: pipe_name.clone(),
+        settings: EngineSettings::without_tracking(),
+    })
+    .expect("engine starts");
+    let mut client = Client::connect(&pipe_name).await.unwrap();
+    let start = HistoryEdit::StartTimer {
+        name: "Reading".into(),
+    };
+    let HistoryResult::Span(timer) = client.edit_history(start.clone()).await.unwrap() else {
+        panic!("a span is expected");
+    };
+    let code = |r: Result<HistoryResult, IpcError>| match r {
+        Err(IpcError::Remote { code, .. }) => code,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(code(client.edit_history(start).await), ErrorCode::Conflict);
+    let span_id = timer.span.id;
+    client
+        .edit_history(HistoryEdit::StopTimer { span_id })
+        .await
+        .unwrap();
+    let hide = HistoryEdit::SetHidden {
+        span_id,
+        hidden: true,
+    };
+    client.edit_history(hide).await.unwrap();
+    let query = SpanQuery {
+        search: Some("read".into()),
+        ..SpanQuery::default()
+    };
+    assert_eq!(client.spans(&query).await.unwrap().total, 1);
+    let shown = SpanQuery {
+        shown_only: true,
+        ..query
+    };
+    assert_eq!(client.spans(&shown).await.unwrap().total, 0);
+    let gone = HistoryEdit::RestoreTimes { span_id: 999 };
+    assert_eq!(code(client.edit_history(gone).await), ErrorCode::NotFound);
+    let empty = HistoryEdit::StartTimer { name: " ".into() };
+    assert_eq!(
+        code(client.edit_history(empty).await),
+        ErrorCode::BadRequest
+    );
+    drop(client);
+    engine.shutdown().await;
+}

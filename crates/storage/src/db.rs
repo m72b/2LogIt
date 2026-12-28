@@ -42,6 +42,7 @@ impl Database {
         }
         let mut conn = Connection::open(path)?;
         configure(&conn)?;
+        back_up_before_update(&conn, path);
         let schema_version = migrations::migrate(&mut conn)?;
         let meta = AppMeta::new(&conn);
         meta.initialise()?;
@@ -81,6 +82,78 @@ impl Database {
     /// Escape hatch for repositories added by later features and for tests.
     pub fn connection(&self) -> &Connection {
         &self.conn
+    }
+}
+
+/// File name suffix of the copy made before an update changes the schema.
+pub const UPDATE_BACKUP_SUFFIX: &str = ".before-update";
+/// How long that copy is kept.
+const UPDATE_BACKUP_DAYS: u64 = 14;
+/// Tables with (encrypted) sign-ins or pictures.
+const PRIVATE_TABLES: [&str; 5] = [
+    "media_server_secrets",
+    "music_service_secrets",
+    "trakt_account",
+    "song_covers",
+    "generic_cover_images",
+];
+
+/// Empty [`PRIVATE_TABLES`] in the copy at `path`, leaving no bytes behind.
+fn remove_private_rows(path: &Path) -> rusqlite::Result<()> {
+    let copy = Connection::open(path)?;
+    copy.pragma_update(None, "foreign_keys", "OFF")?;
+    for table in PRIVATE_TABLES {
+        if copy.table_exists(None, table)? {
+            copy.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+    }
+    copy.execute_batch("VACUUM")?;
+    copy.close().map_err(|(_, e)| e)
+}
+
+/// Keep a copy of an existing database before a newer build migrates it, next
+/// to the original (`2logit.db.before-update`; one copy, the latest). A failed
+/// copy (e.g. disk full) is logged and does not stop the update: every
+/// migration is a transaction of its own. Sign-ins and pictures are left out,
+/// and the copy is deleted after [`UPDATE_BACKUP_DAYS`], so nothing the user
+/// removes later lives on in it.
+fn back_up_before_update(conn: &Connection, path: &Path) {
+    let with_suffix = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let target = with_suffix(UPDATE_BACKUP_SUFFIX);
+    match migrations::current_version(conn) {
+        Ok(v) if v > 0 && v < migrations::latest_version() => {}
+        _ => {
+            let age = std::fs::metadata(&target)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|a| a.as_secs() > UPDATE_BACKUP_DAYS * 86_400) {
+                if let Err(e) = std::fs::remove_file(&target) {
+                    tracing::warn!(error = %e, "could not delete the old database copy");
+                }
+            }
+            return;
+        }
+    }
+    // Written under another name first, so a failure never costs the
+    // previous copy.
+    let partial = with_suffix(".before-update.tmp");
+    let _ = std::fs::remove_file(&partial);
+    let copied = conn
+        .execute("VACUUM INTO ?1", [partial.to_string_lossy()])
+        .and_then(|_| remove_private_rows(&partial))
+        .map_err(|e| e.to_string())
+        .and_then(|()| std::fs::rename(&partial, &target).map_err(|e| e.to_string()));
+    match copied {
+        Ok(()) => tracing::info!("kept a copy of the database before updating it"),
+        Err(e) => {
+            let _ = std::fs::remove_file(&partial);
+            tracing::warn!(error = %e, "could not copy the database before updating it");
+        }
     }
 }
 
@@ -229,6 +302,50 @@ mod tests {
             assert_eq!(db.app_meta().device_id().unwrap(), id);
             assert_eq!(db.app_meta().created_at().unwrap(), created);
         }
+    }
+
+    #[test]
+    fn an_update_keeps_a_copy_of_the_old_database() {
+        let (_t, path) = db_path();
+        let backup = PathBuf::from(format!("{}{UPDATE_BACKUP_SUFFIX}", path.display()));
+        drop(Database::open(&path).unwrap());
+        drop(Database::open(&path).unwrap());
+        assert!(!backup.exists(), "nothing to update, no copy");
+
+        // An older database with data in it.
+        std::fs::remove_file(&path).unwrap();
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            migrations::migrate_with(&mut conn, &MIGRATIONS[..7]).unwrap();
+            AppMeta::new(&conn).set("k", "old").unwrap();
+            conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            conn.execute(
+                "INSERT INTO media_server_secrets SELECT * FROM (SELECT 1, CAST(?1 AS BLOB), 1)",
+                ["secret-marker-0123456789"],
+            )
+            .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version(), latest_version());
+        assert_eq!(db.app_meta().get("k").unwrap().as_deref(), Some("old"));
+        let copy = Connection::open(&backup).unwrap();
+        assert_eq!(migrations::current_version(&copy).unwrap(), 7);
+        let bytes = std::fs::read(&backup).unwrap();
+        assert!(!bytes.windows(13).any(|w| w == b"secret-marker"));
+        assert_eq!(
+            AppMeta::new(&copy).get("k").unwrap().as_deref(),
+            Some("old")
+        );
+        drop((db, copy));
+        // Kept for a while, then deleted.
+        drop(Database::open(&path).unwrap());
+        assert!(backup.exists());
+        let old = std::time::SystemTime::now() - Duration::from_secs(15 * 86_400);
+        let file = std::fs::File::options().write(true).open(&backup).unwrap();
+        file.set_modified(old).unwrap();
+        drop(file);
+        drop(Database::open(&path).unwrap());
+        assert!(!backup.exists());
     }
 
     #[test]

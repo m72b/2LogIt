@@ -178,6 +178,15 @@ pub struct SpanQuery {
     pub to_ms: Option<UtcMillis>,
     #[serde(default)]
     pub status: Option<SpanStatus>,
+    /// Part of the name of the item, its show or its artist.
+    #[serde(default)]
+    pub search: Option<String>,
+    /// Leave out hidden entries, excluded items and merged spans.
+    #[serde(default)]
+    pub shown_only: bool,
+    /// Leave out background time (`app_running`, `web_open`).
+    #[serde(default)]
+    pub active_only: bool,
     #[serde(default = "default_limit")]
     pub limit: u32,
     #[serde(default)]
@@ -191,6 +200,9 @@ impl Default for SpanQuery {
             subject_id: None,
             source_id: None,
             device_id: None,
+            search: None,
+            shown_only: false,
+            active_only: false,
             from_ms: None,
             to_ms: None,
             status: None,
@@ -302,6 +314,73 @@ pub struct SpanDetail {
     pub history: Vec<CorrectionHistoryRecord>,
     pub history_total: u64,
     pub tags: Vec<TagRecord>,
+}
+
+// ---------------------------------------------------------------- user edits
+
+/// A change the user makes to the history (protocol 11). Observed data is
+/// kept: corrections are stored beside it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HistoryEdit {
+    /// Correct the start and end of a finished entry.
+    SetTimes {
+        span_id: i64,
+        start_ms: UtcMillis,
+        end_ms: UtcMillis,
+    },
+    /// Go back to the recorded start and end.
+    RestoreTimes {
+        span_id: i64,
+    },
+    /// Hide one finished entry from every view and total, or show it again.
+    SetHidden {
+        span_id: i64,
+        hidden: bool,
+    },
+    /// Name an item; without a name, use the detected one again.
+    Rename {
+        subject_id: i64,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    SetCategory {
+        subject_id: i64,
+        #[serde(default)]
+        category_id: Option<i64>,
+    },
+    /// Create a category, or rename an existing one.
+    SaveCategory {
+        #[serde(default)]
+        category_id: Option<i64>,
+        name: String,
+    },
+    /// Delete a category the user created; its items become uncategorised.
+    DeleteCategory {
+        category_id: i64,
+    },
+    /// Add time for the user's own activity, such as "Reading".
+    AddEntry {
+        name: String,
+        start_ms: UtcMillis,
+        end_ms: UtcMillis,
+    },
+    /// Start timing the user's own activity now.
+    StartTimer {
+        name: String,
+    },
+    StopTimer {
+        span_id: i64,
+    },
+}
+
+/// What a [`HistoryEdit`] changed, after the change.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum HistoryResult {
+    Span(Box<SpanDetail>),
+    Subject(SubjectRecord),
+    Categories(Vec<CategoryRecord>),
 }
 
 // ---------------------------------------------------------------- totals

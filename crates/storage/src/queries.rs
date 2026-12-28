@@ -255,23 +255,26 @@ pub(crate) fn like_pattern(search: &str) -> String {
     p
 }
 
+/// The `LIKE` pattern of a search text; `None` if there is nothing to find.
+fn search_pattern(search: Option<&str>) -> Result<Option<String>> {
+    match search.map(str::trim) {
+        Some(s) if s.chars().count() > MAX_SEARCH_LEN => Err(ValidationError::new(
+            "search",
+            format!("longer than {MAX_SEARCH_LEN} characters"),
+        )
+        .into()),
+        Some("") | None => Ok(None),
+        Some(s) => Ok(Some(like_pattern(s))),
+    }
+}
+
 pub fn list_subjects(conn: &Connection, q: &SubjectQuery) -> Result<Page<SubjectRecord>> {
     snapshot(conn, |c| list_subjects_in(c, q))
 }
 
 fn list_subjects_in(conn: &Connection, q: &SubjectQuery) -> Result<Page<SubjectRecord>> {
     check_limit(q.limit)?;
-    let search = match q.search.as_deref().map(str::trim) {
-        Some(s) if s.chars().count() > MAX_SEARCH_LEN => {
-            return Err(ValidationError::new(
-                "search",
-                format!("longer than {MAX_SEARCH_LEN} characters"),
-            )
-            .into());
-        }
-        Some("") | None => None,
-        Some(s) => Some(like_pattern(s)),
-    };
+    let search = search_pattern(q.search.as_deref())?;
     let kind = q.kind.map(|k| k.as_str());
     let filter = "(?1 IS NULL OR s.kind = ?1)
          AND (?2 OR s.excluded = 0)
@@ -468,7 +471,15 @@ const SPAN_FILTER: &str = "(?1 IS NULL OR e.kind = ?1)
      AND (?4 IS NULL OR e.device_id = ?4)
      AND (?5 IS NULL OR e.end_utc_ms IS NULL OR e.end_utc_ms > ?5)
      AND (?6 IS NULL OR e.start_utc_ms < ?6)
-     AND (?7 IS NULL OR e.status = ?7)";
+     AND (?7 IS NULL OR e.status = ?7)
+     AND (?8 IS NULL OR e.subject_id IN (
+         SELECT s.id FROM subjects AS s LEFT JOIN subjects AS sp ON sp.id = s.parent_subject_id
+         WHERE coalesce(s.user_name, s.detected_name) LIKE ?8 ESCAPE '\\'
+            OR coalesce(sp.user_name, sp.detected_name) LIKE ?8 ESCAPE '\\'))
+     AND (NOT ?9 OR (e.excluded = 0 AND e.status <> 'merged' AND NOT EXISTS (
+         SELECT 1 FROM subjects AS s JOIN subjects AS sp ON sp.id = s.parent_subject_id
+         WHERE s.id = e.subject_id AND sp.excluded = 1)))
+     AND (NOT ?10 OR e.kind NOT IN ('app_running', 'web_open'))";
 
 pub fn list_spans(conn: &Connection, q: &SpanQuery) -> Result<Page<SpanRecord>> {
     snapshot(conn, |c| list_spans_in(c, q))
@@ -483,6 +494,7 @@ fn list_spans_in(conn: &Connection, q: &SpanQuery) -> Result<Page<SpanRecord>> {
     }
     let kind = q.kind.map(|k| k.as_str());
     let status = q.status.map(|s| s.as_str());
+    let search = search_pattern(q.search.as_deref())?;
     let filter = params![
         kind,
         q.subject_id,
@@ -490,17 +502,25 @@ fn list_spans_in(conn: &Connection, q: &SpanQuery) -> Result<Page<SpanRecord>> {
         q.device_id,
         q.from_ms,
         q.to_ms,
-        status
+        status,
+        search,
+        q.shown_only,
+        q.active_only
     ];
     let total: i64 = conn.query_row(
         &format!("SELECT count(*) FROM activity_effective AS e WHERE {SPAN_FILTER}"),
         filter,
         |r| r.get(0),
     )?;
+    // The page is picked first, so names and details are only read for its
+    // rows and not for the whole history. The `+` keeps SQLite from
+    // walking all spans in the order of an index (one random read each,
+    // 13 times slower on 300,000 spans).
     let sql = format!(
         "SELECT {SPAN_COLUMNS} {SPAN_FROM} {MEDIA_PARENT_JOIN} {TRACK_METADATA_JOIN}
-         WHERE {SPAN_FILTER}
-         ORDER BY e.start_utc_ms DESC, e.id DESC LIMIT ?8 OFFSET ?9"
+         WHERE e.id IN (SELECT e.id FROM activity_effective AS e WHERE {SPAN_FILTER}
+                        ORDER BY +e.start_utc_ms DESC, +e.id DESC LIMIT ?11 OFFSET ?12)
+         ORDER BY e.start_utc_ms DESC, e.id DESC"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(
@@ -512,6 +532,9 @@ fn list_spans_in(conn: &Connection, q: &SpanQuery) -> Result<Page<SpanRecord>> {
             q.from_ms,
             q.to_ms,
             status,
+            search,
+            q.shown_only,
+            q.active_only,
             q.limit,
             offset_param(q.offset)?
         ],
@@ -646,8 +669,9 @@ fn check_range(from_ms: UtcMillis, to_ms: UtcMillis) -> Result<()> {
 
 /// Per-kind (or per kind and subject) totals over `[from, to)`, each span
 /// clipped to the range, plus the derived background runtime. Excluded and
-/// merged spans are left out. Kinds are never mixed. Spans with no length
-/// inside the range, and metrics that sum to zero, produce no rows.
+/// merged spans are left out. Kinds are never mixed. Overlapping time is
+/// counted once (see [`merged_totals`]). Spans with no length inside the
+/// range, and metrics that sum to zero, produce no rows.
 pub fn totals(conn: &Connection, q: &TotalsQuery, now: UtcMillis) -> Result<Totals> {
     snapshot(conn, |c| totals_in(c, q, now))
 }
@@ -656,46 +680,16 @@ fn totals_in(conn: &Connection, q: &TotalsQuery, now: UtcMillis) -> Result<Total
     check_limit(q.limit)?;
     check_range(q.from_ms, q.to_ms)?;
     let by_subject = q.group_by == TotalsGroupBy::Subject;
-    let (select_subject, group_subject) = if by_subject {
-        (
-            ", e.subject_id, coalesce(subj.user_name, subj.detected_name)",
-            ", e.subject_id",
-        )
-    } else {
-        (", NULL, NULL", "")
-    };
-    let sql = format!(
-        "SELECT e.kind {select_subject},
-                sum(max(0, min({EFFECTIVE_END}, ?2) - max(e.start_utc_ms, ?1))),
-                count(*)
-         {SPAN_FROM}
-         WHERE e.excluded = 0 AND e.status <> 'merged' AND {CLIPPED_POSITIVE}
-         GROUP BY e.kind {group_subject}"
-    );
-    let mut rows = Vec::new();
-    {
-        let mut stmt = conn.prepare(&sql)?;
-        let raw = stmt.query_map(params![q.from_ms, q.to_ms, now], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<i64>>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-            ))
-        })?;
-        for row in raw {
-            let (kind, subject_id, subject_name, total_ms, count) = row?;
-            let kind: ActivityKind = parse("activity_spans.kind", kind)?;
-            rows.push(TotalRow {
-                metric: TotalMetric::from(kind),
-                subject_id,
-                subject_name,
-                total_ms,
-                span_count: count as u64,
-            });
-        }
-    }
+    let mut rows: Vec<TotalRow> = merged_totals(conn, q, now, "1")?
+        .into_iter()
+        .map(|r| TotalRow {
+            metric: r.metric,
+            subject_id: r.subject_id,
+            subject_name: r.subject_name,
+            total_ms: r.total_ms,
+            span_count: r.span_count,
+        })
+        .collect();
 
     let background = background_runtime(conn, q.from_ms, q.to_ms, now)?;
     if by_subject {
@@ -759,41 +753,92 @@ fn totals_in(conn: &Connection, q: &TotalsQuery, now: UtcMillis) -> Result<Total
 pub fn report_totals(conn: &Connection, q: &TotalsQuery, now: UtcMillis) -> Result<ReportTotals> {
     check_limit(q.limit)?;
     check_range(q.from_ms, q.to_ms)?;
-    let subject_columns = format!(
-        "e.subject_id, coalesce(subj.user_name, subj.detected_name), subj.kind, subj.category_id, max(min({EFFECTIVE_END}, ?2))"
-    );
-    let (select_subject, group_subject) = match q.group_by {
-        TotalsGroupBy::Subject => (subject_columns.as_str(), ", e.subject_id"),
-        TotalsGroupBy::Kind => ("NULL, NULL, NULL, NULL, NULL", ""),
-    };
-    let sql = format!(
-        "SELECT e.kind, {select_subject}, sum(min({EFFECTIVE_END}, ?2) - max(e.start_utc_ms, ?1)), count(*)
-         {SPAN_FROM} {MEDIA_PARENT_JOIN}
-         WHERE e.excluded = 0 AND e.status <> 'merged' AND {ACTIVE_USE} AND {CLIPPED_POSITIVE}
-           AND coalesce(p.excluded, 0) = 0
-         GROUP BY e.kind {group_subject}
-         ORDER BY 7 DESC, 1, 2
-         LIMIT ?4"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let mut raw = stmt.query(params![q.from_ms, q.to_ms, now, q.limit + 1])?;
-    let mut rows = Vec::new();
-    while let Some(row) = raw.next()? {
-        let kind: ActivityKind = parse("activity_spans.kind", row.get(0)?)?;
-        rows.push(ReportTotalRow {
-            metric: kind.into(),
-            subject_id: row.get(1)?,
-            subject_name: row.get(2)?,
-            subject_kind: parse_opt("subjects.kind", row.get(3)?)?,
-            category_id: row.get(4)?,
-            last_active_ms: row.get(5)?,
-            total_ms: row.get(6)?,
-            span_count: row.get::<_, i64>(7)? as u64,
-        });
-    }
+    let filter = format!("{ACTIVE_USE} AND coalesce(p.excluded, 0) = 0");
+    let mut rows = merged_totals(conn, q, now, &filter)?;
+    rows.sort_by(|a, b| {
+        b.total_ms
+            .cmp(&a.total_ms)
+            .then(a.metric.cmp(&b.metric))
+            .then(a.subject_id.cmp(&b.subject_id))
+    });
     let truncated = rows.len() > q.limit as usize;
     rows.truncate(q.limit as usize);
     Ok(ReportTotals { rows, truncated })
+}
+
+/// Unsorted totals of the spans matching `filter`, counting overlapping time
+/// once: two sources that saw the same play do not double it. Per subject,
+/// the union of its spans of one kind. Per kind, the union of all its spans,
+/// except for `app_running` and `web_open`: many applications run side by
+/// side, so their total stays the sum over subjects. Spans are streamed in
+/// order, so memory does not grow with the history.
+fn merged_totals(
+    conn: &Connection,
+    q: &TotalsQuery,
+    now: UtcMillis,
+    filter: &str,
+) -> Result<Vec<ReportTotalRow>> {
+    let by_subject = q.group_by == TotalsGroupBy::Subject;
+    let group = if by_subject {
+        "e.subject_id".to_owned()
+    } else {
+        format!("CASE WHEN {ACTIVE_USE} THEN 0 ELSE e.subject_id END")
+    };
+    let sql = format!(
+        "SELECT e.kind, {group} AS grp, max(e.start_utc_ms, ?1), min({EFFECTIVE_END}, ?2),
+                coalesce(subj.user_name, subj.detected_name), subj.kind, subj.category_id
+         {SPAN_FROM} {MEDIA_PARENT_JOIN}
+         WHERE e.excluded = 0 AND e.status <> 'merged' AND {CLIPPED_POSITIVE} AND {filter}
+         ORDER BY e.kind, grp, e.start_utc_ms"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut raw = stmt.query(params![q.from_ms, q.to_ms, now])?;
+    let mut rows: Vec<ReportTotalRow> = Vec::new();
+    let mut group: Option<(ActivityKind, i64)> = None;
+    // Everything of the current group up to here is counted.
+    let mut counted_to = i64::MIN;
+    while let Some(row) = raw.next()? {
+        let kind: ActivityKind = row
+            .get_ref(0)?
+            .as_str()
+            .ok()
+            .and_then(|k| k.parse().ok())
+            .ok_or_else(|| Error::BadStoredValue {
+                column: "activity_spans.kind",
+                value: String::new(),
+            })?;
+        let (id, start, end): (i64, i64, i64) = (row.get(1)?, row.get(2)?, row.get(3)?);
+        if group != Some((kind, id)) {
+            let same_row = !by_subject && group.is_some_and(|(k, _)| k == kind);
+            group = Some((kind, id));
+            counted_to = i64::MIN;
+            if !same_row {
+                rows.push(ReportTotalRow {
+                    metric: kind.into(),
+                    subject_id: by_subject.then_some(id),
+                    subject_name: if by_subject { row.get(4)? } else { None },
+                    subject_kind: if by_subject {
+                        parse_opt("subjects.kind", row.get(5)?)?
+                    } else {
+                        None
+                    },
+                    category_id: if by_subject { row.get(6)? } else { None },
+                    last_active_ms: None,
+                    total_ms: 0,
+                    span_count: 0,
+                });
+            }
+        }
+        if let Some(total) = rows.last_mut() {
+            total.total_ms += (end - start.max(counted_to)).max(0);
+            total.span_count += 1;
+            if by_subject {
+                total.last_active_ms = total.last_active_ms.max(Some(end));
+            }
+        }
+        counted_to = counted_to.max(end);
+    }
+    Ok(rows)
 }
 
 /// One union of active intervals per caller-supplied local day.

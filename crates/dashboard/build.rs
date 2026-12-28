@@ -26,6 +26,7 @@ fn main() {
             "report_totals",
             "activity_daily",
             "set_subject_excluded",
+            "edit_history",
             "get_settings",
             "set_settings",
             "initial_view",

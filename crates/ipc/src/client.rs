@@ -12,6 +12,7 @@ use twologit_core::query::{
     Settings, SourceRecord, SpanDetail, SpanQuery, SpanRecord, SubjectQuery, SubjectRecord, Totals,
     TotalsQuery,
 };
+use twologit_core::query::{HistoryEdit, HistoryResult, SongCovers, SongCoversQuery};
 use twologit_core::query::{ImportHint, ImportRecord, MediaViewsDaily, MediaViewsDailyQuery};
 use twologit_core::query::{
     MediaServerKind, MediaServerRecord, MediaServerTest, PlexPin, PlexPinStatus, StremioSettings,
@@ -20,7 +21,6 @@ use twologit_core::query::{
 use twologit_core::query::{
     MusicServiceKind, MusicServiceRecord, MusicServiceTest, SpotifySignIn, SpotifySignInStatus,
 };
-use twologit_core::query::{SongCovers, SongCoversQuery};
 use twologit_core::query::{TraktSignIn, TraktSignInStatus, TraktStatus};
 use twologit_core::secret::SecretString;
 use windows::Win32::Foundation::HANDLE;
@@ -197,6 +197,16 @@ impl Client {
         };
         match roundtrip(&mut self.pipe, &request).await? {
             Response::Subject(subject) => Ok(subject),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Apply one of the user's changes to the history (protocol 11).
+    pub async fn edit_history(&mut self, edit: HistoryEdit) -> Result<HistoryResult> {
+        match roundtrip(&mut self.pipe, &Request::EditHistory(edit)).await? {
+            Response::Span(detail) => Ok(HistoryResult::Span(detail)),
+            Response::Subject(subject) => Ok(HistoryResult::Subject(subject)),
+            Response::Categories { items } => Ok(HistoryResult::Categories(items)),
             other => Err(unexpected(other)),
         }
     }

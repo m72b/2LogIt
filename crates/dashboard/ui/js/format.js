@@ -52,6 +52,6 @@ export function startOfTodayMs(addDays = 0) {
 /** snake_case enum value -> "Snake case". */
 export function humanize(s) {
   if (!s) return "";
-  const t = String(s).replace(/_/g, " ");
+  const t = String(s).replace(/_/g, " ").replace(/^tv\b/, "TV");
   return t.charAt(0).toUpperCase() + t.slice(1);
 }

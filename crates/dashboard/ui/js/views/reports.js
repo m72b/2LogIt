@@ -13,12 +13,13 @@ const FILTERS = [
   ["shows", "Shows & movies"],
   ["social", "Social"],
   ["other", "Other media"],
+  ["custom", "My activities"],
 ];
 const METRICS = [
   ["app_foreground", "Apps"],
   ["game_session", "Games"],
   ["media_playback", "Media"],
-  ["web_active", "Web activity"],
+  ["custom", "My activities"],
 ];
 const state = { period: "30d", from: "", to: "", category: "all", search: "" };
 
@@ -41,6 +42,7 @@ function socialName(name) {
 
 function categoryFor({ subject_kind: kind, metric, subject_name: name }, categoryName) {
   if ((categoryName.toLowerCase().includes("social") || socialName(name)) && ["application", "website"].includes(kind)) return "social";
+  if (metric === "custom") return "custom";
   if (metric === "game_session" || kind === "game") return "games";
   if (metric === "app_foreground" || metric === "web_active" || ["application", "website"].includes(kind)) return "apps";
   if (["artist", "music_album", "music_track"].includes(kind)) return "music";
@@ -142,7 +144,7 @@ export function reports(container) {
       const filtered = rows.filter((row) => (state.category === "all" || row.category === state.category) && row.name.toLowerCase().includes(state.search.toLowerCase()));
       tableHost.replaceChildren(filtered.length ? table([
         { label: "Activity", render: (row) => el("div", { class: "report-item" }, el("span", { class: "activity-dot" }), el("span", {}, el("strong", {}, row.name), el("small", { class: "muted" }, row.categoryName || row.type))) },
-        { label: "Type", render: (row) => humanize(row.category) },
+        { label: "Type", render: (row) => (row.category === "custom" ? "My activity" : humanize(row.category)) },
         { label: "Time", class: "num mono", render: (row) => formatDuration(row.total_ms) },
         { label: state.category === "music" ? "Plays" : state.category === "all" ? "Sessions / plays" : "Sessions", class: "num", render: (row) => row.span_count.toLocaleString() },
         { label: "Last active", class: "nowrap mono", render: (row) => row.last_active_ms === null ? "–" : formatTime(row.last_active_ms).slice(0, 16) },

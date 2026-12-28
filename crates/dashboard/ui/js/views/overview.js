@@ -20,6 +20,7 @@ const kinds = {
   podcast: "Other media",
   podcast_episode: "Other media",
   audiobook: "Other media",
+  custom: "My activities",
 };
 
 const artworkPreference = "2logit.overview.onlineArtwork";

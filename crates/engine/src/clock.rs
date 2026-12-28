@@ -24,6 +24,24 @@ impl Clock for SystemClock {
     }
 }
 
+/// How long this PC has slept or hibernated since it was started. Unlike the
+/// wall clock, this does not change when the user sets the time.
+pub fn slept_ms() -> u64 {
+    use windows::Win32::System::WindowsProgramming::{
+        QueryInterruptTime, QueryUnbiasedInterruptTime,
+    };
+    let mut awake = 0u64;
+    // SAFETY: `awake` is a valid, writable u64. It is read first, so the
+    // difference cannot be negative.
+    let total = unsafe {
+        if !QueryUnbiasedInterruptTime(&mut awake).as_bool() {
+            return 0;
+        }
+        QueryInterruptTime()
+    };
+    total.saturating_sub(awake) / 10_000
+}
+
 /// Current local time minus UTC in minutes; 0 if Windows cannot say.
 pub fn local_tz_offset_min() -> TzOffsetMin {
     let mut info = TIME_ZONE_INFORMATION::default();
