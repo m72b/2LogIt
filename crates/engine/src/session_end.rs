@@ -32,6 +32,10 @@
 //!
 //! The handler runs on this window thread; it may block briefly (suspend
 //! handling waits up to ~2 s for spans to be closed).
+//!
+//! The tray icon ([`crate::tray`]) also lives on this window: it is added
+//! on request ([`SessionEndWatcher::enable_tray`]) and removed on every way
+//! out (request, `WM_ENDSESSION`, `WM_DESTROY`).
 
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, mpsc};
@@ -54,7 +58,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, MSG, PBT_APMRESUMEAUTOMATIC,
     PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetWindowLongPtrW, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_NCCREATE,
+    SetWindowLongPtrW, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_NCCREATE,
     WM_NCDESTROY, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_WTSSESSION_CHANGE, WNDCLASSEXW,
     WS_OVERLAPPED, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT,
     WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
@@ -62,6 +66,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::error::{EngineError, Result};
+use crate::tray::Tray;
+
+/// Posted to the window: show the tray icon.
+const WM_TRAY_ENABLE: u32 = WM_APP + 1;
+/// Posted to the window: remove the tray icon.
+const WM_TRAY_DISABLE: u32 = WM_APP + 2;
+/// Callback message of the tray icon.
+pub(crate) const WM_TRAY_CALLBACK: u32 = WM_APP + 3;
 
 /// How long `WM_ENDSESSION` may be held while the engine shuts down. Kept
 /// below the ~5 s after which Windows considers an application hung during
@@ -134,6 +146,7 @@ struct Shared {
     complete_cv: Condvar,
     block_timeout: Duration,
     handler: HandlerSlot,
+    tray: Tray,
 }
 
 impl Shared {
@@ -199,6 +212,7 @@ impl SessionEndWatcher {
             complete_cv: Condvar::new(),
             block_timeout,
             handler: Mutex::new(None),
+            tray: Tray::new(),
         });
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread_shared = shared.clone();
@@ -250,6 +264,37 @@ impl SessionEndWatcher {
             .handler
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = handler;
+    }
+
+    /// Show the tray icon (asynchronously, on the window thread).
+    pub fn enable_tray(&self) {
+        self.post_tray(WM_TRAY_ENABLE);
+    }
+
+    /// Remove the tray icon (asynchronously, on the window thread).
+    pub fn disable_tray(&self) {
+        self.post_tray(WM_TRAY_DISABLE);
+    }
+
+    /// Resolves when "Stop tracking" was chosen in the tray menu.
+    pub async fn tray_stop_requested(&self) {
+        self.shared.tray.stop_requested().await;
+    }
+
+    fn post_tray(&self, msg: u32) {
+        // SAFETY: posting to a window we created; if it is already gone the
+        // call simply fails.
+        let posted = unsafe {
+            PostMessageW(
+                Some(HWND(self.hwnd as *mut c_void)),
+                msg,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+        if let Err(e) = posted {
+            tracing::warn!(error = %e, "could not reach the tray window");
+        }
     }
 
     /// The hidden window, for tests that send it messages.
@@ -405,8 +450,29 @@ unsafe extern "system" fn window_proc(
                 if wparam.0 != 0 {
                     let shared = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Shared;
                     if let Some(shared) = shared.as_ref() {
+                        // No lingering icon after the process is gone.
+                        shared.tray.disable(hwnd);
                         shared.on_session_end();
                     }
+                }
+                LRESULT(0)
+            }
+            WM_TRAY_ENABLE | WM_TRAY_DISABLE | WM_TRAY_CALLBACK => {
+                let shared = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Shared;
+                if let Some(shared) = shared.as_ref() {
+                    match msg {
+                        WM_TRAY_ENABLE => shared.tray.enable(hwnd),
+                        WM_TRAY_DISABLE => shared.tray.disable(hwnd),
+                        _ => shared.tray.callback(hwnd, wparam, lparam),
+                    }
+                }
+                LRESULT(0)
+            }
+            // Explorer restarted (registered message, so not a constant).
+            m if m != 0 && m == crate::tray::taskbar_created_message() => {
+                let shared = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Shared;
+                if let Some(shared) = shared.as_ref() {
+                    shared.tray.taskbar_created(hwnd);
                 }
                 LRESULT(0)
             }
@@ -421,6 +487,10 @@ unsafe extern "system" fn window_proc(
                 LRESULT(1)
             }
             WM_DESTROY => {
+                let shared = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Shared;
+                if let Some(shared) = shared.as_ref() {
+                    shared.tray.disable(hwnd);
+                }
                 PostQuitMessage(0);
                 LRESULT(0)
             }

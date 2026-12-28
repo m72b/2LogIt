@@ -21,7 +21,7 @@ use twologit_ipc::{
 use twologit_storage::history;
 use twologit_storage::{
     Clock, Database, Error as StorageError, WriterClient, WriterConfig, WriterHandle, WriterStats,
-    edits, file_imports, games as store, queries,
+    edits, file_imports, games as store, merges, queries,
 };
 
 use crate::apps::{AppsControl, AppsInit, AppsProvider, GamesInit, SessionChange};
@@ -387,27 +387,23 @@ impl EngineService {
         let media = self.media.clone();
         let covers = self.covers.cache.clone();
         let queued = self.writer.exec(move |conn| {
+            // Entries merged with it are hidden with it (ADR 0011).
+            let mut group = merges::group(conn, subject_id).unwrap_or_default();
+            if !group.contains(&subject_id) {
+                group.push(subject_id);
+            }
+            let before = merges::tracked_exclusions(conn, &group).unwrap_or_default();
             let result = edits::set_subject_excluded(conn, subject_id, excluded, now)
                 .and_then(|()| queries::get_subject(conn, subject_id));
             if excluded && result.is_ok() {
                 // Stored covers went with the edit; memory ones go now.
                 covers.after_exclusion(conn);
             }
-            if let Ok(Some(subject)) = &result {
-                if subject.kind == SubjectKind::Website {
-                    if let Some(apps) = &apps {
-                        apps.set_site_excluded(subject.canonical_key.clone(), subject.excluded);
-                    }
-                }
-                if subject.kind == SubjectKind::Application {
-                    if let Some(apps) = &apps {
-                        apps.set_excluded(subject.canonical_key.clone(), subject.excluded);
-                    }
-                    // Excluded apps are not recorded at all, media included.
-                    if let Some(media) = &media {
-                        media.set_app_excluded(subject.canonical_key.clone(), subject.excluded);
-                    }
-                }
+            if let Ok(Some(_)) = &result {
+                // Excluded apps are not recorded at all, media included. The
+                // trackers get the effective state: an entry merged into an
+                // excluded one stays excluded even when it is included itself.
+                push_exclusion_changes(conn, &group, &before, &apps, &media, Some(subject_id));
             }
             let _ = tx.send(result);
         });
@@ -436,12 +432,35 @@ impl EngineService {
         })
     }
 
-    /// Runs on the writer connection, one transaction per edit.
+    /// Runs on the writer connection, one transaction per edit. A merge or
+    /// separation can change what the trackers must not record: they are
+    /// told right after the commit, as for `set_subject_excluded`.
     fn edit_history(&self, edit: HistoryEdit) -> QueryFuture {
         let (tx, rx) = oneshot::channel();
         let now = self.clock.now_ms();
+        let apps = self.apps.clone();
+        let media = self.media.clone();
+        let covers = self.covers.cache.clone();
         let queued = self.writer.exec(move |conn| {
+            let touched: Vec<i64> = match &edit {
+                HistoryEdit::Merge {
+                    subject_id,
+                    into_subject_id,
+                } => [*subject_id, *into_subject_id]
+                    .iter()
+                    .flat_map(|id| merges::group(conn, *id).unwrap_or_default())
+                    .collect(),
+                HistoryEdit::Separate { subject_id } => {
+                    merges::group(conn, *subject_id).unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            let before = merges::tracked_exclusions(conn, &touched).unwrap_or_default();
             let result = history::apply(conn, &edit, now, crate::clock::tz_offset_at);
+            if result.is_ok() && !touched.is_empty() {
+                covers.after_exclusion(conn);
+                push_exclusion_changes(conn, &touched, &before, &apps, &media, None);
+            }
             let _ = tx.send(result);
         });
         Box::pin(async move {
@@ -450,7 +469,7 @@ impl EngineService {
             }
             match rx.await {
                 Ok(Ok(HistoryResult::Span(detail))) => Response::Span(detail),
-                Ok(Ok(HistoryResult::Subject(subject))) => Response::Subject(subject),
+                Ok(Ok(HistoryResult::Subject(subject))) => Response::Subject(*subject),
                 Ok(Ok(HistoryResult::Categories(items))) => Response::Categories { items },
                 Ok(Err(StorageError::NotFound(m))) => Response::error(ErrorCode::NotFound, m),
                 Ok(Err(StorageError::Conflict(m))) => Response::error(ErrorCode::Conflict, m),
@@ -1161,6 +1180,60 @@ impl Engine {
         server.stop().await;
         tracing::info!("engine stopped");
         stats
+    }
+}
+
+/// Tells the trackers about every application or website of `ids` whose
+/// effective exclusion (own, or of the entry it is merged into) differs from
+/// `before`; `always` is told even when it did not change.
+fn push_exclusion_changes(
+    conn: &rusqlite::Connection,
+    ids: &[i64],
+    before: &[merges::TrackedExclusion],
+    apps: &Option<AppsControl>,
+    media: &Option<MediaControl>,
+    always: Option<i64>,
+) {
+    let always_key = always.and_then(|id| {
+        merges::tracked_exclusions(conn, &[id])
+            .ok()
+            .and_then(|v| v.into_iter().next())
+    });
+    let after = match merges::tracked_exclusions(conn, ids) {
+        Ok(after) => after,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read exclusions after a merge");
+            return;
+        }
+    };
+    for entry in after {
+        let unchanged = before.iter().any(|b| {
+            b.kind == entry.kind
+                && b.canonical_key == entry.canonical_key
+                && b.excluded == entry.excluded
+        });
+        let forced = always_key
+            .as_ref()
+            .is_some_and(|s| s.kind == entry.kind && s.canonical_key == entry.canonical_key);
+        if unchanged && !forced {
+            continue;
+        }
+        match entry.kind {
+            SubjectKind::Website => {
+                if let Some(apps) = apps {
+                    apps.set_site_excluded(entry.canonical_key.clone(), entry.excluded);
+                }
+            }
+            SubjectKind::Application => {
+                if let Some(apps) = apps {
+                    apps.set_excluded(entry.canonical_key.clone(), entry.excluded);
+                }
+                if let Some(media) = media {
+                    media.set_app_excluded(entry.canonical_key.clone(), entry.excluded);
+                }
+            }
+            _ => {}
+        }
     }
 }
 

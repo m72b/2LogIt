@@ -99,6 +99,9 @@ export const api = {
   importAcceptChanges: (id) => invoke("import_accept_changes", { id }),
   // YouTube views per day (no durations; never part of time totals).
   mediaViewsDaily: (query) => invoke("media_views_daily", { query }),
+  // media library (protocol 13): lifetime figures per group, or per item
+  // of one group (group_subject_id); paged.
+  listMedia: (query) => invoke("list_media", { query }),
   // music services (protocol 8). Spotify: addMusicService("spotify",
   // {clientId}); Last.fm: addMusicService("lastfm", {username, apiKey}).
   musicServices: () => invoke("list_music_services"),

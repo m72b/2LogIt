@@ -15,6 +15,7 @@ mod reader;
 pub mod servers;
 pub mod session_end;
 pub mod single_instance;
+pub mod tray;
 
 pub use engine::{Engine, EngineOptions, EngineSettings, GameLobbyDb};
 pub use error::{EngineError, Result};

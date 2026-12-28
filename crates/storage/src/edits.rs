@@ -248,8 +248,10 @@ fn set_subject_excluded_inner(
     }
     if excluded {
         // Song covers of an excluded track, artist or application go too
-        // (they are also never returned while excluded).
+        // (they are also never returned while excluded), also those of the
+        // entries merged into it.
         crate::song_covers::forget_excluded(conn, subject_id)?;
+        crate::song_covers::forget_hidden(conn)?;
     }
     Ok(())
 }

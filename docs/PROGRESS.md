@@ -112,6 +112,18 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### Tray icon, media library, merged entries (2026-12-28, 0.6.0)
+
+Taken from the deferred suggestions. Sync between devices (9) was dropped by the owner, so the numbered roadmap is complete.
+
+* **Tray icon** (`engine/src/tray.rs`, on the hidden window of `session_end.rs`): click opens the dashboard, the menu has "Open 2LogIt" and "Stop tracking" (the normal clean shutdown). Not shown when `TWOLOGIT_HOME` is set. No timer, no extra thread.
+* **Media library** (`list_media`): all-time playing time, plays, views, item count, first / last played per show, movie, artist and so on, or per item. Read as a stream ordered by group. Media page > Library: type, search, sort, episodes / tracks / sessions of a row.
+* **Merged entries** ([adr/0011-merging-entries.md](adr/0011-merging-entries.md), migration 0009): two entries count as one, for past and future time, and can be separated again. Recorded rows never change; `activity_effective` resolves the merge. An entry stays hidden while it, its target or a group of either is excluded. In History, Games, Settings > Subjects and the library.
+* IPC protocol 13: `list_media`, history actions `merge` / `separate`, `merged_into` filter.
+* An independent review found eight points. Fixed: an entry with merged entries could be merged away (it could show an excluded entry again, and separating was not exact); song covers hidden through the artist of the target; two open merge dialogs influencing each other; copies of a merged Spotify play not found; "Not a game" with merged games; an open tray menu at shutdown. Left as it is: each library page reads the whole history again (about 0.3 s for 200,000 entries, release build), and paging can shift while something plays.
+* Measured with 200,000 entries (release): history 202 -> 239 ms, report totals 200 -> 216 ms, one item's history 60 -> 104 ms.
+* Checks: 587 tests passed, 11 ignored; Clippy and formatting clean; library and merge dialog in a hidden browser. **Not checked:** the tray icon on a real desktop, the merge parts of History and Games in the running app.
+
 ### Website tracking and Overview layout (2026-12-28, 0.5.0)
 
 See [adr/0009-website-tracking.md](adr/0009-website-tracking.md) and the [setup guide](guides/website-tracking.md).

@@ -32,7 +32,7 @@ async fn engine_serves_status_and_shuts_down_on_request() {
     let status = client.status().await.unwrap();
     assert_eq!(status.engine_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(status.pid, std::process::id());
-    assert_eq!(status.db_schema_version, 8);
+    assert_eq!(status.db_schema_version, 9);
     assert_eq!(status.provider_count, 0);
 
     assert!(paths.database_path().is_file(), "database was created");
@@ -208,7 +208,7 @@ async fn engine_records_events_and_serves_them_over_ipc() {
 
     let mut client = Client::connect(&pipe_name).await.unwrap();
     let info = client.db_info().await.unwrap();
-    assert_eq!(info.schema_version, 8);
+    assert_eq!(info.schema_version, 9);
     let rows = |t: &str| info.tables.iter().find(|c| c.table == t).unwrap().rows;
     assert_eq!(rows("activity_spans"), 2);
     assert_eq!(rows("subjects"), 1);
@@ -418,6 +418,111 @@ async fn history_edits_over_ipc() {
         code(client.edit_history(empty).await),
         ErrorCode::BadRequest
     );
+    drop(client);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn merges_and_the_media_library_over_ipc() {
+    use twologit_ipc::model::{HistoryEdit, HistoryResult, MediaLibraryQuery};
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = AppPaths::under_root(tmp.path());
+    let pipe_name = format!(r"\\.\pipe\2LogIt.test.engine.merge.{}", std::process::id());
+    let engine = Engine::start(EngineOptions {
+        paths: paths.clone(),
+        pipe_name: pipe_name.clone(),
+        settings: EngineSettings::without_tracking(),
+    })
+    .expect("engine starts");
+    let source = SourceId::new("test.observer").unwrap();
+    let sink = engine.event_sink();
+    sink.emit(ProviderEvent::RegisterSource {
+        id: source.clone(),
+        kind: SourceKind::LocalObserver,
+        display_name: "Test observer".into(),
+    });
+    for (n, key) in [(1, "film"), (2, "film|2001")] {
+        let film = SubjectRef::new(SubjectKind::Movie, key, key);
+        sink.emit(ProviderEvent::SpanStarted(SpanStart::observed(
+            SpanKey::new(source.clone(), n),
+            film,
+            ActivityKind::MediaPlayback,
+            n as i64 * 10_000,
+            0,
+        )));
+        sink.emit(ProviderEvent::SpanEnded {
+            key: SpanKey::new(source.clone(), n),
+            at_ms: n as i64 * 10_000 + 5_000,
+            tz_offset_min: 0,
+            reason: EndReason::Paused,
+        });
+    }
+    engine.writer().flush_blocking().unwrap();
+
+    let mut client = Client::connect(&pipe_name).await.unwrap();
+    let library = client
+        .list_media(&MediaLibraryQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(library.total, 2);
+    let (a, b) = (library.items[0].subject_id, library.items[1].subject_id);
+    let merged = client
+        .edit_history(HistoryEdit::Merge {
+            subject_id: b,
+            into_subject_id: a,
+        })
+        .await
+        .unwrap();
+    let HistoryResult::Subject(target) = merged else {
+        panic!("{merged:?}")
+    };
+    assert_eq!((target.id, target.merged_count), (a, 1));
+    let library = client
+        .list_media(&MediaLibraryQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(library.total, 1);
+    assert_eq!(library.items[0].total_ms, 10_000);
+    assert_eq!(library.items[0].merged_count, 1);
+    let subjects = client.subjects(&SubjectQuery::default()).await.unwrap();
+    assert_eq!(subjects.total, 1);
+    // No chains: the merged entry is no target.
+    assert!(matches!(
+        client
+            .edit_history(HistoryEdit::Merge {
+                subject_id: a,
+                into_subject_id: b,
+            })
+            .await,
+        Err(IpcError::Remote {
+            code: ErrorCode::BadRequest,
+            ..
+        })
+    ));
+    client
+        .edit_history(HistoryEdit::Separate { subject_id: b })
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .list_media(&MediaLibraryQuery::default())
+            .await
+            .unwrap()
+            .total,
+        2
+    );
+    assert!(matches!(
+        client
+            .list_media(&MediaLibraryQuery {
+                limit: 0,
+                ..MediaLibraryQuery::default()
+            })
+            .await,
+        Err(IpcError::Remote {
+            code: ErrorCode::BadRequest,
+            ..
+        })
+    ));
     drop(client);
     engine.shutdown().await;
 }

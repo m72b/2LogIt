@@ -91,13 +91,19 @@ pub const GENERIC_TTL_MS: i64 = 30 * 86_400_000;
 
 /// Visible: the subject is a `music_track`, not excluded, its artist (if
 /// any) is not excluded and the application `?2` (if not NULL) is not an
-/// excluded application.
+/// excluded application. Excluded includes "merged into an excluded entry"
+/// (ADR 0011).
 const ELIGIBLE: &str = "
-    t.kind = 'music_track' AND t.excluded = 0
-    AND NOT EXISTS (SELECT 1 FROM subjects AS p
+    t.kind = 'music_track'
+    AND NOT EXISTS (SELECT 1 FROM subject_effective AS te WHERE te.id = t.id AND te.excluded = 1)
+    AND NOT EXISTS (SELECT 1 FROM subject_effective AS p
                     WHERE p.id = t.parent_subject_id AND p.excluded = 1)
-    AND NOT EXISTS (SELECT 1 FROM subjects AS a
-                    WHERE a.kind = 'application' AND a.canonical_key = ?2 AND a.excluded = 1)";
+    AND NOT EXISTS (SELECT 1 FROM subject_merges AS m
+                    JOIN subjects AS tt ON tt.id = m.into_subject_id
+                    JOIN subject_effective AS tp ON tp.id = tt.parent_subject_id
+                    WHERE m.subject_id = t.id AND tp.excluded = 1)
+    AND NOT EXISTS (SELECT 1 FROM subjects AS a JOIN subject_effective AS ae ON ae.id = a.id
+                    WHERE a.kind = 'application' AND a.canonical_key = ?2 AND ae.excluded = 1)";
 
 /// The id of the `music_track` with `key` if a cover captured from
 /// `app_key` may be kept for it now.
@@ -465,6 +471,23 @@ pub fn delete_all(conn: &Connection) -> Result<usize> {
         }
     }
     Ok(n)
+}
+
+/// Delete every stored cover that may not be shown any more, after an
+/// exclusion or a merge (a merge can hide tracks through the track, artist or
+/// application they are merged into). Returns the number deleted.
+pub fn forget_hidden(conn: &Connection) -> Result<usize> {
+    let eligible = ELIGIBLE.replace("?2", "song_covers.app_key");
+    securely(conn, || {
+        Ok(conn.execute(
+            &format!(
+                "DELETE FROM song_covers WHERE NOT EXISTS (
+                     SELECT 1 FROM subjects AS t
+                     WHERE t.id = song_covers.subject_id AND {eligible})"
+            ),
+            [],
+        )?)
+    })
 }
 
 /// `subject_id` was excluded: delete the covers it hides. An application:

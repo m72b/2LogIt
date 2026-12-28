@@ -43,6 +43,11 @@ pub const GAMES_URI: &str = "2logit:games";
 pub const MAX_PER_HOUR: usize = 3;
 const DASHBOARD_EXE: &str = "2logit-dashboard.exe";
 
+/// Where the dashboard sits for an engine at `engine_exe` (not checked).
+pub fn dashboard_beside(engine_exe: &Path) -> PathBuf {
+    engine_exe.with_file_name(DASHBOARD_EXE)
+}
+
 struct Limits {
     shown: HashSet<i64>,
     recent: VecDeque<Instant>,
@@ -77,8 +82,7 @@ impl Notifier {
 
     /// The dashboard next to the running engine, if it exists.
     pub fn dashboard_next_to_engine() -> Option<PathBuf> {
-        let exe = std::env::current_exe().ok()?;
-        Some(exe.with_file_name(DASHBOARD_EXE)).filter(|p| p.is_file())
+        Some(dashboard_beside(&std::env::current_exe().ok()?)).filter(|p| p.is_file())
     }
 
     /// Whether a toast for `candidate_id` may be shown now (and count it).

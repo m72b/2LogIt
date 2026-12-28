@@ -520,6 +520,16 @@ fn mirroring_and_removing_an_export_switches_the_visible_copy_once() {
 
 #[test]
 fn restoring_an_export_suppresses_all_overlapping_spotify_live_plays() {
+    restoring_an_export(false);
+}
+
+/// The copies are stored under the merged track, not under its target.
+#[test]
+fn restoring_an_export_finds_the_copies_of_a_merged_track() {
+    restoring_an_export(true);
+}
+
+fn restoring_an_export(merged: bool) {
     let (_d, mut db) = db();
     let sp = spotify(&mut db);
     let sp_src = format!("spotify.live.{sp}");
@@ -541,6 +551,18 @@ fn restoring_an_export_suppresses_all_overlapping_spotify_live_plays() {
         ],
     );
     assert_eq!(shown(&db, &sp_src), 2);
+    if merged {
+        let conn = db.connection();
+        let track = count(
+            &db,
+            &format!("SELECT DISTINCT subject_id FROM activity_spans WHERE source_id = '{sp_src}'"),
+        );
+        let other = count(
+            &db,
+            &format!("SELECT min(id) FROM subjects WHERE kind = 'music_track' AND id <> {track}"),
+        );
+        twologit_storage::merges::merge(conn, track, other, NOW).unwrap();
+    }
 
     imports::remove_import(db.connection_mut(), mirror, NOW).unwrap();
     assert_eq!(shown(&db, &sp_src), 0);

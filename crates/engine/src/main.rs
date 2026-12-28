@@ -9,6 +9,7 @@ use twologit_engine::browser_host;
 use twologit_engine::cli;
 use twologit_engine::session_end::{self, SessionEndWatcher};
 use twologit_engine::single_instance::{self, Acquired, InstanceGuard, LockScope};
+use twologit_engine::tray;
 use twologit_engine::{Engine, EngineError, EngineSettings};
 use twologit_ipc::{Client, IpcError, IpcListener};
 
@@ -235,6 +236,10 @@ fn run(
         // Power and session notifications go to the engine while it runs.
         if let Some(watcher) = session_end {
             watcher.set_handler(Some(engine.system_event_handler()));
+            // Only the real run shows the icon, never a test profile.
+            if tray::allowed(std::env::var_os("TWOLOGIT_HOME").is_some()) {
+                watcher.enable_tray();
+            }
         }
 
         tokio::select! {
@@ -243,10 +248,14 @@ fn run(
             () = wait_for_session_end(session_end) => {
                 tracing::info!("Windows session is ending, shutting down");
             }
+            () = wait_for_tray_stop(session_end) => {
+                tracing::info!("tray menu stop request received, shutting down");
+            }
         }
 
         if let Some(watcher) = session_end {
             watcher.set_handler(None);
+            watcher.disable_tray();
         }
         engine.shutdown().await;
         Ok(Outcome::Stopped)
@@ -263,6 +272,13 @@ async fn wait_for_ctrl_c() {
 async fn wait_for_session_end(watcher: Option<&SessionEndWatcher>) {
     match watcher {
         Some(watcher) => watcher.session_ending().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_for_tray_stop(watcher: Option<&SessionEndWatcher>) {
+    match watcher {
+        Some(watcher) => watcher.tray_stop_requested().await,
         None => std::future::pending().await,
     }
 }

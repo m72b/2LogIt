@@ -558,6 +558,14 @@ pub fn unmark_game(
     let exes: Vec<String> = if kind == SubjectKind::Application.as_str() {
         vec![key]
     } else if kind == SubjectKind::Game.as_str() {
+        if !crate::merges::members(&tx, subject_id)?.is_empty() {
+            // Their executables would stay linked and keep counting here.
+            return Err(ValidationError::new(
+                "subject_id",
+                "other games are merged into this one; separate them first",
+            )
+            .into());
+        }
         tx.prepare("SELECT exe_key FROM game_executables WHERE game_subject_id = ?1")?
             .query_map([subject_id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?

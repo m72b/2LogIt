@@ -45,6 +45,12 @@ pub(crate) const COUNTING_GAME: &str = "g.kind = 'game' AND g.excluded = 0
      AND (g.canonical_key NOT LIKE 'exe:%'
           OR EXISTS (SELECT 1 FROM game_executables AS gx WHERE gx.game_subject_id = g.id))";
 
+/// [`COUNTING_GAME`] for the subjects row `g0`: a game merged into another
+/// counts there only while it would count on its own.
+fn counting_member() -> String {
+    COUNTING_GAME.replace("g.", "g0.")
+}
+
 /// Effective end used for open spans.
 const END: &str = "coalesce(e.end_utc_ms, max(?1, e.last_seen_utc_ms))";
 
@@ -174,12 +180,16 @@ fn game_spans(
     now: UtcMillis,
 ) -> Result<Vec<GameSpan>> {
     let (from, to) = range.unwrap_or((i64::MIN, i64::MAX));
+    // `g` is the game the time counts under, `g0` the game it was recorded
+    // for (the same unless merged); both must count.
+    let member = counting_member();
     let sql = format!(
         "SELECT e.subject_id, e.source_id, e.start_utc_ms, {END}, e.start_tz_offset_min,
                 e.status = 'open'
          FROM activity_effective AS e JOIN subjects AS g ON g.id = e.subject_id
+         JOIN subjects AS g0 ON g0.id = e.unmerged_subject_id
          WHERE e.kind = 'game_session' AND e.excluded = 0 AND e.status <> 'merged'
-           AND {COUNTING_GAME}
+           AND {COUNTING_GAME} AND {member}
            AND (?2 IS NULL OR e.subject_id = ?2)
            AND e.start_utc_ms < ?4 AND {END} > ?3"
     );
@@ -205,7 +215,9 @@ fn game_spans(
 }
 
 /// Per game subject: union of the foreground time of its linked
-/// executables, clipped to `[from, to)`.
+/// executables (also those of the games merged into it), clipped to
+/// `[from, to)`. An executable's own application spans count, whatever
+/// application they are merged into.
 fn active_intervals(
     conn: &Connection,
     range: Option<(i64, i64)>,
@@ -213,10 +225,12 @@ fn active_intervals(
 ) -> Result<HashMap<i64, Vec<(i64, i64)>>> {
     let (from, to) = range.unwrap_or((i64::MIN, i64::MAX));
     let sql = format!(
-        "SELECT ge.game_subject_id, max(e.start_utc_ms, ?2), min({END}, ?3)
+        "SELECT coalesce(gm.into_subject_id, ge.game_subject_id),
+                max(e.start_utc_ms, ?2), min({END}, ?3)
          FROM game_executables AS ge
+         LEFT JOIN subject_merges AS gm ON gm.subject_id = ge.game_subject_id
          JOIN subjects AS a ON a.kind = 'application' AND a.canonical_key = ge.exe_key
-         JOIN activity_effective AS e ON e.subject_id = a.id
+         JOIN activity_effective AS e ON e.unmerged_subject_id = a.id
          WHERE e.kind = 'app_foreground' AND e.excluded = 0 AND e.status <> 'merged'
            AND e.start_utc_ms < ?3 AND {END} > ?2"
     );
@@ -264,6 +278,7 @@ fn list_games_in(conn: &Connection, q: &GameQuery, now: UtcMillis) -> Result<Pag
             "SELECT g.id, coalesce(g.user_name, g.detected_name), g.canonical_key
              FROM subjects AS g
              WHERE {COUNTING_GAME}
+               AND NOT EXISTS (SELECT 1 FROM subject_merges AS gm WHERE gm.subject_id = g.id)
                AND (?1 IS NULL OR g.detected_name LIKE ?1 ESCAPE '\\'
                     OR g.user_name LIKE ?1 ESCAPE '\\' OR g.canonical_key LIKE ?1 ESCAPE '\\')"
         ))?
@@ -276,8 +291,13 @@ fn list_games_in(conn: &Connection, q: &GameQuery, now: UtcMillis) -> Result<Pag
     let active = active_intervals(conn, None, now)?;
     let mut exes: HashMap<i64, Vec<String>> = HashMap::new();
     {
-        let mut stmt =
-            conn.prepare("SELECT game_subject_id, exe_key FROM game_executables ORDER BY exe_key")?;
+        // Executables of merged games are listed under the game they count as.
+        let mut stmt = conn.prepare(
+            "SELECT coalesce(gm.into_subject_id, ge.game_subject_id), ge.exe_key
+             FROM game_executables AS ge
+             LEFT JOIN subject_merges AS gm ON gm.subject_id = ge.game_subject_id
+             ORDER BY ge.exe_key",
+        )?;
         for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
             let (game, exe) = row?;
             exes.entry(game).or_default().push(exe);

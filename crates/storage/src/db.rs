@@ -274,6 +274,7 @@ mod tests {
                 "span_tags",
                 "sqlite_sequence",
                 "subject_links",
+                "subject_merges",
                 "subject_tags",
                 "subjects",
                 "sync_state",

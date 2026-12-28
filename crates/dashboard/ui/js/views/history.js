@@ -2,6 +2,7 @@ import { api, describeError } from "../api.js";
 import { badge, el, emptyState, errorState, keyValues, labeled, pager, select } from "../dom.js";
 import { dateInputToMs, formatDuration, formatTime, humanize, startOfTodayMs } from "../format.js";
 import { mountView } from "../view.js";
+import { mergeSection } from "./merge.js";
 
 const PAGE = 100;
 // Entries of one item with at most this break between them are one row.
@@ -181,6 +182,15 @@ export function history(container) {
         item.user_name === null ? null : action("Use detected name", { action: "rename", subject_id: item.id, name: null }, "Detected name restored.")),
       el("div", { class: "history-form" }, labeled("Category", category)),
     );
+    // Not for own activities: the user names those anyway.
+    if (item.kind !== "custom") {
+      nodes.push(el("h3", {}, "Merge"), mergeSection(item, {
+        onChanged: (message) => {
+          view.reload();
+          if (selected === s.id) open(s.id, message);
+        },
+      }));
+    }
     if (!running) {
       nodes.push(el("h3", {}, "Visibility"));
       if (s.subject_excluded || s.parent_subject_excluded) nodes.push(el("p", { class: "muted" }, "This item, or its show or artist, is excluded. Include it again in Settings, under Subjects."));

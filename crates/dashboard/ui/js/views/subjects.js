@@ -2,6 +2,7 @@ import { api, describeError } from "../api.js";
 import { badge, el, emptyState, labeled, pager, select, table } from "../dom.js";
 import { humanize } from "../format.js";
 import { mountView } from "../view.js";
+import { mergeSection } from "./merge.js";
 
 const PAGE = 100;
 const KINDS = ["application", "website", "game", "music_track", "music_album", "artist", "movie", "tv_show", "tv_episode", "video", "podcast", "podcast_episode", "audiobook", "custom"];
@@ -175,6 +176,24 @@ export function subjects(container) {
         );
         name.focus();
       }
+      function openMerge(subject) {
+        const close = el("button", { type: "button", onclick: () => slot.replaceChildren() }, "Close");
+        slot.replaceChildren(
+          el(
+            "div",
+            { class: "confirm-box", role: "dialog", "aria-label": `Merge ${subject.display_name}` },
+            el("p", { class: "empty-title" }, `Merge ${subject.display_name} with…`),
+            mergeSection(subject, {
+              onChanged: () => {
+                slot.replaceChildren();
+                view.reload();
+              },
+            }),
+            el("div", { class: "toolbar" }, close),
+          ),
+        );
+        slot.querySelector("input[type=search]")?.focus();
+      }
       function confirmExclude(subject, control) {
         control.checked = false; // stays off until the user confirms
         const cancel = el("button", { type: "button" }, "Cancel");
@@ -204,7 +223,7 @@ export function subjects(container) {
       const renderTable = () => {
         const grid = table(
           [
-            { label: "Name", render: (s) => s.display_name },
+            { label: "Name", render: (s) => (s.merged_count ? [s.display_name, " ", badge(`${s.merged_count} merged`, "info")] : s.display_name) },
             { label: "Kind", render: (s) => humanize(s.kind) },
             { label: "Canonical key", class: "mono", render: (s) => s.canonical_key },
             { label: "Category", render: (s) => (s.category_id === null ? "" : (catName.get(s.category_id) ?? `#${s.category_id}`)) },
@@ -226,7 +245,17 @@ export function subjects(container) {
                 }
                 return "";
               },
-            },            {
+            },
+            {
+              label: "Merge",
+              render: (s) => {
+                if (s.kind === "custom") return "";
+                const b = el("button", { type: "button", "aria-label": `Merge ${s.display_name} with another entry` }, "Merge with…");
+                b.addEventListener("click", () => openMerge(s));
+                return b;
+              },
+            },
+            {
               label: "Exclude",
               render: (s) => {
                 const box = el("input", { type: "checkbox", checked: s.excluded, "aria-label": `Exclude ${s.display_name}` });

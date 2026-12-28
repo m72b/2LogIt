@@ -35,6 +35,8 @@ fn subject() -> SubjectRecord {
         user_metadata: None,
         created_utc_ms: 1,
         updated_utc_ms: 2,
+        merged_into_subject_id: None,
+        merged_count: 0,
     }
 }
 
@@ -211,6 +213,12 @@ impl EngineApi for FakeData {
                     truncated: false,
                 })
             }
+            DataQuery::MediaLibrary(q) => Response::MediaLibrary(twologit_ipc::model::Page {
+                items: vec![],
+                total: 0,
+                limit: q.limit,
+                offset: q.offset,
+            }),
             DataQuery::MediaSessions(q) => Response::MediaSessions(twologit_ipc::model::Page {
                 items: vec![],
                 total: 0,

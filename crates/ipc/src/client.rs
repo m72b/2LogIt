@@ -14,6 +14,7 @@ use twologit_core::query::{
 };
 use twologit_core::query::{HistoryEdit, HistoryResult, SongCovers, SongCoversQuery};
 use twologit_core::query::{ImportHint, ImportRecord, MediaViewsDaily, MediaViewsDailyQuery};
+use twologit_core::query::{MediaLibraryQuery, MediaLibraryRow};
 use twologit_core::query::{
     MediaServerKind, MediaServerRecord, MediaServerTest, PlexPin, PlexPinStatus, StremioSettings,
     StremioStatus,
@@ -206,7 +207,7 @@ impl Client {
     pub async fn edit_history(&mut self, edit: HistoryEdit) -> Result<HistoryResult> {
         match roundtrip(&mut self.pipe, &Request::EditHistory(edit)).await? {
             Response::Span(detail) => Ok(HistoryResult::Span(detail)),
-            Response::Subject(subject) => Ok(HistoryResult::Subject(subject)),
+            Response::Subject(subject) => Ok(HistoryResult::Subject(Box::new(subject))),
             Response::Categories { items } => Ok(HistoryResult::Categories(items)),
             other => Err(unexpected(other)),
         }
@@ -758,6 +759,14 @@ impl Client {
     ) -> Result<MediaViewsDaily> {
         match roundtrip(&mut self.pipe, &Request::MediaViewsDaily(query.clone())).await? {
             Response::MediaViewsDaily(d) => Ok(d),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Lifetime figures per show / movie / artist / ... (protocol 13).
+    pub async fn list_media(&mut self, query: &MediaLibraryQuery) -> Result<Page<MediaLibraryRow>> {
+        match roundtrip(&mut self.pipe, &Request::ListMedia(query.clone())).await? {
+            Response::MediaLibrary(p) => Ok(p),
             other => Err(unexpected(other)),
         }
     }

@@ -508,7 +508,7 @@ fn unhide_span(tx: &Connection, span_id: i64, by_import: bool, now: UtcMillis) -
     }
     let play: Option<(i64, i64, i64)> = tx
         .query_row(
-            "SELECT subject_id, start_utc_ms, end_utc_ms FROM activity_effective
+            "SELECT unmerged_subject_id, start_utc_ms, end_utc_ms FROM activity_effective
              WHERE id = ?1 AND excluded = 0 AND end_utc_ms IS NOT NULL",
             [span_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),

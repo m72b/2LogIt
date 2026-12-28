@@ -16,6 +16,7 @@ pub mod history;
 pub mod imports;
 pub mod media_queries;
 pub mod media_servers;
+pub mod merges;
 pub mod meta;
 pub mod migrations;
 pub mod music_services;

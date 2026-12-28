@@ -307,6 +307,20 @@
 //!   `recording` (false: tracking is off, the helper ends). `get_web_settings`
 //!   / `set_web_settings` (`[web]`, inline fields; `bad_request` for a
 //!   `never` entry that is not a site name) and `web_status`.
+//! * 13: merged entries (ADR 0011) and the media library. `edit_history`
+//!   gained `merge` (`subject_id`, `into_subject_id`; answer: the target
+//!   `subject`) and `separate` (`subject_id`; answer: that `subject`):
+//!   `bad_request` for the same item, kinds that do not merge (see
+//!   `mergeable_kinds`), a target that is itself merged, or a game still
+//!   waiting for an answer; `conflict` when already merged / not merged.
+//!   `SubjectRecord` gained `merged_into_subject_id` and `merged_count`;
+//!   `SubjectQuery` gained `merged_into` (lists the entries merged into
+//!   that subject); without it merged entries are no longer listed. Every
+//!   total, daily view, game and media figure counts a merged entry under
+//!   its target; `SpanRecord::effective_subject_id` is the target. Read
+//!   (reader thread): `{"type":"list_media", ..}` with the inline fields of
+//!   `MediaLibraryQuery` -> `{"type":"media_library","items":[..],"total":..,
+//!   "limit":..,"offset":..}` (`MediaLibraryRow`).
 
 use serde::{Deserialize, Serialize};
 use twologit_core::GameSource;
@@ -314,11 +328,11 @@ use twologit_core::query::{ActivityDailyQuery, ReportTotals};
 use twologit_core::query::{
     CandidateAnswer, CategoryRecord, DbInfo, DeviceRecord, GameCandidateRecord, GameLobbyStatus,
     GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, ImportHint, ImportRecord,
-    MediaDaily, MediaDailyQuery, MediaServerKind, MediaServerRecord, MediaServerTest,
-    MediaSessionRecord, MediaSessionsQuery, MediaSettings, MediaStatus, MediaViewsDaily,
-    MediaViewsDailyQuery, Page, PlexPin, PlexPinStatus, Settings, SourceRecord, SpanDetail,
-    SpanQuery, SpanRecord, StremioSettings, StremioStatus, SubjectQuery, SubjectRecord, Totals,
-    TotalsQuery,
+    MediaDaily, MediaDailyQuery, MediaLibraryQuery, MediaLibraryRow, MediaServerKind,
+    MediaServerRecord, MediaServerTest, MediaSessionRecord, MediaSessionsQuery, MediaSettings,
+    MediaStatus, MediaViewsDaily, MediaViewsDailyQuery, Page, PlexPin, PlexPinStatus, Settings,
+    SourceRecord, SpanDetail, SpanQuery, SpanRecord, StremioSettings, StremioStatus, SubjectQuery,
+    SubjectRecord, Totals, TotalsQuery,
 };
 use twologit_core::query::{HistoryEdit, SongCovers, SongCoversQuery};
 use twologit_core::query::{
@@ -330,7 +344,7 @@ use twologit_core::secret::SecretString;
 
 /// Bump on any incompatible change to the messages below or to the records
 /// in `twologit_core::query`.
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -543,6 +557,9 @@ pub enum Request {
     },
     /// -> [`Response::MediaViewsDaily`]. Fields of [`MediaViewsDailyQuery`] are inline.
     MediaViewsDaily(MediaViewsDailyQuery),
+    /// -> [`Response::MediaLibrary`] (protocol 13). Fields of
+    /// [`MediaLibraryQuery`] are inline.
+    ListMedia(MediaLibraryQuery),
 
     // ---- music services (protocol 8) ----
     /// -> [`Response::MusicServices`]
@@ -1053,6 +1070,7 @@ pub enum DataQuery {
     MediaDaily(MediaDailyQuery),
     MediaSessions(MediaSessionsQuery),
     MediaViewsDaily(MediaViewsDailyQuery),
+    MediaLibrary(MediaLibraryQuery),
     SongCovers(SongCoversQuery),
 }
 
@@ -1076,6 +1094,7 @@ impl DataQuery {
             Request::MediaDaily(q) => DataQuery::MediaDaily(q.clone()),
             Request::MediaSessions(q) => DataQuery::MediaSessions(q.clone()),
             Request::MediaViewsDaily(q) => DataQuery::MediaViewsDaily(q.clone()),
+            Request::ListMedia(q) => DataQuery::MediaLibrary(q.clone()),
             Request::GetSongCovers(q) => DataQuery::SongCovers(q.clone()),
             Request::Hello { .. }
             | Request::Ping
@@ -1216,6 +1235,8 @@ pub enum Response {
         items: Vec<ImportRecord>,
     },
     MediaViewsDaily(MediaViewsDaily),
+    /// Answer to `list_media` (protocol 13).
+    MediaLibrary(Page<MediaLibraryRow>),
     MusicServices {
         items: Vec<MusicServiceRecord>,
     },
@@ -1607,6 +1628,31 @@ mod tests {
     }
 
     #[test]
+    fn library_and_merge_wire_format() {
+        let r: Request =
+            serde_json::from_str(r#"{"type":"list_media","level":"item","limit":5}"#).unwrap();
+        assert!(Command::from_request(&r).is_none());
+        let Some(DataQuery::MediaLibrary(q)) = DataQuery::from_request(&r) else {
+            panic!("{r:?}")
+        };
+        assert_eq!((q.limit, q.offset), (5, 0));
+        let json = serde_json::to_value(Response::MediaLibrary(Page {
+            items: vec![],
+            total: 0,
+            limit: 5,
+            offset: 0,
+        }))
+        .unwrap();
+        assert_eq!(json["type"], "media_library");
+        let r: Request = serde_json::from_str(
+            r#"{"type":"edit_history","action":"merge","subject_id":1,"into_subject_id":2}"#,
+        )
+        .unwrap();
+        assert!(Command::from_request(&r).is_some());
+        assert!(DataQuery::from_request(&r).is_none());
+    }
+
+    #[test]
     fn write_requests_wire_format() {
         let r: Request = serde_json::from_str(
             r#"{"type":"set_subject_excluded","subject_id":12,"excluded":true}"#,
@@ -1728,7 +1774,7 @@ mod tests {
                 .unwrap()
                 .starts_with(r#"{"type":"music_service_test""#)
         );
-        assert_eq!(PROTOCOL_VERSION, 12);
+        assert_eq!(PROTOCOL_VERSION, 13);
     }
 
     #[test]

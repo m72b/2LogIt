@@ -89,7 +89,7 @@ fn db() -> (tempfile::TempDir, Database) {
 }
 
 #[test]
-fn a_version_7_database_upgrades_to_8_and_keeps_its_data() {
+fn a_version_7_database_upgrades_to_the_latest_and_keeps_its_data() {
     use twologit_storage::migrations::{self, MIGRATIONS};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("2logit.db");
@@ -103,8 +103,7 @@ fn a_version_7_database_upgrades_to_8_and_keeps_its_data() {
         subject(&conn, "music_track", "band|song", Some(artist));
     }
     let mut db = Database::open(&path).unwrap();
-    assert_eq!(db.schema_version(), 8);
-    assert_eq!(migrations::latest_version(), 8);
+    assert_eq!(db.schema_version(), migrations::latest_version());
     let conn = db.connection_mut();
     let kept: i64 = conn
         .query_row("SELECT count(*) FROM subjects", [], |r| r.get(0))
@@ -471,17 +470,13 @@ fn a_failed_commit_of_an_exclusion_leaves_no_transaction_open() {
     let track = subject(conn, "music_track", "band|one", None);
     // Make the final RELEASE (the commit) fail: a deferred foreign key
     // violation created by a trigger during the update.
-    conn.execute_batch(&format!(
+    conn.execute_batch(
         "CREATE TEMP TRIGGER orphan AFTER UPDATE OF excluded ON subjects BEGIN
-             INSERT INTO song_covers (subject_id, mime, data, digest, app_key, captured_utc_ms)
-             VALUES (999999, 'image/jpeg', x'{}', zeroblob(32), 'aimp.exe', 0);
+             INSERT INTO game_executables (exe_key, game_subject_id, origin, created_utc_ms)
+             VALUES ('x.exe', 999999, 'manual', 0);
          END;
          PRAGMA defer_foreign_keys = ON;",
-        jpeg(1, 64)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    ))
+    )
     .unwrap();
     assert!(edits::set_subject_excluded(conn, track, true, NOW).is_err());
     assert!(conn.is_autocommit(), "rolled back, nothing left open");

@@ -89,6 +89,13 @@ pub const MIGRATIONS: &[Migration] = &[
         // Only creates a table.
         disable_foreign_keys: false,
     },
+    Migration {
+        version: 9,
+        name: "subject_merges",
+        sql: include_str!("../migrations/0009_subject_merges.sql"),
+        // Creates a table and replaces views; no table is rebuilt.
+        disable_foreign_keys: false,
+    },
 ];
 
 /// Highest schema version this build understands.

@@ -78,6 +78,7 @@ fn main() {
             "remove_import",
             "import_accept_changes",
             "media_views_daily",
+            "list_media",
             "list_music_services",
             "add_music_service",
             "remove_music_service",

@@ -175,7 +175,9 @@ pub fn list_categories(conn: &Connection) -> Result<Vec<CategoryRecord>> {
 
 const SUBJECT_COLUMNS: &str = "s.id, s.uuid, s.kind, s.canonical_key, s.detected_name, \
      s.user_name, s.category_id, s.parent_subject_id, s.excluded, s.user_metadata, \
-     s.created_utc_ms, s.updated_utc_ms";
+     s.created_utc_ms, s.updated_utc_ms, \
+     (SELECT m.into_subject_id FROM subject_merges AS m WHERE m.subject_id = s.id), \
+     (SELECT count(*) FROM subject_merges AS m WHERE m.into_subject_id = s.id)";
 
 type RawSubject = (
     i64,
@@ -189,6 +191,8 @@ type RawSubject = (
     bool,
     Option<String>,
     i64,
+    i64,
+    Option<i64>,
     i64,
 );
 
@@ -206,6 +210,8 @@ fn raw_subject(r: &Row<'_>, at: usize) -> rusqlite::Result<RawSubject> {
         r.get(at + 9)?,
         r.get(at + 10)?,
         r.get(at + 11)?,
+        r.get(at + 12)?,
+        r.get(at + 13)?,
     ))
 }
 
@@ -223,6 +229,8 @@ fn subject_record(raw: RawSubject) -> Result<SubjectRecord> {
         meta,
         created,
         updated,
+        merged_into,
+        merged_count,
     ) = raw;
     Ok(SubjectRecord {
         id,
@@ -238,6 +246,8 @@ fn subject_record(raw: RawSubject) -> Result<SubjectRecord> {
         user_metadata: parse_json("subjects.user_metadata", meta)?,
         created_utc_ms: created,
         updated_utc_ms: updated,
+        merged_into_subject_id: merged_into,
+        merged_count: merged_count as u64,
     })
 }
 
@@ -276,19 +286,26 @@ fn list_subjects_in(conn: &Connection, q: &SubjectQuery) -> Result<Page<SubjectR
     check_limit(q.limit)?;
     let search = search_pattern(q.search.as_deref())?;
     let kind = q.kind.map(|k| k.as_str());
+    // Merged entries count under their target: listed only when asked for
+    // by target (then excluded ones too, so every merge can be undone).
     let filter = "(?1 IS NULL OR s.kind = ?1)
-         AND (?2 OR s.excluded = 0)
+         AND (?2 OR ?4 IS NOT NULL OR s.excluded = 0)
          AND (?3 IS NULL OR s.detected_name LIKE ?3 ESCAPE '\\'
-              OR s.user_name LIKE ?3 ESCAPE '\\' OR s.canonical_key LIKE ?3 ESCAPE '\\')";
+              OR s.user_name LIKE ?3 ESCAPE '\\' OR s.canonical_key LIKE ?3 ESCAPE '\\')
+         AND CASE WHEN ?4 IS NULL
+                  THEN NOT EXISTS (SELECT 1 FROM subject_merges AS mf WHERE mf.subject_id = s.id)
+                  ELSE s.id IN (SELECT mf.subject_id FROM subject_merges AS mf
+                                WHERE mf.into_subject_id = ?4) END";
+    let offset = offset_param(q.offset)?;
     let total: i64 = conn.query_row(
         &format!("SELECT count(*) FROM subjects AS s WHERE {filter}"),
-        params![kind, q.include_excluded, search],
+        params![kind, q.include_excluded, search, q.merged_into],
         |r| r.get(0),
     )?;
     let sql = format!(
         "SELECT {SUBJECT_COLUMNS} FROM subjects AS s WHERE {filter}
          ORDER BY lower(coalesce(s.user_name, s.detected_name)), s.id
-         LIMIT ?4 OFFSET ?5"
+         LIMIT ?5 OFFSET ?6"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(
@@ -296,8 +313,9 @@ fn list_subjects_in(conn: &Connection, q: &SubjectQuery) -> Result<Page<SubjectR
             kind,
             q.include_excluded,
             search,
+            q.merged_into,
             q.limit,
-            offset_param(q.offset)?
+            offset
         ],
         |r| raw_subject(r, 0),
     )?;
@@ -336,15 +354,17 @@ pub struct AppSubjectState {
     pub last_running_end_utc_ms: Option<UtcMillis>,
 }
 
-/// Every `application` subject with its exclusion flag and the end of its
-/// latest local `app_running` span.
+/// Every `application` subject with its exclusion flag (also set while the
+/// application it is merged into is excluded) and the end of its latest
+/// local `app_running` span.
 pub fn application_subjects(conn: &Connection) -> Result<Vec<AppSubjectState>> {
     let mut stmt = conn.prepare(
-        "SELECT s.canonical_key, s.excluded,
+        "SELECT s.canonical_key, e.excluded,
                 (SELECT max(a.end_utc_ms) FROM activity_spans AS a
                  WHERE a.subject_id = s.id AND a.kind = 'app_running'
                    AND a.device_id = (SELECT id FROM devices WHERE is_local = 1))
-         FROM subjects AS s WHERE s.kind = 'application'",
+         FROM subjects AS s JOIN subject_effective AS e ON e.id = s.id
+         WHERE s.kind = 'application'",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok(AppSubjectState {
@@ -356,10 +376,13 @@ pub fn application_subjects(conn: &Connection) -> Result<Vec<AppSubjectState>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Websites the user excluded (they are not recorded).
+/// Websites the user excluded, also through the website they are merged
+/// into (they are not recorded).
 pub fn excluded_websites(conn: &Connection) -> Result<Vec<String>> {
-    let mut stmt =
-        conn.prepare("SELECT canonical_key FROM subjects WHERE kind = 'website' AND excluded = 1")?;
+    let mut stmt = conn.prepare(
+        "SELECT s.canonical_key FROM subjects AS s JOIN subject_effective AS e ON e.id = s.id
+         WHERE s.kind = 'website' AND e.excluded = 1",
+    )?;
     let rows = stmt.query_map([], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -374,7 +397,7 @@ const SPAN_COLUMNS: &str = "e.id, e.uuid, e.kind, e.device_id, e.source_id, \
      e.external_id, e.parent_span_id, e.corrected, e.span_excluded, e.subject_excluded, \
      e.excluded, e.created_utc_ms, e.updated_utc_ms, \
      CASE WHEN subj.kind = 'music_track' AND p.kind = 'artist' THEN coalesce(p.user_name, p.detected_name) END, \
-     json_extract(a.provider_metadata, '$.album'), coalesce(p.excluded, 0), \
+     json_extract(a.provider_metadata, '$.album'), coalesce(p0.excluded OR p.excluded, 0), \
      json_extract(a.provider_metadata, '$.album_artist'), \
      CASE WHEN p.kind = 'tv_show' THEN coalesce(p.user_name, p.detected_name) END, \
      CASE WHEN p.kind = 'tv_show' THEN p.id END, \
@@ -386,12 +409,24 @@ const SPAN_COLUMNS: &str = "e.id, e.uuid, e.kind, e.device_id, e.source_id, \
 const SPAN_FROM: &str =
     "FROM activity_effective AS e JOIN subjects AS subj ON subj.id = e.subject_id";
 
-const MEDIA_PARENT_JOIN: &str = "LEFT JOIN subjects AS p ON p.id = subj.parent_subject_id
+/// The group of a media item: `p0` its own show / artist / album / podcast,
+/// `p` the one that counts (where `p0` is merged into, else `p0`). Both have
+/// the same kind (groups only merge with their own kind).
+pub(crate) const MEDIA_PARENT_JOIN: &str =
+    "LEFT JOIN subjects AS p0 ON p0.id = subj.parent_subject_id
     AND subj.kind IN ('tv_episode', 'music_track', 'podcast_episode')
-    AND p.kind IN ('tv_show', 'artist', 'music_album', 'podcast')";
+    AND p0.kind IN ('tv_show', 'artist', 'music_album', 'podcast')
+    LEFT JOIN subject_merges AS pm ON pm.subject_id = p0.id
+    LEFT JOIN subjects AS p ON p.id = coalesce(pm.into_subject_id, p0.id)";
 
+/// The group of [`MEDIA_PARENT_JOIN`] is hidden: its own exclusion or that
+/// of the group it is merged into (0 without a group).
+pub(crate) const PARENT_EXCLUDED: &str = "coalesce(p0.excluded OR p.excluded, 0)";
+
+/// The span's own metadata, for spans whose subject was not corrected (a
+/// merge keeps it: the merged item is the same track or episode).
 const TRACK_METADATA_JOIN: &str = "LEFT JOIN activity_spans AS a ON a.id = e.id
-    AND subj.kind IN ('music_track', 'tv_episode') AND e.subject_id = e.original_subject_id";
+    AND subj.kind IN ('music_track', 'tv_episode') AND e.unmerged_subject_id = e.original_subject_id";
 
 fn span_from_row(r: &Row<'_>) -> rusqlite::Result<Result<SpanRecord>> {
     let need = |v: Option<String>| v.unwrap_or_default();
@@ -474,18 +509,23 @@ fn span_from_row(r: &Row<'_>) -> rusqlite::Result<Result<SpanRecord>> {
 }
 
 const SPAN_FILTER: &str = "(?1 IS NULL OR e.kind = ?1)
-     AND (?2 IS NULL OR e.subject_id = ?2)
+     AND (?2 IS NULL OR e.subject_id = ?2 OR e.unmerged_subject_id = ?2)
      AND (?3 IS NULL OR e.source_id = ?3)
      AND (?4 IS NULL OR e.device_id = ?4)
      AND (?5 IS NULL OR e.end_utc_ms IS NULL OR e.end_utc_ms > ?5)
      AND (?6 IS NULL OR e.start_utc_ms < ?6)
      AND (?7 IS NULL OR e.status = ?7)
      AND (?8 IS NULL OR e.subject_id IN (
-         SELECT s.id FROM subjects AS s LEFT JOIN subjects AS sp ON sp.id = s.parent_subject_id
+         SELECT coalesce(sm.into_subject_id, s.id) FROM subjects AS s
+         LEFT JOIN subject_merges AS sm ON sm.subject_id = s.id
+         LEFT JOIN subjects AS sp ON sp.id = s.parent_subject_id
+         LEFT JOIN subject_merges AS spm ON spm.subject_id = sp.id
+         LEFT JOIN subjects AS spt ON spt.id = spm.into_subject_id
          WHERE coalesce(s.user_name, s.detected_name) LIKE ?8 ESCAPE '\\'
-            OR coalesce(sp.user_name, sp.detected_name) LIKE ?8 ESCAPE '\\'))
+            OR coalesce(sp.user_name, sp.detected_name) LIKE ?8 ESCAPE '\\'
+            OR coalesce(spt.user_name, spt.detected_name) LIKE ?8 ESCAPE '\\'))
      AND (NOT ?9 OR (e.excluded = 0 AND e.status <> 'merged' AND NOT EXISTS (
-         SELECT 1 FROM subjects AS s JOIN subjects AS sp ON sp.id = s.parent_subject_id
+         SELECT 1 FROM subjects AS s JOIN subject_effective AS sp ON sp.id = s.parent_subject_id
          WHERE s.id = e.subject_id AND sp.excluded = 1)))
      AND (NOT ?10 OR e.kind NOT IN ('app_running', 'web_open'))";
 
@@ -761,7 +801,7 @@ fn totals_in(conn: &Connection, q: &TotalsQuery, now: UtcMillis) -> Result<Total
 pub fn report_totals(conn: &Connection, q: &TotalsQuery, now: UtcMillis) -> Result<ReportTotals> {
     check_limit(q.limit)?;
     check_range(q.from_ms, q.to_ms)?;
-    let filter = format!("{ACTIVE_USE} AND coalesce(p.excluded, 0) = 0");
+    let filter = format!("{ACTIVE_USE} AND {PARENT_EXCLUDED} = 0");
     let mut rows = merged_totals(conn, q, now, &filter)?;
     rows.sort_by(|a, b| {
         b.total_ms
@@ -879,7 +919,7 @@ pub fn activity_daily(
         "SELECT max(e.start_utc_ms, ?1), min({span_end}, ?2)
          {SPAN_FROM} {MEDIA_PARENT_JOIN}
          WHERE e.excluded = 0 AND e.status <> 'merged' AND {filter}
-           AND coalesce(p.excluded, 0) = 0
+           AND {PARENT_EXCLUDED} = 0
            AND e.start_utc_ms < ?2 AND min({span_end}, ?2) > max(e.start_utc_ms, ?1)
          ORDER BY e.start_utc_ms"
     );

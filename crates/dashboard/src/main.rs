@@ -23,6 +23,7 @@ use twologit_ipc::model::{
     TotalsQuery,
 };
 use twologit_ipc::model::{ImportHint, ImportRecord, MediaViewsDaily, MediaViewsDailyQuery};
+use twologit_ipc::model::{MediaLibraryQuery, MediaLibraryRow};
 use twologit_ipc::model::{
     MediaServerKind, MediaServerRecord, MediaServerTest, PlexPin, PlexPinStatus, SecretString,
     StremioSettings, StremioStatus,
@@ -743,6 +744,14 @@ async fn media_views_daily(query: MediaViewsDailyQuery) -> CmdResult<MediaViewsD
     Ok(client.media_views_daily(&query).await?)
 }
 
+/// The media library (protocol 13): lifetime figures per show / movie /
+/// artist / ..., or per episode / track of one.
+#[tauri::command]
+async fn list_media(query: MediaLibraryQuery) -> CmdResult<Page<MediaLibraryRow>> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.list_media(&query).await?)
+}
+
 impl From<AutostartError> for CommandError {
     fn from(e: AutostartError) -> Self {
         Self {
@@ -947,6 +956,7 @@ fn main() {
             remove_import,
             import_accept_changes,
             media_views_daily,
+            list_media,
             list_music_services,
             add_music_service,
             remove_music_service,

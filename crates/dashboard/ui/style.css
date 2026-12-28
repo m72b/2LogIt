@@ -539,3 +539,16 @@ nav { border-image: var(--rule-down) 1; }
 .history-entry.is-hidden strong { color: var(--muted); text-decoration: line-through; }
 .history-form { display: grid; gap: 0.7rem; margin: 0.9rem 0 1.2rem; }
 .history-form input, .history-form select { width: 100%; }
+
+/* Merged entries (protocol 13) and the media library. */
+.merge-section { display: grid; gap: 0.6rem; margin: 0.6rem 0 1rem; }
+.merge-section input[type="search"] { min-width: 16rem; }
+.merge-results { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.merge-result small { margin-left: 0.4rem; }
+.merge-members { display: grid; gap: 0.4rem; margin: 0; padding: 0; list-style: none; }
+.merge-members li { display: flex; align-items: center; justify-content: space-between; gap: 0.9rem; padding: 0.4rem 0; background: var(--rule) bottom / 100% 1px no-repeat; }
+.merge-section h4 { margin: 0.4rem 0 0; font-size: 0.95rem; }
+.library { margin-top: 1.6rem; padding-top: 1.1rem; border-top: 1px solid; border-image: var(--rule) 1; }
+.library-tools { margin: 0.4rem 0 0.9rem; }
+.library-detail { display: grid; gap: 0.6rem; }
+.library-detail .table-wrap { margin: 0; }

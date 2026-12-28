@@ -12,7 +12,7 @@ use twologit_core::{
 };
 
 use crate::error::{Error, Result};
-use crate::{edits, queries, spans};
+use crate::{edits, merges, queries, spans};
 
 /// Longest manual entry: a day (longer ones are almost always typing errors).
 const MAX_ENTRY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -199,6 +199,17 @@ fn apply_in(
             spans::close_span(tx, *span_id, now, tz_at(now), EndReason::Stopped, now)?;
             span(tx, *span_id)
         }
+        HistoryEdit::Merge {
+            subject_id,
+            into_subject_id,
+        } => {
+            merges::merge(tx, *subject_id, *into_subject_id, now)?;
+            subject(tx, *into_subject_id)
+        }
+        HistoryEdit::Separate { subject_id } => {
+            merges::separate(tx, *subject_id)?;
+            subject(tx, *subject_id)
+        }
     }
 }
 
@@ -257,7 +268,7 @@ fn span(tx: &Connection, id: i64) -> Result<HistoryResult> {
 
 fn subject(tx: &Connection, id: i64) -> Result<HistoryResult> {
     queries::get_subject(tx, id)?
-        .map(HistoryResult::Subject)
+        .map(|s| HistoryResult::Subject(Box::new(s)))
         .ok_or_else(|| Error::NotFound(format!("item {id} does not exist")))
 }
 

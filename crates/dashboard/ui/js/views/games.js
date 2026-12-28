@@ -3,6 +3,7 @@ import { badge, el, emptyState, labeled, pager, select, table } from "../dom.js"
 import { dateInputToMs, formatDuration, formatTime, startOfTodayMs } from "../format.js";
 import { setGamesBadge } from "../nav-badge.js";
 import { mountView } from "../view.js";
+import { mergeSection } from "./merge.js";
 
 const PAGE = 50;
 const MAX_DAYS = 400; // the engine's limit for one games_daily request
@@ -282,6 +283,15 @@ export function games(container) {
         view.reload();
       });
       head.append(el("span", { class: "muted" }, `Only ${state.gameName || `game #${state.game}`}`), all);
+      const game = { id: Number(state.game), kind: "game", display_name: state.gameName || `game #${state.game}` };
+      parts.push(el("details", { class: "howto" }, el("summary", {}, "Merge with another game"), mergeSection(game, {
+        onChanged: (message, kept) => {
+          state.game = String(kept.id);
+          state.gameName = kept.display_name;
+          pendingNotice = { kind: "ok", text: message };
+          view.reload();
+        },
+      })));
     }
     let r;
     try {

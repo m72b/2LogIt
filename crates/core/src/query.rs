@@ -118,6 +118,11 @@ pub struct SubjectQuery {
     /// Include subjects the user excluded from tracking.
     #[serde(default)]
     pub include_excluded: bool,
+    /// Only the entries merged into this subject (protocol 13), excluded
+    /// ones included. Without it, merged entries are left out: they count
+    /// under the subject they are merged into.
+    #[serde(default)]
+    pub merged_into: Option<i64>,
     #[serde(default = "default_limit")]
     pub limit: u32,
     #[serde(default)]
@@ -130,6 +135,7 @@ impl Default for SubjectQuery {
             kind: None,
             search: None,
             include_excluded: false,
+            merged_into: None,
             limit: DEFAULT_PAGE_LIMIT,
             offset: 0,
         }
@@ -153,6 +159,36 @@ pub struct SubjectRecord {
     pub user_metadata: Option<Value>,
     pub created_utc_ms: UtcMillis,
     pub updated_utc_ms: UtcMillis,
+    /// The subject this one is merged into (protocol 13): its time counts
+    /// there.
+    #[serde(default)]
+    pub merged_into_subject_id: Option<i64>,
+    /// How many entries are merged into this one (list them with
+    /// `SubjectQuery::merged_into`).
+    #[serde(default)]
+    pub merged_count: u64,
+}
+
+/// The kinds a subject of `kind` may be merged with (protocol 13): the same
+/// kind, and movies with videos (the same film found once as a file or an
+/// online video). Groups (shows, artists, albums, podcasts) only merge with
+/// their own kind, so items always stay under a group of the right kind.
+pub fn mergeable_kinds(kind: SubjectKind) -> &'static [SubjectKind] {
+    match kind {
+        SubjectKind::Movie | SubjectKind::Video => &[SubjectKind::Movie, SubjectKind::Video],
+        SubjectKind::Application => &[SubjectKind::Application],
+        SubjectKind::Website => &[SubjectKind::Website],
+        SubjectKind::Game => &[SubjectKind::Game],
+        SubjectKind::MusicTrack => &[SubjectKind::MusicTrack],
+        SubjectKind::MusicAlbum => &[SubjectKind::MusicAlbum],
+        SubjectKind::Artist => &[SubjectKind::Artist],
+        SubjectKind::TvShow => &[SubjectKind::TvShow],
+        SubjectKind::TvEpisode => &[SubjectKind::TvEpisode],
+        SubjectKind::Podcast => &[SubjectKind::Podcast],
+        SubjectKind::PodcastEpisode => &[SubjectKind::PodcastEpisode],
+        SubjectKind::Audiobook => &[SubjectKind::Audiobook],
+        SubjectKind::Custom => &[SubjectKind::Custom],
+    }
 }
 
 // ---------------------------------------------------------------- spans
@@ -372,6 +408,19 @@ pub enum HistoryEdit {
     StopTimer {
         span_id: i64,
     },
+    /// Count `subject_id` as `into_subject_id` from now on, its past time
+    /// included (protocol 13). Nothing recorded changes; `separate` undoes
+    /// it. Entries already merged into `subject_id` move along. Answer: the
+    /// subject it was merged into.
+    Merge {
+        subject_id: i64,
+        into_subject_id: i64,
+    },
+    /// Undo a merge: `subject_id` counts on its own again. Answer: that
+    /// subject.
+    Separate {
+        subject_id: i64,
+    },
 }
 
 /// What a [`HistoryEdit`] changed, after the change.
@@ -379,7 +428,7 @@ pub enum HistoryEdit {
 #[serde(untagged)]
 pub enum HistoryResult {
     Span(Box<SpanDetail>),
-    Subject(SubjectRecord),
+    Subject(Box<SubjectRecord>),
     Categories(Vec<CategoryRecord>),
 }
 
@@ -938,6 +987,105 @@ pub struct MediaSessionRecord {
     pub open: bool,
     pub confidence: Confidence,
     pub end_reason: Option<EndReason>,
+}
+
+/// What the rows of `list_media` are (protocol 13).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaLevel {
+    /// Shows, artists, podcasts, movies, videos, audiobooks: the groups of
+    /// `media_daily`.
+    #[default]
+    Group,
+    /// Episodes, tracks, movies, videos: what was played.
+    Item,
+}
+
+/// Order of `list_media` rows (protocol 13). Ties go by name, then id.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaSort {
+    /// Most playing time first (then most views).
+    #[default]
+    Time,
+    /// Most recently played or viewed first.
+    LastPlayed,
+    /// By name, A to Z.
+    Name,
+    /// Most plays plus views first.
+    Plays,
+}
+
+/// Parameters of `list_media` (protocol 13): lifetime figures per show,
+/// movie, artist, ... (`group`) or per episode, track, ... (`item`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaLibraryQuery {
+    /// Only these media types (of the group); empty = all.
+    #[serde(default)]
+    pub media_types: Vec<MediaType>,
+    #[serde(default)]
+    pub level: MediaLevel,
+    /// Only the items of this group (implies `level: item`).
+    #[serde(default)]
+    pub group_subject_id: Option<i64>,
+    /// Case-insensitive part of the name (for items also of the group's name).
+    #[serde(default)]
+    pub search: Option<String>,
+    #[serde(default)]
+    pub sort: MediaSort,
+    #[serde(default = "default_limit")]
+    pub limit: u32,
+    #[serde(default)]
+    pub offset: u64,
+}
+
+impl Default for MediaLibraryQuery {
+    fn default() -> Self {
+        Self {
+            media_types: Vec::new(),
+            level: MediaLevel::Group,
+            group_subject_id: None,
+            search: None,
+            sort: MediaSort::Time,
+            limit: DEFAULT_PAGE_LIMIT,
+            offset: 0,
+        }
+    }
+}
+
+/// One show / movie / artist / ... (or one episode / track / ...) with its
+/// lifetime figures (`list_media`). Excluded, merged and hidden plays are
+/// left out exactly as in `media_daily`, and merged entries count under the
+/// entry they are merged into.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaLibraryRow {
+    pub subject_id: i64,
+    pub subject_kind: SubjectKind,
+    pub media_type: MediaType,
+    pub name: String,
+    /// For items: the group (show, artist, podcast), if it has one.
+    pub group_subject_id: Option<i64>,
+    pub group_name: Option<String>,
+    /// Union of all playing time across sources (the same playback seen by
+    /// two sources counts once); open playback up to now. For a period,
+    /// `media_daily` gives the same figure as the sum of its rows.
+    pub total_ms: i64,
+    /// Separate sessions after merging overlaps.
+    pub session_count: u64,
+    /// Recorded plays (spans) from every source.
+    pub play_count: u64,
+    /// Views without a duration (YouTube history); never part of `total_ms`.
+    pub view_count: u64,
+    /// Distinct items played or viewed (episodes, tracks; 1 for an item).
+    pub item_count: u64,
+    pub first_played_utc_ms: Option<UtcMillis>,
+    /// Latest end of playback or latest view.
+    pub last_played_utc_ms: Option<UtcMillis>,
+    pub playing_now: bool,
+    /// Services the plays and views came from (see [`service_of`]).
+    pub services: Vec<String>,
+    /// Entries merged into this one (see `SubjectQuery::merged_into`).
+    pub merged_count: u64,
 }
 
 /// `get_media_settings` / `set_media_settings` (`[media]` in
@@ -1947,5 +2095,49 @@ mod tests {
         assert!(check_limit(0).is_err());
         assert!(check_limit(501).is_err());
         assert!(check_limit(500).is_ok());
+    }
+
+    #[test]
+    fn merge_and_library_wire_forms() {
+        let edit: HistoryEdit =
+            serde_json::from_str(r#"{"action":"merge","subject_id":3,"into_subject_id":4}"#)
+                .unwrap();
+        assert_eq!(
+            edit,
+            HistoryEdit::Merge {
+                subject_id: 3,
+                into_subject_id: 4
+            }
+        );
+        let edit: HistoryEdit =
+            serde_json::from_str(r#"{"action":"separate","subject_id":3}"#).unwrap();
+        assert_eq!(edit, HistoryEdit::Separate { subject_id: 3 });
+        let q: SubjectQuery = serde_json::from_str(r#"{"merged_into":4}"#).unwrap();
+        assert_eq!(q.merged_into, Some(4));
+        let q: MediaLibraryQuery = serde_json::from_str("{}").unwrap();
+        assert_eq!(q, MediaLibraryQuery::default());
+        let q: MediaLibraryQuery = serde_json::from_str(
+            r#"{"media_types":["show"],"level":"item","sort":"last_played","search":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (q.level, q.sort, q.media_types),
+            (
+                MediaLevel::Item,
+                MediaSort::LastPlayed,
+                vec![MediaType::Show]
+            )
+        );
+    }
+
+    #[test]
+    fn mergeable_kinds_are_symmetric() {
+        for kind in SubjectKind::ALL {
+            assert!(mergeable_kinds(*kind).contains(kind));
+            for other in mergeable_kinds(*kind) {
+                assert!(mergeable_kinds(*other).contains(kind), "{kind} {other}");
+            }
+        }
+        assert!(!mergeable_kinds(SubjectKind::TvShow).contains(&SubjectKind::Movie));
     }
 }

@@ -70,6 +70,7 @@
     "allow-remove-import",
     "allow-import-accept-changes",
     "allow-media-views-daily",
+    "allow-list-media",
     "allow-list-music-services",
     "allow-add-music-service",
     "allow-remove-music-service",

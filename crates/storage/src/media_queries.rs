@@ -19,15 +19,20 @@
 //!   local midnight are split.
 //!
 //! Excluded spans, excluded items and items whose group is excluded are left
-//! out; merged spans are ignored; open spans run until `now`.
+//! out; merged spans are ignored; open spans run until `now`. Entries the
+//! user merged (ADR 0011) count under the entry they are merged into.
+//!
+//! [`list_media`] gives the same figures for all time, one row per group or
+//! item, streaming the spans in order so only one group is held at a time.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::{Connection, params};
 use twologit_core::query::{
-    MAX_MEDIA_DAY_ROWS, MediaDaily, MediaDailyQuery, MediaDayRow, MediaSessionRecord,
-    MediaSessionsQuery, MediaType, MediaViewDayRow, MediaViewsDaily, MediaViewsDailyQuery, Page,
-    check_limit, service_of,
+    MAX_MEDIA_DAY_ROWS, MAX_SEARCH_LEN, MediaDaily, MediaDailyQuery, MediaDayRow, MediaLevel,
+    MediaLibraryQuery, MediaLibraryRow, MediaSessionRecord, MediaSessionsQuery, MediaSort,
+    MediaType, MediaViewDayRow, MediaViewsDaily, MediaViewsDailyQuery, Page, check_limit,
+    service_of,
 };
 use twologit_core::{Confidence, EndReason, SubjectKind, UtcMillis, ValidationError};
 
@@ -88,6 +93,42 @@ fn media_spans(
     subject_id: Option<i64>,
     now: UtcMillis,
 ) -> Result<Vec<MediaSpan>> {
+    let mut out = Vec::new();
+    for_each_media_span(conn, from, to, subject_id, SpanOrder::None, now, |span| {
+        out.push(span);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Row order of [`for_each_media_span`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpanOrder {
+    None,
+    /// By group, then start.
+    Group,
+    /// By item, then start.
+    Item,
+}
+
+/// Calls `f` for each media span overlapping `[from, to)` (optionally of one
+/// group or item) without collecting them. Items and groups are those the
+/// time counts under: merged entries resolve to their target, and the group
+/// is that of the (resolved) item, itself resolved.
+fn for_each_media_span(
+    conn: &Connection,
+    from: i64,
+    to: i64,
+    subject_id: Option<i64>,
+    order: SpanOrder,
+    now: UtcMillis,
+    mut f: impl FnMut(MediaSpan) -> Result<()>,
+) -> Result<()> {
+    let order = match order {
+        SpanOrder::None => "",
+        SpanOrder::Group => "ORDER BY coalesce(p.id, s.id), e.start_utc_ms",
+        SpanOrder::Item => "ORDER BY s.id, e.start_utc_ms",
+    };
     // The group is the item's parent when the item is an episode or track
     // whose parent is a show / artist / album; otherwise the item itself.
     let sql = format!(
@@ -101,13 +142,12 @@ fn media_spans(
          FROM activity_effective AS e
          JOIN activity_spans AS a ON a.id = e.id
          JOIN subjects AS s ON s.id = e.subject_id
-         LEFT JOIN subjects AS p ON p.id = s.parent_subject_id
-              AND s.kind IN ('tv_episode', 'music_track', 'podcast_episode')
-              AND p.kind IN ('tv_show', 'artist', 'music_album', 'podcast')
+         {GROUP_JOIN}
          WHERE e.kind = 'media_playback' AND e.excluded = 0 AND e.status <> 'merged'
-           AND coalesce(p.excluded, 0) = 0
+           AND {GROUP_EXCLUDED} = 0
            AND e.start_utc_ms < ?3 AND {END} > ?2
-           AND (?4 IS NULL OR s.id = ?4 OR p.id = ?4)"
+           AND (?4 IS NULL OR s.id = ?4 OR p.id = ?4)
+         {order}"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params![now, from, to, subject_id], |r| {
@@ -137,7 +177,6 @@ fn media_spans(
             ),
         ))
     })?;
-    let mut out = Vec::new();
     for row in rows {
         let (
             (span_id, source, start, end, tz_min, open),
@@ -152,7 +191,7 @@ fn media_spans(
             (Some(id), Some(kind), Some(name)) => (id, parse_kind(&kind)?, name),
             _ => (item_id, item_kind, item_name.clone()),
         };
-        out.push(MediaSpan {
+        f(MediaSpan {
             span_id,
             source,
             start,
@@ -170,9 +209,42 @@ fn media_spans(
             meta,
             confidence,
             end_reason,
-        });
+        })?;
     }
-    Ok(out)
+    Ok(())
+}
+
+/// The group of the media item `s`: `p0` its own show / artist / album /
+/// podcast, `p` the one it counts under (where `p0` is merged into, else
+/// `p0`). Groups only merge with their own kind.
+const GROUP_JOIN: &str = "LEFT JOIN subjects AS p0 ON p0.id = s.parent_subject_id
+              AND s.kind IN ('tv_episode', 'music_track', 'podcast_episode')
+              AND p0.kind IN ('tv_show', 'artist', 'music_album', 'podcast')
+         LEFT JOIN subject_merges AS pm ON pm.subject_id = p0.id
+         LEFT JOIN subjects AS p ON p.id = coalesce(pm.into_subject_id, p0.id)";
+
+/// The group of [`GROUP_JOIN`] is hidden (0 without a group).
+const GROUP_EXCLUDED: &str = "coalesce(p0.excluded OR p.excluded, 0)";
+
+/// Views (`media_views`) resolved like spans: `s0` the item viewed, `s` the
+/// item it counts under, `p` its group. Left out: hidden by an import, the
+/// item or its target excluded, its group (or, when merged, its own group)
+/// excluded.
+fn views_sql(columns: &str, filter: &str) -> String {
+    format!(
+        "SELECT {columns}
+         FROM media_views AS v
+         JOIN subjects AS s0 ON s0.id = v.subject_id
+         LEFT JOIN subject_merges AS vm ON vm.subject_id = s0.id
+         JOIN subjects AS s ON s.id = coalesce(vm.into_subject_id, s0.id)
+         {GROUP_JOIN}
+         WHERE v.hidden_by_import IS NULL AND s0.excluded = 0 AND s.excluded = 0
+           AND {GROUP_EXCLUDED} = 0
+           AND (vm.subject_id IS NULL OR NOT EXISTS (
+               SELECT 1 FROM subject_effective AS g
+               WHERE g.id = s0.parent_subject_id AND g.excluded = 1))
+           AND {filter}"
+    )
 }
 
 /// Common checks of a `[from, to)` range: ordered, 1970..3000, at most
@@ -417,19 +489,13 @@ fn media_views_daily_in(conn: &Connection, q: &MediaViewsDailyQuery) -> Result<M
         .into());
     }
     let types: BTreeSet<MediaType> = q.media_types.iter().copied().collect();
-    let mut stmt = conn.prepare(
-        "SELECT v.viewed_utc_ms, v.tz_offset_min, v.channel, v.source_id,
+    let mut stmt = conn.prepare(&views_sql(
+        "v.viewed_utc_ms, v.tz_offset_min, v.channel, v.source_id,
                 s.id, s.kind, coalesce(s.user_name, s.detected_name),
-                p.id, p.kind, coalesce(p.user_name, p.detected_name)
-         FROM media_views AS v
-         JOIN subjects AS s ON s.id = v.subject_id
-         LEFT JOIN subjects AS p ON p.id = s.parent_subject_id
-              AND s.kind IN ('tv_episode', 'music_track', 'podcast_episode')
-              AND p.kind IN ('tv_show', 'artist', 'music_album', 'podcast')
-         WHERE v.hidden_by_import IS NULL AND s.excluded = 0 AND coalesce(p.excluded, 0) = 0
-           AND v.viewed_utc_ms >= ?1 AND v.viewed_utc_ms < ?2
+                p.id, p.kind, coalesce(p.user_name, p.detected_name)",
+        "v.viewed_utc_ms >= ?1 AND v.viewed_utc_ms < ?2
            AND (?3 IS NULL OR s.id = ?3 OR p.id = ?3)",
-    )?;
+    ))?;
     let rows = stmt.query_map(params![q.from_ms, q.to_ms, q.subject_id], |r| {
         Ok((
             (
@@ -507,6 +573,320 @@ fn media_views_daily_in(conn: &Connection, q: &MediaViewsDailyQuery) -> Result<M
     })
 }
 
+// ---------------------------------------------------------------- library (protocol 13)
+
+/// Lifetime figures of one group or item, built while its spans stream by.
+struct LibraryAcc {
+    row: MediaLibraryRow,
+    /// The current run of overlapping playback (spans arrive by start).
+    run: Option<(i64, i64)>,
+    items: BTreeSet<i64>,
+    services: BTreeSet<String>,
+}
+
+impl LibraryAcc {
+    fn new(
+        id: i64,
+        kind: SubjectKind,
+        name: String,
+        group: Option<(i64, SubjectKind, String)>,
+    ) -> Self {
+        let media_type = media_type_of(group.as_ref().map_or(kind, |g| g.1));
+        let (group_subject_id, group_name) = match group {
+            Some((gid, _, gname)) => (Some(gid), Some(gname)),
+            None => (None, None),
+        };
+        Self {
+            row: MediaLibraryRow {
+                subject_id: id,
+                subject_kind: kind,
+                media_type,
+                name,
+                group_subject_id,
+                group_name,
+                total_ms: 0,
+                session_count: 0,
+                play_count: 0,
+                view_count: 0,
+                item_count: 0,
+                first_played_utc_ms: None,
+                last_played_utc_ms: None,
+                playing_now: false,
+                services: Vec::new(),
+                merged_count: 0,
+            },
+            run: None,
+            items: BTreeSet::new(),
+            services: BTreeSet::new(),
+        }
+    }
+
+    fn add_span(&mut self, span: &MediaSpan) {
+        let r = &mut self.row;
+        r.play_count += 1;
+        r.playing_now |= span.open;
+        r.first_played_utc_ms = Some(
+            r.first_played_utc_ms
+                .map_or(span.start, |t| t.min(span.start)),
+        );
+        r.last_played_utc_ms = Some(r.last_played_utc_ms.map_or(span.end, |t| t.max(span.end)));
+        self.items.insert(span.item_id);
+        self.services.insert(service_of(&span.source).to_owned());
+        // Same union as `queries::union`, one run at a time.
+        self.run = match self.run {
+            Some((s, e)) if span.start <= e => Some((s, e.max(span.end))),
+            Some((s, e)) => {
+                r.total_ms += e - s;
+                r.session_count += 1;
+                Some((span.start, span.end))
+            }
+            None => Some((span.start, span.end)),
+        };
+    }
+
+    fn add_views(&mut self, views: ViewAcc) {
+        let r = &mut self.row;
+        r.view_count += views.count;
+        r.first_played_utc_ms = Some(
+            r.first_played_utc_ms
+                .map_or(views.first, |t| t.min(views.first)),
+        );
+        r.last_played_utc_ms = Some(
+            r.last_played_utc_ms
+                .map_or(views.last, |t| t.max(views.last)),
+        );
+        self.items.extend(views.items);
+        self.services.extend(views.services);
+    }
+
+    fn finish(mut self) -> MediaLibraryRow {
+        if let Some((s, e)) = self.run {
+            self.row.total_ms += e - s;
+            self.row.session_count += 1;
+        }
+        self.row.item_count = self.items.len() as u64;
+        self.row.services = self.services.into_iter().collect();
+        self.row
+    }
+}
+
+/// Views of one group or item.
+struct ViewAcc {
+    count: u64,
+    first: i64,
+    last: i64,
+    items: BTreeSet<i64>,
+    services: BTreeSet<String>,
+    kind: SubjectKind,
+    name: String,
+    group: Option<(i64, SubjectKind, String)>,
+}
+
+/// Every show / movie / artist / ... (or episode / track / ...) with its
+/// lifetime playing time, plays and views. Same rules as [`media_daily`]
+/// (union across sources, exclusions, merges), for all time: the spans
+/// stream ordered by group (or item) and start, so memory holds one group's
+/// items plus the finished rows, never the spans.
+pub fn list_media(
+    conn: &Connection,
+    q: &MediaLibraryQuery,
+    now: UtcMillis,
+) -> Result<Page<MediaLibraryRow>> {
+    snapshot(conn, |c| list_media_in(c, q, now))
+}
+
+fn list_media_in(
+    conn: &Connection,
+    q: &MediaLibraryQuery,
+    now: UtcMillis,
+) -> Result<Page<MediaLibraryRow>> {
+    check_limit(q.limit)?;
+    let offset = usize::try_from(offset_param(q.offset)?).unwrap_or(usize::MAX);
+    if q.media_types.len() > MediaType::ALL.len() {
+        return Err(ValidationError::new(
+            "media_types",
+            format!("at most {} entries", MediaType::ALL.len()),
+        )
+        .into());
+    }
+    let search = match q.search.as_deref().map(str::trim) {
+        Some(s) if s.chars().count() > MAX_SEARCH_LEN => {
+            return Err(ValidationError::new(
+                "search",
+                format!("longer than {MAX_SEARCH_LEN} characters"),
+            )
+            .into());
+        }
+        Some("") | None => None,
+        Some(s) => Some(s.to_lowercase()),
+    };
+    let types: BTreeSet<MediaType> = q.media_types.iter().copied().collect();
+    let by_item = q.level == MediaLevel::Item || q.group_subject_id.is_some();
+    // Item level keys by the item, group level by the group.
+    let key_of = |item: i64, group: Option<i64>| if by_item { item } else { group.unwrap_or(item) };
+
+    let mut views: HashMap<i64, ViewAcc> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(&views_sql(
+            "v.viewed_utc_ms, v.source_id, s.id, s.kind, coalesce(s.user_name, s.detected_name),
+                p.id, p.kind, coalesce(p.user_name, p.detected_name)",
+            "(?1 IS NULL OR s.id = ?1 OR p.id = ?1)",
+        ))?;
+        let rows = stmt.query_map([q.group_subject_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+            ))
+        })?;
+        for row in rows {
+            let (at, source, item, kind, name, gid, gkind, gname) = row?;
+            let kind = parse_kind(&kind)?;
+            let group = match (gid, gkind, gname) {
+                (Some(id), Some(k), Some(n)) => Some((id, parse_kind(&k)?, n)),
+                _ => None,
+            };
+            let key = key_of(item, group.as_ref().map(|g| g.0));
+            let acc = views.entry(key).or_insert_with(|| {
+                let (kind, name, group) = match (&group, by_item) {
+                    // Group level: the row is the group itself.
+                    (Some((_, gk, gn)), false) => (*gk, gn.clone(), None),
+                    _ => (kind, name.clone(), group.clone()),
+                };
+                ViewAcc {
+                    count: 0,
+                    first: at,
+                    last: at,
+                    items: BTreeSet::new(),
+                    services: BTreeSet::new(),
+                    kind,
+                    name,
+                    group,
+                }
+            });
+            acc.count += 1;
+            acc.first = acc.first.min(at);
+            acc.last = acc.last.max(at);
+            acc.items.insert(item);
+            acc.services.insert(service_of(&source).to_owned());
+        }
+    }
+
+    let mut rows: Vec<MediaLibraryRow> = Vec::new();
+    let mut current: Option<(i64, LibraryAcc)> = None;
+    let order = if by_item {
+        SpanOrder::Item
+    } else {
+        SpanOrder::Group
+    };
+    for_each_media_span(
+        conn,
+        i64::MIN,
+        i64::MAX,
+        q.group_subject_id,
+        order,
+        now,
+        |span| {
+            let has_group = span.group_id != span.item_id;
+            let key = key_of(span.item_id, has_group.then_some(span.group_id));
+            if current.as_ref().is_none_or(|(k, _)| *k != key) {
+                if let Some((k, acc)) = current.take() {
+                    rows.push(finish_with_views(acc, views.remove(&k)));
+                }
+                let acc = if by_item {
+                    let group = has_group
+                        .then(|| (span.group_id, span.group_kind, span.group_name.clone()));
+                    LibraryAcc::new(span.item_id, span.item_kind, span.item_name.clone(), group)
+                } else {
+                    LibraryAcc::new(
+                        span.group_id,
+                        span.group_kind,
+                        span.group_name.clone(),
+                        None,
+                    )
+                };
+                current = Some((key, acc));
+            }
+            if let Some((_, acc)) = current.as_mut() {
+                acc.add_span(&span);
+            }
+            Ok(())
+        },
+    )?;
+    if let Some((k, acc)) = current.take() {
+        rows.push(finish_with_views(acc, views.remove(&k)));
+    }
+    // Entries with views only (YouTube videos never played here).
+    for (key, v) in views {
+        let mut acc = LibraryAcc::new(key, v.kind, v.name.clone(), v.group.clone());
+        acc.add_views(v);
+        rows.push(acc.finish());
+    }
+
+    rows.retain(|r| {
+        (types.is_empty() || types.contains(&r.media_type))
+            && search.as_deref().is_none_or(|needle| {
+                r.name.to_lowercase().contains(needle)
+                    || r.group_name
+                        .as_deref()
+                        .is_some_and(|g| g.to_lowercase().contains(needle))
+            })
+    });
+    let by_name = |a: &MediaLibraryRow, b: &MediaLibraryRow| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then(a.subject_id.cmp(&b.subject_id))
+    };
+    match q.sort {
+        MediaSort::Time => rows.sort_by(|a, b| {
+            b.total_ms
+                .cmp(&a.total_ms)
+                .then(b.view_count.cmp(&a.view_count))
+                .then_with(|| by_name(a, b))
+        }),
+        MediaSort::LastPlayed => rows.sort_by(|a, b| {
+            b.last_played_utc_ms
+                .cmp(&a.last_played_utc_ms)
+                .then_with(|| by_name(a, b))
+        }),
+        MediaSort::Name => rows.sort_by(by_name),
+        MediaSort::Plays => rows.sort_by(|a, b| {
+            (b.play_count + b.view_count)
+                .cmp(&(a.play_count + a.view_count))
+                .then_with(|| by_name(a, b))
+        }),
+    }
+    let total = rows.len() as u64;
+    let mut items: Vec<MediaLibraryRow> = rows
+        .into_iter()
+        .skip(offset)
+        .take(q.limit as usize)
+        .collect();
+    let mut count =
+        conn.prepare_cached("SELECT count(*) FROM subject_merges WHERE into_subject_id = ?1")?;
+    for row in &mut items {
+        row.merged_count = count.query_row([row.subject_id], |r| r.get::<_, i64>(0))? as u64;
+    }
+    Ok(Page {
+        items,
+        total,
+        limit: q.limit,
+        offset: q.offset,
+    })
+}
+
+fn finish_with_views(mut acc: LibraryAcc, views: Option<ViewAcc>) -> MediaLibraryRow {
+    if let Some(v) = views {
+        acc.add_views(v);
+    }
+    acc.finish()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
