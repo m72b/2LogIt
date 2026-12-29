@@ -34,6 +34,10 @@ The first release is not out yet. When it is:
 * [Connect Trakt](docs/guides/trakt-setup.md)
 * [Record the sites you use](docs/guides/website-tracking.md)
 
+## License
+
+2LogIt is licensed under the [GNU General Public License v3.0](LICENSE) (GPL-3.0-only). You may use, change and share it under that license; if you share a changed version, you must share its source code under the same license. The open-source parts it contains keep their own licenses, which are installed with the app.
+
 ## Contact
 
 Open an [issue](https://github.com/m72b/2LogIt/issues). Please do not post your history or account details there.

@@ -39,11 +39,11 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
@@ -108,7 +108,7 @@ jobs:
           cp "$INSTALLER" "$RUNNER_TEMP/build/"
           sha256sum "$RUNNER_TEMP/build/"*.exe
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned
           path: ${{ runner.temp }}/build/*
@@ -122,16 +122,16 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       # For reading the database (node:sqlite).
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: unsigned
           path: ${{ runner.temp }}/unsigned
@@ -140,7 +140,16 @@ jobs:
         shell: pwsh
         env:
           VERSION: ${{ needs.build.outputs.version }}
-        run: tools/release/test-install.ps1 -Installer "$env:RUNNER_TEMP\unsigned\2LogIt_$($env:VERSION)_x64-setup.exe"
+        run: tools/release/test-install.ps1 -Installer "$env:RUNNER_TEMP\unsigned\2LogIt_$($env:VERSION)_x64-setup.exe" -Picture "$env:RUNNER_TEMP\dashboard.png"
+
+      # The empty app on the test machine, to look at before approving a release.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: picture
+          path: ${{ runner.temp }}/dashboard.png
+          if-no-files-found: ignore
+          retention-days: 7
 
   sign:
     needs: [build, test]
@@ -155,15 +164,15 @@ jobs:
       VERSION: ${{ needs.build.outputs.version }}
     steps:
       # For the public key, the locked CLI version and the scripts.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: unsigned
           path: ${{ runner.temp }}/unsigned
@@ -203,7 +212,7 @@ jobs:
           printf '%s' "$SIGNATURE" > "$release/$ASSET.sig"
           cp "$RUNNER_TEMP/unsigned/notes.txt" "$release/notes.txt"
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
           path: ${{ runner.temp }}/release/*
@@ -218,7 +227,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
           path: release

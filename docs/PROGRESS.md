@@ -112,6 +112,13 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### Licence, build tools and window check (2026-12-29, 0.9.1)
+
+* 2LogIt is now GPL-3.0-only, like GameLobbies (the owner's decision). The licence and the licences of the open-source parts are installed with the app. Before, `Cargo.toml` said MIT without a licence file.
+* The GitHub workflows use current versions of their actions (Node 24), pinned to commits.
+* The installer test also opens the app's window after an update and keeps a picture of it.
+* Two tests of 0.9.0 failed on GitHub and are corrected: one did not expect Windows line endings, the other expected a sign-in start list that a fresh Windows account does not have. The app was not affected.
+
 ### Updates in the app (2026-12-29, 0.9.0)
 
 * **Settings > General > Updates** shows the version, checks GitHub, shows the release notes and installs. The app asks once whether it may check every day; until then, and after a No, it goes online only when **Check for updates** is pressed.

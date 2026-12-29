@@ -1,8 +1,8 @@
 # Installs, updates and uninstalls 2LogIt for real, with its engine running.
-#   test-install.ps1 -Installer <2LogIt_x.y.z_x64-setup.exe>
+#   test-install.ps1 -Installer <2LogIt_x.y.z_x64-setup.exe> [-Picture <file.png>]
 # Only for the throwaway Windows machines of GitHub Actions: it installs into this Windows
 # account and deletes the 2LogIt data in it.
-param([Parameter(Mandatory)][string]$Installer)
+param([Parameter(Mandatory)][string]$Installer, [string]$Picture)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
   throw 'This test deletes 2LogIt data. It only runs on a GitHub-hosted machine.'
@@ -59,6 +59,7 @@ function Read-Database([string]$sql) {
 }
 # As the app sets them up on its first start.
 function Set-Registrations {
+  if (-not (Test-Path $runKey)) { New-Item $runKey -Force | Out-Null } # missing on a fresh account
   Set-ItemProperty $runKey '2LogIt' "`"$engine`" --autostart"
   New-Item $appKey -Force | Out-Null
   Set-ItemProperty $appKey 'AutostartInitialized' 1 -Type DWord
@@ -77,6 +78,7 @@ whoami /groups | Select-String 'Mandatory Label' | ForEach-Object { Write-Host $
 Write-Host '--- first installation'
 Check ((Invoke-Setup $Installer '/S') -eq 0) 'installs'
 Check ((Test-Path $engine) -and (Test-Path "$dir\2logit-dashboard.exe")) 'both programs are there'
+Check ((Test-Path "$dir\LICENSE.txt") -and (Test-Path "$dir\THIRD-PARTY-NOTICES.txt")) 'with the licences'
 Check (-not (Get-Engine)) 'a first installation starts nothing by itself'
 Set-Registrations
 Start-Engine
@@ -131,6 +133,25 @@ Check (-not (Get-Process -Id $old -ErrorAction SilentlyContinue)) 'the old engin
 Check (Wait-Until { (Get-Count 'IPC server listening') -gt $starts }) 'the engine runs again'
 Check (Wait-Until { [bool](Get-Dashboard) }) 'the dashboard opens again'
 Check ([bool](Get-Run) -and (Get-ItemProperty $appKey).UpdateCheckDaily -eq 1) 'the settings stay'
+Check (Wait-Until { (Get-Dashboard).MainWindowTitle -eq '2LogIt' }) 'its window is open'
+# What a screen reader sees, so the page itself is there and not only a window.
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+function Get-WindowNames {
+  $window = [Windows.Automation.AutomationElement]::FromHandle((Get-Dashboard).MainWindowHandle)
+  @($window.FindAll('Descendants', [Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name } | Where-Object { $_ })
+}
+$loaded = Wait-Until { $names = Get-WindowNames; ($names -contains 'Overview') -and ($names -contains 'Settings') } 40
+Write-Host "in the window: $((Get-WindowNames | Select-Object -Unique -First 40) -join ' | ')"
+Check $loaded 'the page is loaded'
+Start-Sleep -Seconds 4
+Check ([bool](Get-Dashboard) -and (Get-Dashboard).Responding) 'and it stays open and answers'
+if ($Picture) {
+  Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+  $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+  $image = [Drawing.Bitmap]::new($screen.Width, $screen.Height)
+  [Drawing.Graphics]::FromImage($image).CopyFromScreen($screen.Location, [Drawing.Point]::Empty, $screen.Size)
+  $image.Save($Picture, [Drawing.Imaging.ImageFormat]::Png)
+}
 Get-Dashboard | Stop-Process -Force
 Check (Wait-Until { -not (Get-Dashboard) }) 'the dashboard is closed for the next step'
 
@@ -148,7 +169,7 @@ Start-Engine
 Write-Host '--- uninstalling'
 Check ((Invoke-Setup "$dir\uninstall.exe" "/S _?=$dir") -eq 0) 'uninstalls a running copy'
 Check (-not (Get-Engine)) 'the engine is stopped'
-Check (-not (Test-Path $engine) -and -not (Test-Path "$dir\2logit-dashboard.exe")) 'the programs are gone'
+Check (-not (Test-Path $engine) -and -not (Test-Path "$dir\2logit-dashboard.exe") -and -not (Test-Path "$dir\LICENSE.txt")) 'the programs are gone'
 Check (-not (Get-Run) -and -not (Test-Path $appKey) -and -not (Test-Path $chromeKey)) 'the registrations are gone'
 Check (Test-Path $edgeKey) "somebody else's registration stays"
 Check (-not (Test-Path "$dir\browser")) 'the browser helper is gone'

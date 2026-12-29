@@ -6,7 +6,7 @@ For maintainers. `.github/workflows/release.yml` builds, signs and publishes the
 
 ## Test the installer build
 
-On GitHub, open **Actions > Release > Run workflow**. This builds the unsigned installer from the chosen branch and keeps it as the artifact `unsigned` for seven days. A second, clean Windows machine then installs it, updates a running copy and uninstalls it (`tools/release/test-install.ps1`, which refuses to run anywhere else). It cannot click through the installer's pages: before a release, update an older version once by hand on a spare PC or virtual machine, with **Uninstall before installing** selected. Nothing is signed or published.
+On GitHub, open **Actions > Release > Run workflow**. This builds the unsigned installer from the chosen branch and keeps it as the artifact `unsigned` for seven days. A second, clean Windows machine then installs it, updates a running copy and uninstalls it (`tools/release/test-install.ps1`, which refuses to run anywhere else). It cannot click through the installer's pages: before a release, update an older version once by hand on a spare PC or virtual machine, with **Uninstall before installing** selected. The artifact `picture` shows the app's window on that machine. Nothing is signed or published.
 
 On your PC (Node 24 and Rust):
 

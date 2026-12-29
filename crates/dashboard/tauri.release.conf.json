@@ -6,6 +6,7 @@
     "targets": ["nsis"],
     "externalBin": ["../../target/release-input/2logit-engine"],
     "resources": {
+      "../../LICENSE": "LICENSE.txt",
       "../../target/release-input/THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt"
     },
     "windows": {

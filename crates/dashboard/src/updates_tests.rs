@@ -168,7 +168,7 @@ fn only_the_version_the_user_saw_is_installed() {
 /// line, which a `2logit:` link controls.
 #[test]
 fn our_command_line_never_reaches_the_installer() {
-    let code = include_str!("updates.rs");
+    let code = include_str!("updates.rs").replace("\r\n", "\n");
     assert_eq!(code.matches(".updater_builder()").count(), 1);
     assert!(code.contains(".restart_after_install(false)\n        .installer_arg(\"/R\")"));
 }
