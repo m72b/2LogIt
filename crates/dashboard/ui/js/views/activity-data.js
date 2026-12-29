@@ -20,6 +20,30 @@ export async function spansBetween(from, to, kind) {
   return spans;
 }
 
+// The entries of a year (or any long period), month by month: a long history would need
+// ever slower pages otherwise. Newest first, like spansBetween; an entry that crosses
+// into the next month is kept once. onMonth(date) reports the month being read.
+export async function spansByMonth(start, end, kinds, onMonth = () => {}) {
+  const seen = new Set();
+  const spans = [];
+  let to = new Date(end);
+  while (to > start) {
+    const first = new Date(to.getFullYear(), to.getMonth(), 1);
+    const from = new Date(Math.max(+start, +first < +to ? +first : +new Date(to.getFullYear(), to.getMonth() - 1, 1)));
+    if (+from <= Date.now()) {
+      onMonth(from);
+      const pages = await Promise.all(kinds.map((kind) => spansBetween(+from, +to, kind)));
+      for (const span of pages.flat()) {
+        if (seen.has(span.id)) continue;
+        seen.add(span.id);
+        spans.push(span);
+      }
+    }
+    to = from;
+  }
+  return spans;
+}
+
 const dayKey = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 
 export async function dailyTotals(from, to, view) {

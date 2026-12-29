@@ -544,8 +544,35 @@ async fn add_to_firefox() -> CmdResult<()> {
 
 // ---- file imports (protocol 7) ----
 
+/// The answer when none of the chosen files could be imported. A file that has
+/// a problem says more than one that merely holds no history (most parts of a
+/// split Takeout export hold only videos).
+fn import_refusal(refusals: Vec<IpcError>) -> CommandError {
+    let count = refusals.len();
+    let problem = refusals.into_iter().reduce(|a, b| match a {
+        IpcError::Remote {
+            code: ErrorCode::NotFound,
+            ..
+        } => b,
+        _ => a,
+    });
+    let mut error = CommandError::from(problem.unwrap_or(IpcError::Timeout));
+    if count > 1 {
+        error.message = if error.code == "not_found" {
+            format!(
+                "none of the {count} chosen files contains a YouTube watch history. Choose all \
+                 parts of the export, and check that \"history\" was selected in Google Takeout"
+            )
+        } else {
+            format!("in one of the {count} chosen files: {}", error.message)
+        };
+    }
+    error
+}
+
 /// Pick a Spotify / YouTube history file in the Windows file dialog and
-/// start importing it. The path goes from the dialog straight to the engine
+/// start importing it. Of several chosen files (the parts of a Takeout
+/// export) the first one with a history is imported. The path goes from the dialog straight to the engine
 /// and is never given to the page (so the page cannot make the engine read
 /// any file it names). Returns `null` if the user closed the dialog.
 #[tauri::command]
@@ -570,7 +597,7 @@ async fn import_pick_file(
     let reset = Reset;
     let kind = kind.unwrap_or_default();
     let owner = window.hwnd().ok().map(|h| h.0 as isize);
-    let picked = file_dialog::pick_history_file(owner, kind)
+    let picked = file_dialog::pick_history_files(owner, kind)
         .await
         .map_err(|message| CommandError {
             code: "dialog_error",
@@ -578,11 +605,24 @@ async fn import_pick_file(
         });
     drop(reset);
     let picked = picked?;
-    let Some(path) = picked else {
+    if picked.is_empty() {
         return Ok(None);
-    };
+    }
     let mut client = Client::connect_current_user().await?;
-    Ok(Some(client.import_file(path, kind).await?))
+    let mut refusals = Vec::new();
+    for path in picked {
+        match client.import_file(path, kind).await {
+            Ok(import) => return Ok(Some(import)),
+            Err(
+                e @ IpcError::Remote {
+                    code: ErrorCode::NotFound | ErrorCode::BadRequest,
+                    ..
+                },
+            ) => refusals.push(e),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(import_refusal(refusals))
 }
 
 #[tauri::command]
@@ -1027,6 +1067,25 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_most_useful_reason_is_shown_when_no_file_could_be_imported() {
+        use super::*;
+        let refused = |code, message: &str| IpcError::Remote {
+            code,
+            message: message.into(),
+        };
+        let nothing = || refused(ErrorCode::NotFound, "no history in this ZIP");
+        let e = import_refusal(vec![nothing()]);
+        assert_eq!(e.code, "not_found");
+        assert!(e.message.contains("no history in this ZIP"));
+        let e = import_refusal(vec![nothing(), nothing()]);
+        assert!(e.message.contains("none of the 2 chosen files"));
+        let html = refused(ErrorCode::BadRequest, "the HTML version");
+        let e = import_refusal(vec![nothing(), html, nothing()]);
+        assert_eq!(e.code, "bad_request");
+        assert!(e.message.contains("the HTML version"));
+    }
+
     use super::{
         TRAKT_AUTH_PREFIX, is_authorization_url, is_plex_auth_url, is_spotify_auth_url, parse_view,
         uri_view,

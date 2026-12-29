@@ -1,9 +1,10 @@
 import { describeError } from "../api.js";
 import { el } from "../dom.js";
 import { formatDuration } from "../format.js";
-import { calendarActivity, dailyTotals, dateKey, dayFill, dayLevel, spansBetween } from "./activity-data.js";
+import { calendarActivity, dailyTotals, dateKey, dayFill, dayLevel, spansBetween, spansByMonth } from "./activity-data.js";
 import { activityEntries, activityList } from "./activity-list.js";
 import { openCalendarExport } from "./calendar-export.js";
+import { openYearReview } from "./year-review.js";
 import { mountView } from "../view.js";
 
 const today = new Date();
@@ -70,24 +71,32 @@ export function calendar(container) {
       el("button", { type: "button", "aria-label": "Previous " + mode, onclick: () => move(-1) }, "‹"),
       el("button", { type: "button", "aria-label": "Next " + mode, onclick: () => move(1) }, "›"));
     const exportStatus = el("p", { class: "muted", role: "status", hidden: true });
-    const exportButton = el("button", { type: "button", onclick: async () => {
-      exportButton.disabled = true;
+    // Loads the games and media of the period and opens a window with them.
+    async function openWith(open) {
+      exportButton.disabled = reviewButton.disabled = true;
       exportStatus.hidden = false;
       exportStatus.textContent = "Loading highlights…";
       try {
-        const spans = await Promise.all([
-          spansBetween(+start, +end, "media_playback"),
-          spansBetween(+start, +end, "game_session"),
-        ]);
+        const spans = await spansByMonth(start, end, ["media_playback", "game_session"], (month) => {
+          if (yearView) exportStatus.textContent = "Loading " + month.toLocaleDateString(undefined, { month: "long" }) + "…";
+        });
         if (!exportButton.isConnected) return;
-        openCalendarExport(container, { mode, start, end, title, spans: spans.flat(), days });
-        exportStatus.hidden = true;
+        const problem = await open(spans);
+        exportStatus.hidden = !problem;
+        exportStatus.textContent = problem || "";
       } catch (error) {
         exportStatus.textContent = describeError(error).text;
       } finally {
-        exportButton.disabled = false;
+        exportButton.disabled = reviewButton.disabled = false;
       }
-    } }, "Export image");
+    }
+    const exportButton = el("button", { type: "button", onclick: () => openWith((spans) => {
+      openCalendarExport(container, { mode, start, end, title, spans, days, onclosed: () => exportButton.focus() });
+    }) }, "Export image");
+    const reviewButton = el("button", { type: "button", hidden: !yearView, onclick: () => openWith(async (spans) => {
+      const shown = await openYearReview(container, { start, end, spans, days, stillWanted: () => exportButton.isConnected, onclosed: () => reviewButton.focus() });
+      return shown ? "" : "Nothing was recorded in " + title + ".";
+    }) }, "Year in review");
     const detail = el("section", { class: "day-detail" });
     let activeCell;
     let dayRequest = 0;
@@ -143,7 +152,7 @@ export function calendar(container) {
     const grid = el("div", { class: weekView ? "calendar-week-chart" : yearView ? "year-heatmap" : "calendar-grid" }, cells);
     out.append(el("div", { role: "tabpanel", id: "calendar-period", "aria-labelledby": "calendar-tab-" + mode },
       el("section", { class: "surface-card" }, el("div", { class: "section-heading" }, el("h2", {}, title),
-        el("div", { class: "calendar-export-actions" }, controls, exportButton)),
+        el("div", { class: "calendar-export-actions" }, controls, reviewButton, exportButton)),
         exportStatus,
         yearView ? el("div", { class: "year-heatmap-wrap" }, el("div", { class: "heatmap-weekdays" },
           weekdays.map((day, i) => el("span", {}, i % 2 ? day[0] : ""))), grid) : grid,

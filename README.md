@@ -9,6 +9,7 @@ See what you play, listen to and watch on your Windows PC, and how long you spen
 * **Games:** records when you play and for how long, and can import from Game Lobby.
 * **Music, movies and shows:** records what plays on your PC. You can also connect services such as Spotify, Last.fm, Trakt, Jellyfin and Plex.
 * **Apps and websites:** shows how long you used them. Websites are off until you turn them on.
+* **Year in review:** your games, music, shows and movies of a year as pictures you can edit and save.
 * **Pause:** stop recording for 15 minutes, 1 hour or 4 hours from the tray icon.
 
 Your history is stored in a database on your PC. There is no 2LogIt account and no 2LogIt server. The app goes online only for services you connect, for pictures you ask it to look up, and to check for updates if you want that. The [privacy policy](PRIVACY.md) covers the browser extension, pictures and updates.

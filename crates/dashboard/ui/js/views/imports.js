@@ -94,7 +94,13 @@ function howTo(items) {
         el("li", {}, "Open Google Takeout (takeout.google.com) and press \"Deselect all\", then select only \"YouTube and YouTube Music\"."),
         el("li", {}, "Under \"All YouTube data included\", keep only \"history\"."),
         el("li", {}, "Under \"Multiple formats\", change the history format from HTML to JSON."),
-        el("li", {}, "Create the export, download it, and pick the ZIP (or watch-history.json) with \"Import YouTube history…\"."),
+        el("li", {}, "Create the export as ZIP, download it, and pick it (or watch-history.json) with \"Import YouTube history…\"."),
+      ),
+      el(
+        "p",
+        { class: "muted" },
+        "With only \"history\" selected the download is small. Already have a large export with your videos in it? Any size works: " +
+          "select all of its ZIP parts together. 2LogIt finds the small history file and leaves the videos alone; nothing is unpacked or copied.",
       ),
       el(
         "p",

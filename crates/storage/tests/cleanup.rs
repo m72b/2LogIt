@@ -786,6 +786,63 @@ fn batches_check_every_entry_again() {
     assert_eq!(db.preview(), counts(1, 0, 0), "only the late one is left");
 }
 
+/// Test builds from before Feature 8b was finished ran a draft of migration
+/// 0006 without `music_replaced`: the clean-up failed there with "no such
+/// table". Migration 0010 adds it, and leaves every other database alone.
+#[test]
+fn a_database_without_music_replaced_is_repaired() {
+    let mut db = Db::new();
+    let app = db.app("app.exe");
+    let short = db.add(app, "app_foreground", 0, Some(S), None);
+    let used = db.add(app, "app_foreground", 60 * S, Some(120 * S), None);
+    let marked = db.add(app, "app_foreground", 200 * S, Some(201 * S), None);
+    let reopen = |db: &mut Db| {
+        let elsewhere = Database::open(&db.path.with_file_name("other.db")).unwrap();
+        drop(std::mem::replace(&mut db.db, elsewhere));
+        db.db = Database::open(&db.path).unwrap();
+    };
+    let table = "SELECT sql FROM sqlite_master WHERE name = 'music_replaced'";
+    let definition = |db: &Db| -> String {
+        db.db
+            .connection()
+            .query_row(table, [], |r| r.get::<_, String>(0))
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    let expected = definition(&db);
+
+    // Version 9 with the table: its rows stay.
+    db.db
+        .connection()
+        .execute_batch(&format!(
+            "INSERT INTO music_replaced (span_id, hidden_utc_ms) VALUES ({marked}, 5);
+             PRAGMA user_version = 9;"
+        ))
+        .unwrap();
+    reopen(&mut db);
+    assert_eq!(db.count("SELECT hidden_utc_ms FROM music_replaced"), 5);
+    assert_eq!(definition(&db), expected);
+
+    // Version 9 without it.
+    db.db
+        .connection()
+        .execute_batch("DROP TABLE music_replaced; PRAGMA user_version = 9;")
+        .unwrap();
+    let err = cleanup::preview(db.db.connection(), HOSTS, NOW).unwrap_err();
+    assert!(err.to_string().contains("music_replaced"), "{err}");
+    let copy = db.path.with_file_name("2logit.db.before-update");
+    std::fs::remove_file(&copy).unwrap();
+    let before = db.row(used);
+    reopen(&mut db);
+    assert_eq!(definition(&db), expected);
+    assert!(copy.exists(), "copied before the repair");
+    assert_eq!(db.preview().app_foreground, 2);
+    let (prepared, deleted) = db.run();
+    assert!(prepared.backup.is_some());
+    assert_eq!(deleted.app_foreground, 2);
+    assert!(!db.exists(short) && !db.exists(marked));
+    assert_eq!(db.row(used), before);
+}
 /// About 200,000 spans of the application tracker. Ignored by default; run
 /// it in release:
 /// `cargo test --release -p twologit-storage --test cleanup -- --ignored --nocapture`

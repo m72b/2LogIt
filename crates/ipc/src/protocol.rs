@@ -186,10 +186,11 @@
 //!     "kind":"auto"|"spotify"|"youtube"}` (`kind` optional, default `auto`)
 //!     -> `{"type":"import", ...ImportRecord}` with `state: "running"` at
 //!     once; the work runs on its own thread (poll `import_status`). The
-//!     path must be a regular local `.zip` (<= 2 GiB) or `.json` (<= 256
+//!     path must be a regular local `.zip` (any size) or `.json` (<= 1024
 //!     MiB) file: `bad_request` otherwise (directory, device, UNC / `\\?\`
-//!     path, link, other extension, too large). `conflict` while another
-//!     import runs. The dashboard's `import_pick_file` command opens the
+//!     path, link, other extension, too large), `not_found` when a ZIP has
+//!     no history in it (another part of a split export may). `conflict`
+//!     while another import runs. The dashboard's `import_pick_file` command opens the
 //!     Windows file dialog and sends this itself; the page never sees the
 //!     path.
 //!   - `{"type":"import_status","id":3}` -> `import` (with `progress` while

@@ -22,14 +22,15 @@ function openCoverDatabase() {
   });
 }
 
-async function decodeImage(url) {
+export async function decodeImage(url) {
   const image = new Image();
   image.src = url;
   await image.decode();
   return image;
 }
 
-async function importCover(file) {
+// longest: the longer side is made at most this many pixels.
+export async function importCover(file, longest = 600) {
   if (!imageTypes.includes(file.type)) throw new Error("Choose a PNG, JPEG or WebP image.");
   if (file.size > 10 * 1024 * 1024) throw new Error("Choose an image under 10 MB.");
   try {
@@ -40,7 +41,7 @@ async function importCover(file) {
       reader.readAsDataURL(file);
     });
     const image = await decodeImage(url);
-    const scale = Math.min(1, 600 / Math.max(image.naturalWidth, image.naturalHeight));
+    const scale = Math.min(1, longest / Math.max(image.naturalWidth, image.naturalHeight));
     const canvas = document.createElement("canvas");
     canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
     canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));

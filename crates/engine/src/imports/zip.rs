@@ -33,6 +33,9 @@ pub struct Limits {
     pub max_entry: u64,
     /// Decompressed size of all selected entries together.
     pub max_total: u64,
+    /// Leave out entries beyond the limits instead of refusing the archive
+    /// (for names that only may be a history).
+    pub skip_excess: bool,
 }
 
 impl Default for Limits {
@@ -40,8 +43,9 @@ impl Default for Limits {
         Self {
             max_entries: 1_000_000,
             max_selected: 64,
-            max_entry: 256 << 20,
-            max_total: 1 << 30,
+            max_entry: 1 << 30,
+            max_total: 2 << 30,
+            skip_excess: false,
         }
     }
 }
@@ -246,6 +250,13 @@ pub fn list_entries(
                 next(&mut local_header_offset)?;
             }
             i += 4 + n;
+        }
+        if limits.skip_excess
+            && (out.len() >= limits.max_selected
+                || size > limits.max_entry
+                || total.saturating_add(size) > limits.max_total)
+        {
+            continue;
         }
         if out.len() >= limits.max_selected {
             return Err(ZipError::TooManySelected);

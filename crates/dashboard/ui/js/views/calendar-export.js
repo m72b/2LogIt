@@ -1,280 +1,30 @@
 import { el, labeled, select } from "../dom.js";
 import { api, describeError } from "../api.js";
 import { formatDuration } from "../format.js";
-import { calendarActivity, dateKey, dayFill, dayLevel, groupedActivity, mergeIntervals } from "./activity-data.js";
-import { musicBrainzPicker, savedRelease } from "./musicbrainz-picker.js";
+import { dateKey, dayFill, dayLevel } from "./activity-data.js";
+import { musicBrainzPicker } from "./musicbrainz-picker.js";
 import { customCoverPicker } from "./custom-cover-picker.js";
 import { artistImagePicker } from "./artist-image-picker.js";
+import { exportCovers } from "./export-covers.js";
+import { albumCover, amber, artworkTile, coverFor, heatColors, ink, logo, logoReady, muted, rule, text } from "./export-paint.js";
+import {
+  albumKey, artistPhotoKey, calendarHighlights, episodeText, hasPoster, highlightKey, maxAlbums, maxTop,
+  pickedItem, placeholders, posterInfo, saveChoices, savePick, savedChoices,
+} from "./highlights.js";
 
 const weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const ink = "#f4f5f7";
-const muted = "#c0c4cd";
-const amber = "#f5a623";
 const margin = 56;
-const maxTop = 20;
-const maxAlbums = 50;
 const topStorageKey = "2logit.calendar-export.top";
-// The movie and show the user picked for a week, month or year.
-const pickStorageKey = "2logit.calendar-export.picks";
 const exportSizes = {
   auto: { label: "Fit content", width: 1080 },
   phone: { label: "Phone (9:16)", width: 1080, height: 1920 },
   post: { label: "Post (4:5)", width: 1080, height: 1350 },
   wide: { label: "Wide (16:9)", width: 1920, height: 1080 },
 };
-const normalize = (value) => value.trim().normalize().toLowerCase();
-const albumKey = ({ name, artist }) => JSON.stringify(["album", normalize(name), normalize(artist || "")]);
-const highlightKey = (id, item) => id === "album" ? albumKey(item)
-  : ["game", "movie", "show"].includes(id) ? JSON.stringify([id, item.subjectId ?? normalize(item.name)])
-  : JSON.stringify([id, normalize(item.name), normalize(item.artist || "")]);
-const placeholders = { song: "Track", artist: "Artist", album: "Album", game: "Game", movie: "Movie", show: "Show" };
-// Shown with tall posters rather than square covers.
-const hasPoster = (id) => ["game", "movie", "show"].includes(id);
-const artistPhotoKey = (item) => JSON.stringify(["artist-photo", normalize(item.name)]);
-
-// How many entries each ranking shows, remembered on this PC.
-function savedChoices(storageKey) {
-  try {
-    return JSON.parse(localStorage.getItem(storageKey)) || {};
-  } catch {
-    return {};
-  }
-}
-
-function saveChoices(storageKey, choices) {
-  try {
-    localStorage.setItem(storageKey, JSON.stringify(choices));
-  } catch {
-    // The choice still applies to this export.
-  }
-}
 
 function topCount(value, max = maxTop) {
   const count = Math.round(Number(value));
   return Number.isFinite(count) && count >= 1 ? Math.min(count, max) : null;
-}
-
-// A thin amber line that fades out, like the dividers in the app.
-function rule(ctx, x, y, width) {
-  const line = ctx.createLinearGradient(x, 0, x + width, 0);
-  line.addColorStop(0, "rgba(255, 181, 71, 0.5)");
-  line.addColorStop(0.55, "rgba(217, 119, 6, 0.3)");
-  line.addColorStop(1, "rgba(225, 75, 66, 0.12)");
-  ctx.fillStyle = line;
-  ctx.fillRect(x, y, width, 1);
-}
-
-// `covers` is a layered store: picked (a release the user chose), local (exportable
-// covers kept by 2LogIt) and online (fetched on request). get() answers in that order.
-function layeredCovers() {
-  const picked = new Map();
-  const local = new Map();
-  const online = new Map();
-  return {
-    picked, local, online,
-    get: (key) => picked.get(key) || local.get(key) || online.get(key),
-  };
-}
-
-function coverFor(covers, custom, id, item, inRanking = false) {
-  if (id === "artist" && inRanking) {
-    // The image the user chose, the photo, or an album of theirs.
-    return custom.get(artistPhotoKey(item)) || covers.get(artistPhotoKey(item)) || (item.cover && albumCover(covers, custom, item.cover));
-  }
-  const key = highlightKey(id, item);
-  const keys = [key];
-  if (id === "song" && item.cover) keys.push(albumKey(item.cover));
-  if (id === "artist") keys.push(artistPhotoKey(item));
-  // The user's own cover beats a picked release, which beats a local cover, which beats an online one.
-  for (const tier of [custom, covers.picked, covers.local, covers.online]) {
-    for (const candidate of keys) {
-      const found = tier.get(candidate);
-      if (found) return found;
-    }
-  }
-}
-
-function albumCover(covers, custom, album) {
-  const key = albumKey(album);
-  return custom.get(key) || covers.get(key);
-}
-
-function shortTime(ms) {
-  const minutes = Math.floor(ms / 60000);
-  if (!minutes) return "less than 1m";
-  const hours = Math.floor(minutes / 60);
-  return (hours ? hours + "h " : "") + minutes % 60 + "m";
-}
-
-const episodeText = (count) => count + (count === 1 ? " episode" : " episodes");
-
-// The line below a game, movie or show. Movies have none: their time is not shown.
-function posterInfo(id, item) {
-  if (id === "movie") return "";
-  if (id === "show" && item.episodes) return episodeText(item.episodes) + " watched (" + shortTime(item.duration) + ")";
-  const time = shortTime(item.duration) + (id === "game" ? " played" : " watched");
-  return time[0].toUpperCase() + time.slice(1);
-}
-
-// An episode counts as watched once more than half of it was played. Without a known
-// length, the usual length of the show's other episodes is used, or 20 minutes.
-function watchedEpisodes(groups, spans) {
-  const lengths = new Map();
-  const showLengths = new Map();
-  for (const span of spans) {
-    if (!(span.episode_length_ms > 0) || lengths.has(span.effective_subject_id)) continue;
-    lengths.set(span.effective_subject_id, span.episode_length_ms);
-    if (!showLengths.has(span.show_subject_id)) showLengths.set(span.show_subject_id, []);
-    showLengths.get(span.show_subject_id).push(span.episode_length_ms);
-  }
-  for (const known of showLengths.values()) known.sort((a, b) => a - b);
-  return groups.filter(({ span, duration }) => {
-    const known = showLengths.get(span.show_subject_id);
-    const length = lengths.get(span.effective_subject_id) ?? known?.[Math.floor(known.length / 2)] ?? 20 * 60000;
-    return duration > length / 2;
-  });
-}
-
-// Track subject ids behind a ranked item, most played first. They only locate local
-// covers; they never change how anything is ranked.
-function trackTime(tracks, group) {
-  const id = group.span.effective_subject_id;
-  if (id == null || group.span.effective_subject_kind !== "music_track") return;
-  tracks.set(id, (tracks.get(id) || 0) + (group.duration || 0));
-}
-
-function sortedTrackIds(tracks) {
-  return [...tracks].sort((a, b) => b[1] - a[1]).map(([id]) => id);
-}
-
-function rank(groups, identity) {
-  const entries = new Map();
-  for (const group of groups) {
-    const item = identity(group.span, group);
-    if (!item?.name) continue;
-    const key = JSON.stringify([normalize(item.name), normalize(item.artist || ""), item.subjectId ?? null]);
-    if (!entries.has(key)) entries.set(key, { ...item, intervals: [], tracks: new Map() });
-    const entry = entries.get(key);
-    entry.cover ||= item.cover;
-    entry.fromGameLobby ||= item.fromGameLobby;
-    entry.intervals.push(...group.intervals);
-    trackTime(entry.tracks, group);
-  }
-  return [...entries.values()].map(({ intervals, tracks, ...item }) => ({
-    ...item,
-    trackIds: sortedTrackIds(tracks),
-    duration: mergeIntervals(intervals).reduce((total, [start, end]) => total + end - start, 0),
-  })).sort((a, b) => b.duration - a.duration || a.name.localeCompare(b.name));
-}
-
-export function calendarHighlights(spans, start, end) {
-  const eligible = calendarActivity(spans);
-  const music = eligible.filter((span) =>
-    span.kind === "media_playback" && span.effective_subject_kind === "music_track"
-    && (span.track_artist?.trim() || span.track_album?.trim() || span.track_album_artist?.trim()));
-  const songs = groupedActivity(music, +start, +end, { separateAlbums: true })
-    .map((group) => {
-      const span = group.span;
-      const name = span.effective_subject_name || "";
-      const split = name.indexOf(" - ");
-      const artist = span.track_artist?.trim() || (split > 0 ? name.slice(0, split).trim() : span.track_album_artist?.trim() || "");
-      const prefix = artist + " - ";
-      const track = artist && normalize(name.slice(0, prefix.length - 3)) === normalize(artist) && name.slice(prefix.length - 3, prefix.length) === " - "
-        ? name.slice(prefix.length) : name;
-      return { ...group, span: { ...span, track, artist } };
-    });
-  const games = groupedActivity(eligible.filter((span) => span.kind === "game_session"), +start, +end);
-  const films = groupedActivity(eligible.filter((span) => span.effective_subject_kind === "movie"), +start, +end);
-  const episodeSpans = eligible.filter((span) => span.effective_subject_kind === "tv_episode" && span.show_name);
-  const episodes = watchedEpisodes(groupedActivity(episodeSpans, +start, +end), episodeSpans);
-  const episodeCounts = new Map();
-  for (const { span } of episodes) {
-    episodeCounts.set(span.show_subject_id, (episodeCounts.get(span.show_subject_id) || 0) + (span.episode_count || 1));
-  }
-  // Some players only report the show, not the episode.
-  const wholeShows = groupedActivity(eligible.filter((span) => span.effective_subject_kind === "tv_show"), +start, +end);
-  const albumOf = (span) => ({
-    name: span.track_album?.trim(),
-    artist: span.track_album_artist?.trim() || span.artist,
-  });
-  const albums = rank(songs, albumOf);
-  const albumTracks = new Map();
-  for (const group of songs) {
-    const album = albumOf(group.span);
-    if (!album.name) continue;
-    const key = albumKey({ name: album.name, artist: album.artist });
-    if (!albumTracks.has(key)) albumTracks.set(key, new Map());
-    trackTime(albumTracks.get(key), group);
-  }
-  for (const [key, tracks] of albumTracks) albumTracks.set(key, sortedTrackIds(tracks));
-  const coverOf = (span) => {
-    const album = albumOf(span);
-    return album.name && album.artist ? album : null;
-  };
-  // Everything watched in this period; the user can make any of it the pick.
-  const movies = rank(films, (span) => ({ name: span.effective_subject_name, subjectId: span.effective_subject_id }));
-  const shows = rank([...episodes, ...wholeShows], (span) => span.effective_subject_kind === "tv_show"
-    ? { name: span.effective_subject_name, subjectId: span.effective_subject_id }
-    : { name: span.show_name, subjectId: span.show_subject_id })
-    .map((show) => ({ ...show, episodes: episodeCounts.get(show.subjectId) || 0 }));
-  const top = {
-    song: rank(songs, (span) => ({ name: span.track, artist: span.artist, cover: coverOf(span) })).slice(0, maxTop),
-    artist: rank(songs, (span) => ({ name: span.artist, cover: coverOf(span) })).slice(0, maxTop),
-    game: rank(games, (span, group) => ({
-      name: span.effective_subject_name, subjectId: span.effective_subject_id, fromGameLobby: group.fromGameLobby,
-    })).slice(0, maxTop),
-    movie: movies.slice(0, maxTop),
-    show: shows.slice(0, maxTop),
-  };
-  return {
-    song: top.song[0],
-    artist: top.artist[0],
-    album: albums[0],
-    game: top.game[0],
-    movie: top.movie[0],
-    show: top.show[0],
-    albums: albums.slice(0, maxAlbums),
-    albumTracks,
-    top,
-    watched: { movie: movies, show: shows },
-  };
-}
-
-function artworkTile(ctx, image, label, x, y, tileWidth, tileHeight = tileWidth) {
-  if (!image) {
-    ctx.fillStyle = "#17171a";
-    ctx.fillRect(x, y, tileWidth, tileHeight);
-  }
-  if (image) {
-    const scale = Math.min(tileWidth / image.naturalWidth, tileHeight / image.naturalHeight);
-    const w = image.naturalWidth * scale;
-    const h = image.naturalHeight * scale;
-    ctx.drawImage(image, x + (tileWidth - w) / 2, y + (tileHeight - h) / 2, w, h);
-  } else {
-    ctx.font = "600 17px Inter, Segoe UI, sans-serif";
-    ctx.fillStyle = muted;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(label, x + tileWidth / 2, y + tileHeight / 2);
-  }
-}
-
-// "2LogIt" in the style of the app icon, drawn in every export.
-const logo = new Image();
-logo.src = "wordmark.svg";
-const logoReady = logo.decode().catch(() => {});
-
-function text(ctx, value, x, y, size, color, bold = false, max = Infinity) {
-  ctx.font = (bold ? "700 " : "600 ") + size + "px Inter, Segoe UI, sans-serif";
-  ctx.fillStyle = color;
-  ctx.textAlign = "left";
-  ctx.textBaseline = "top";
-  const characters = Array.from(value);
-  if (ctx.measureText(value).width > max) {
-    while (characters.length && ctx.measureText(characters.join("") + "…").width > max) characters.pop();
-    value = characters.join("") + "…";
-  }
-  ctx.fillText(value, x, y);
 }
 
 // The size of each album tile: fewer albums, bigger covers. In a fixed image size the
@@ -365,8 +115,7 @@ function paint(canvas, { mode, title, cells, offset, size }, highlights, ranking
   const wide = size === "wide";
   const { width, height } = exportSizes[size];
   const inside = width - 2 * margin;
-  const theme = getComputedStyle(canvas);
-  const colors = [0, 1, 2, 3, 4].map((level) => theme.getPropertyValue(`--heat-${level}`).trim());
+  const colors = heatColors(canvas);
   const chartBottom = mode === "Year" ? 164 + 32 + 7 * inside / Math.ceil((cells.length + offset) / 7)
     : mode === "Week" ? 384 : 200 + 52 * Math.ceil((cells.length + offset) / 7);
   const gap = 12;
@@ -503,7 +252,7 @@ function paint(canvas, { mode, title, cells, offset, size }, highlights, ranking
   }
 }
 
-export function openCalendarExport(container, { mode, start, end, title, spans, days }) {
+export function openCalendarExport(container, { mode, start, end, title, spans, days, onclosed = () => {} }) {
   const ranks = calendarHighlights(spans, start, end);
   const cells = [];
   for (let date = new Date(start); date < end; date.setDate(date.getDate() + 1)) {
@@ -525,19 +274,14 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
 
   // Any movie or show watched in this period can be the pick, whatever its time.
   function watchedChoice(entry, watched) {
-    const picks = savedChoices(pickStorageKey);
-    const slot = JSON.stringify([entry.id, period, dateKey(start)]);
     const idOf = (item) => String(item.subjectId ?? item.name);
     const choice = select(watched.map((item) => [idOf(item), item.episodes ? item.name + " · " + episodeText(item.episodes) : item.name]), idOf(entry.item));
     choice.setAttribute("aria-label", entry.label);
-    const apply = () => {
-      entry.item = watched.find((item) => idOf(item) === choice.value) || watched[0];
-    };
-    if (watched.some((item) => idOf(item) === picks[slot])) choice.value = picks[slot];
-    apply();
+    entry.item = pickedItem(entry.id, period, start, watched);
+    choice.value = idOf(entry.item);
     choice.addEventListener("change", () => {
-      apply();
-      saveChoices(pickStorageKey, { ...savedChoices(pickStorageKey), [slot]: choice.value });
+      entry.item = watched.find((item) => idOf(item) === choice.value) || watched[0];
+      savePick(entry.id, period, start, entry.item);
       entry.input.checked = true;
       redraw();
     });
@@ -585,21 +329,7 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
   const progress = el("p", { class: "muted", role: "status" });
   const message = el("p", { class: "muted", role: "status" });
   const canvas = el("canvas", { role: "img", "aria-label": "Calendar export preview for " + title });
-  const covers = layeredCovers();
-  const picked = new Set();
-  const picker = musicBrainzPicker((key, image) => {
-    picked.add(key);
-    covers.picked.set(key, image);
-    redraw();
-  });
-  // Local song covers: only exportable ones are ever kept here. A cover that is not
-  // exportable (Spotify) is treated as absent, so it can never reach the canvas.
-  const localTried = new Set();
-  const localById = new Map();
-  const pendingLocal = new Set();
-  const localQueue = [];
-  let localRunning = 0;
-  let localUnavailable = false;
+  const picker = musicBrainzPicker((key, image) => art.pick(key, image));
   const custom = customCoverPicker(() => {
     if (dialog.open) redraw();
   });
@@ -608,13 +338,16 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
     save: (key, url) => custom.choose(key, url),
     chosen: (key) => custom.images.get(key),
   });
+  const art = exportCovers({ custom, isOpen: () => dialog.open && dialog.isConnected, changed: redraw, albumTracks: ranks.albumTracks });
   let fetched = null; // Keys of the items the last lookup covered.
-  const localGames = new Map();
   const load = el("button", { type: "button", onclick: loadArtwork }, "Fetch artwork");
   online.append(el("p", { class: "muted" }, "Sends track, artist, album, game, movie and show names from the selected parts of the export to MusicBrainz, Apple, Deezer, Wikipedia, Wikidata, Steam or Stremio's catalog as needed."), load, progress);
   const save = el("button", { type: "button", class: "primary", onclick: saveImage }, "Save PNG");
   const dialog = el("dialog", { class: "calendar-export-dialog", "aria-labelledby": "calendar-export-title",
-    onclose: () => dialog.remove() },
+    onclose: () => {
+      dialog.remove();
+      onclosed();
+    } },
   el("div", { class: "section-heading" }, el("h2", { id: "calendar-export-title" }, "Export " + period),
     el("button", { type: "button", onclick: () => dialog.close(), autofocus: true }, "Close")),
   el("div", { class: "calendar-export-layout" },
@@ -681,214 +414,27 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
     picker.setTargets([...targets.values()]);
     custom.setTargets([...customTargets.values()]);
     artistImages.setTargets([...artistTargets.values()]);
-    for (const { id, item } of entries) {
-      if (id !== "game" || !item.fromGameLobby) continue;
-      const key = highlightKey(id, item);
-      if (!localGames.has(key)) localGames.set(key, loadLocalGame(item));
-    }
-    for (const { id, item, inRanking } of entries) {
-      // A song uses its own track's cover whatever album it was captured under;
-      // an album only accepts a cover captured under that album's title.
-      if (id === "song") {
-        requestLocal(highlightKey(id, item), item.trackIds);
-        if (item.cover) requestAlbumLocal(item.cover);
-      } else if (id === "album") requestAlbumLocal(item);
-      else if (id === "artist" && item.cover) requestAlbumLocal(item.cover);
-    }
-    if (grid.checked) gridAlbums().forEach(requestAlbumLocal);
+    entries.forEach(art.request);
+    if (grid.checked) gridAlbums().forEach((item) => art.request({ id: "album", item }));
     paint(canvas, { mode, title, cells, offset: start.getDay(), size: size.value },
-      highlights, activeRankings, grid.checked ? gridAlbums() : [], covers, custom.images);
+      highlights, activeRankings, grid.checked ? gridAlbums() : [], art.covers, custom.images);
   }
 
-  function requestAlbumLocal(album) {
-    const key = albumKey(album);
-    requestLocal(key, ranks.albumTracks.get(key), album.name);
-  }
-
-  // albumName is set for album covers: the cover must have been captured under that title.
-  function requestLocal(key, ids, albumName = null) {
-    if (localUnavailable || !ids?.length || localTried.has(key) || custom.images.get(key)) return;
-    localTried.add(key);
-    const job = new Promise((resolve) => localQueue.push({ key, ids, albumName, resolve }));
-    pendingLocal.add(job);
-    job.then(() => pendingLocal.delete(job));
-    pumpLocal();
-  }
-
-  function pumpLocal() {
-    while (localRunning < 3 && localQueue.length) {
-      const job = localQueue.shift();
-      localRunning++;
-      findLocal(job).catch(() => {}).finally(() => {
-        localRunning--;
-        job.resolve();
-        pumpLocal();
-      });
-    }
-  }
-
-  async function findLocal({ key, ids, albumName }) {
-    let failed = false;
-    for (const id of ids.slice(0, 5)) {
-      if (!dialog.open || localUnavailable) return;
-      if (!localById.has(id)) localById.set(id, localImage(id));
-      const found = await localById.get(id);
-      if (!dialog.open) return;
-      if (found?.failed) {
-        failed = true;
-        continue;
-      }
-      if (!found) continue;
-      if (albumName !== null) {
-        const wanted = normalize(albumName);
-        if (!wanted || !found.album || normalize(found.album) !== wanted) continue;
-      }
-      covers.local.set(key, found.image);
-      redraw();
-      return;
-    }
-    // A transient failure may be retried by a later redraw.
-    if (failed) localTried.delete(key);
-  }
-
-  const unsupportedCodes = ["engine_not_running", "engine_not_found", "protocol_mismatch", "untrusted_engine"];
-  let localFailures = 0;
-
-  async function localImage(id) {
-    let cover;
-    try {
-      cover = await api.songCover(id);
-      localFailures = 0;
-    } catch (error) {
-      localById.delete(id); // Failures are never cached as "no cover".
-      // No code at all is what an engine or dashboard without the command gives; stop asking.
-      // Anything else (busy, timeout) may pass, so only give up after repeated failures.
-      if (!error?.code || unsupportedCodes.includes(error.code) || ++localFailures >= 3) localUnavailable = true;
-      return { failed: true };
-    }
-    if (cover?.exportable !== true || !cover.data_uri?.startsWith("data:image/") || !dialog.open) return null;
-    try {
-      const image = new Image();
-      image.src = cover.data_uri;
-      await image.decode();
-      return { image, album: typeof cover.album === "string" ? cover.album : "" };
-    } catch {
-      return null;
-    }
-  }
   function rankingEntries(activeRankings) {
     return activeRankings.flatMap(({ id, items, input }) => items.map((item) => ({ id, item, input, inRanking: true })));
-  }
-
-  async function remember(key, url, saved = false) {
-    if (!url || !dialog.open) return;
-    const image = new Image();
-    image.src = url;
-    await image.decode();
-    if (picked.has(key)) return covers.picked.get(key);
-    // A release the user saved earlier outranks local and online covers.
-    if (saved && dialog.open) {
-      picked.add(key);
-      covers.picked.set(key, image);
-    } else covers.online.set(key, image);
-    if (dialog.open) redraw();
-    return image;
-  }
-
-  async function loadLocalGame(game) {
-    try {
-      const search = Array.from(game.name).slice(0, 100).join("");
-      const page = await api.games({ search, limit: 500, offset: 0 });
-      const entry = page.items.find((row) => row.subject_id === game.subjectId);
-      if (entry && dialog.open) await remember(highlightKey("game", game), await api.gameLobbyCover(entry.canonical_key));
-    } catch {
-      // A missing local cover can be looked up on request.
-    }
-  }
-
-  async function albumImage(album) {
-    if (!album || !dialog.open) return;
-    const key = albumKey(album);
-    const cover = albumCover(covers, custom.images, album);
-    const releaseId = savedRelease(key);
-    if (cover && !(releaseId && !custom.images.get(key) && !covers.picked.get(key))) return cover;
-    if (!releaseId && !album.artist) return cover;
-    return (await remember(key, await api.calendarAlbumCover(album.name, album.artist || "", null, releaseId), !!releaseId)) || cover;
-  }
-
-  async function highlightImage(id, item, input, inRanking) {
-    if (id === "album") return albumImage(item);
-    const key = highlightKey(id, item);
-    if (id === "game") await localGames.get(key);
-    const releaseId = inRanking && id === "artist" ? null : savedRelease(key);
-    const cover = id === "artist" && releaseId ? covers.get(key) : coverFor(covers, custom.images, id, item, inRanking);
-    const overridable = releaseId && !custom.images.get(key) && !covers.picked.get(key);
-    if ((cover && !overridable) || !dialog.open || !input.checked) return cover;
-    if (releaseId) return (await remember(key, await api.calendarAlbumCover(null, "", null, releaseId), true)) || cover;
-    if (cover) return cover;
-    if (id === "artist") return; // Photos were asked for together, in loadArtistPhotos.
-    if (id !== "song") return remember(key, await api.calendarHighlightArt(id, item.name));
-    const album = await albumImage(item.cover);
-    if (!album && item.artist && dialog.open && input.checked) {
-      return remember(key, await api.calendarAlbumCover(null, item.artist, item.name));
-    }
-    return album;
-  }
-
-  // All artists of the export in one go: asking one by one gets refused.
-  async function loadArtistPhotos(jobs) {
-    const names = new Map();
-    for (const { id, item, input } of jobs) {
-      if (id === "artist" && input.checked && !covers.get(artistPhotoKey(item)) && !custom.images.get(artistPhotoKey(item))) names.set(item.name.trim(), item);
-    }
-    if (!names.size) return false;
-    progress.textContent = "Looking for " + (names.size === 1 ? "an artist photo…" : names.size + " artist photos…");
-    const waiting = [...names.keys()];
-    let busy = false;
-    // In groups of ten, so closing the export stops the rest.
-    while (waiting.length && dialog.open) {
-      const result = await api.calendarArtistPhotos(waiting.splice(0, 10));
-      busy ||= result.busy;
-      for (const [name, url] of Object.entries(result.photos)) {
-        const item = names.get(name);
-        if (item) await remember(artistPhotoKey(item), url).catch(() => {});
-      }
-    }
-    return busy;
   }
 
   async function loadArtwork() {
     load.disabled = true;
     save.disabled = true;
     try {
-      await Promise.all([custom.ready(), ...pendingLocal]);
-      if (!dialog.open) return;
-      const jobs = selected.filter(({ input }) => input.checked);
-      jobs.push(...rankingEntries(rankings.filter(({ input }) => input.checked)));
-      if (grid.checked) jobs.push(...gridAlbums().map((item) => ({ id: "album", item, input: grid })));
+      const jobs = [
+        ...selected.filter(({ input }) => input.checked),
+        ...rankingEntries(rankings.filter(({ input }) => input.checked)),
+        ...(grid.checked ? gridAlbums().map((item) => ({ id: "album", item, input: grid })) : []),
+      ].map(({ id, item, input, inRanking }) => ({ id, item, inRanking, wanted: () => input.checked }));
       fetched = new Set([...(fetched || []), ...jobs.map(({ id, item }) => highlightKey(id, item))]);
-      const busy = await loadArtistPhotos(jobs).catch(() => true);
-      let found = 0;
-      let finished = 0;
-      const attempts = new Map();
-      for (const { id, item, input, inRanking } of jobs) {
-        if (!dialog.open) break;
-        finished++;
-        if (!input.checked) continue;
-        progress.textContent = "Checking " + finished + " of " + jobs.length + " artworks…";
-        try {
-          const key = id === "artist" && (inRanking || !savedRelease(highlightKey(id, item)))
-            ? artistPhotoKey(item) : highlightKey(id, item);
-          if (!attempts.has(key)) attempts.set(key, highlightImage(id, item, input, inRanking));
-          const image = await attempts.get(key);
-          const fallback = !image && id === "artist" && input.checked && await albumImage(item.cover);
-          if (image || fallback) found++;
-        } catch {
-          // Leave the labeled tile when the catalog has no usable image.
-        }
-      }
-      progress.textContent = found + " of " + jobs.length + " artwork slots filled."
-        + (busy ? " The photo services did not answer for some artists. Try again in a minute." : "");
+      await art.fetch(jobs, (message) => { progress.textContent = message; });
     } catch (error) {
       progress.textContent = describeError(error).text;
     } finally {
@@ -899,8 +445,7 @@ export function openCalendarExport(container, { mode, start, end, title, spans, 
   async function saveImage() {
     save.disabled = true;
     try {
-      const games = [...selected, ...rankingEntries(rankings)].filter(({ id, input }) => id === "game" && input.checked);
-      await Promise.all([custom.ready(), logoReady, ...pendingLocal, ...games.map(({ item }) => localGames.get(highlightKey("game", item)))]);
+      await Promise.all([art.ready(), logoReady]);
       if (!dialog.open) return;
       const png = canvas.toDataURL("image/png").split(",")[1];
       const suffix = size.value === "auto" ? "" : "-" + size.value;

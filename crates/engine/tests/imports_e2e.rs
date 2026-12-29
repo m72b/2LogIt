@@ -168,10 +168,10 @@ impl Harness {
     async fn refused(&mut self, path: SecretString, hint: ImportHint) -> String {
         match self.client.import_file(path, hint).await {
             Err(IpcError::Remote {
-                code: ErrorCode::BadRequest,
+                code: ErrorCode::BadRequest | ErrorCode::NotFound,
                 message,
             }) => message,
-            other => panic!("expected bad_request, got {other:?}"),
+            other => panic!("expected a refusal, got {other:?}"),
         }
     }
 
@@ -503,12 +503,12 @@ async fn bad_files_are_refused() {
     let nothing = zip(&[("photos/a.jpg", b"x")]);
     let nothing = h.file("nothing.zip", &nothing);
     assert!(h.refused(nothing, ImportHint::Auto).await.contains("found"));
-    // A zip bomb: an entry declaring more than 256 MiB is refused before
+    // A zip bomb: an entry declaring more than 1 GiB is refused before
     // anything is read; one that lies about its size stops at the declared
     // size (the import fails, nothing was written).
     let mut bomb = zip(&[("Streaming_History_Audio_0.json", b"[]")]);
     let cd = bomb.len() - 22 - (46 + "Streaming_History_Audio_0.json".len());
-    bomb[cd + 24..cd + 28].copy_from_slice(&(300u32 << 20).to_le_bytes());
+    bomb[cd + 24..cd + 28].copy_from_slice(&(3000u32 << 20).to_le_bytes());
     let bomb = h.file("bomb.zip", &bomb);
     assert!(h.refused(bomb, ImportHint::Auto).await.contains("larger"));
     let big = format!(
@@ -968,5 +968,155 @@ async fn takeout_youtube_files_are_recognised_by_their_entries() {
         .refused(h.file("searches.zip", &only_searches), ImportHint::Auto)
         .await;
     assert!(msg.contains("found"), "{msg}");
+    h.finish().await;
+}
+
+/// A part of a large Takeout export: a 12 GB video first, the history behind
+/// it, so sizes and offsets need ZIP64. The file is sparse (a few KB on disk).
+fn huge_takeout(path: &Path, history: &[u8]) {
+    use std::io::{Seek, SeekFrom};
+    const VIDEO: u64 = 12 << 30;
+    let entry = |name: &str, crc: u32, size: u64, offset: u64| {
+        let field = |v: u64| v.min(0xFFFF_FFFF) as u32;
+        let mut extra = Vec::new();
+        for v in [size, size, offset] {
+            if v >= 0xFFFF_FFFF {
+                extra.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let mut h = Vec::new();
+        h.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        h.extend_from_slice(&[45, 0, 45, 0, 0, 8, 0, 0, 0, 0, 0, 0]);
+        h.extend_from_slice(&crc.to_le_bytes());
+        h.extend_from_slice(&field(size).to_le_bytes());
+        h.extend_from_slice(&field(size).to_le_bytes());
+        h.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        h.extend_from_slice(&(extra.len() as u16 + 4).to_le_bytes());
+        h.extend_from_slice(&[0; 10]);
+        h.extend_from_slice(&field(offset).to_le_bytes());
+        h.extend_from_slice(name.as_bytes());
+        h.extend_from_slice(&1u16.to_le_bytes());
+        h.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+        h.extend_from_slice(&extra);
+        h
+    };
+    let name = "Takeout/YouTube and YouTube Music/history/watch-history.json";
+    let crc = crc32fast::hash(history);
+    let mut tail = Vec::new();
+    tail.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    tail.extend_from_slice(&[45, 0, 0, 8, 0, 0, 0, 0, 0, 0]);
+    tail.extend_from_slice(&crc.to_le_bytes());
+    tail.extend_from_slice(&(history.len() as u32).to_le_bytes());
+    tail.extend_from_slice(&(history.len() as u32).to_le_bytes());
+    tail.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    tail.extend_from_slice(&0u16.to_le_bytes());
+    tail.extend_from_slice(name.as_bytes());
+    tail.extend_from_slice(history);
+    let start = VIDEO + 100;
+    let cd_offset = start + tail.len() as u64;
+    let mut cd = entry(
+        "Takeout/YouTube and YouTube Music/videos/a.mp4",
+        0,
+        VIDEO,
+        0,
+    );
+    cd.extend(entry(name, crc, history.len() as u64, start));
+    tail.extend_from_slice(&cd);
+    let record = start + tail.len() as u64;
+    tail.extend_from_slice(&0x0606_4b50u32.to_le_bytes());
+    tail.extend_from_slice(&44u64.to_le_bytes());
+    tail.extend_from_slice(&[45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    for v in [2, 2, cd.len() as u64, cd_offset] {
+        tail.extend_from_slice(&v.to_le_bytes());
+    }
+    tail.extend_from_slice(&0x0706_4b50u32.to_le_bytes());
+    tail.extend_from_slice(&0u32.to_le_bytes());
+    tail.extend_from_slice(&record.to_le_bytes());
+    tail.extend_from_slice(&1u32.to_le_bytes());
+    tail.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    tail.extend_from_slice(&[0; 4]);
+    tail.extend_from_slice(&[0xFF; 12]);
+    tail.extend_from_slice(&0u16.to_le_bytes());
+
+    let mut file = std::fs::File::create(path).unwrap();
+    // Without the sparse flag Windows would write 12 GB of zeros.
+    let sparse = std::process::Command::new("fsutil")
+        .args(["sparse", "setflag"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(sparse.success(), "the test file could not be made sparse");
+    file.seek(SeekFrom::Start(start)).unwrap();
+    file.write_all(&tail).unwrap();
+}
+
+#[tokio::test]
+async fn a_huge_takeout_part_is_imported_and_parts_without_history_say_so() {
+    let mut h = start("imports-huge", Limits::default()).await;
+    let watches = serde_json::json!([
+        {"header": "YouTube", "title": "Watched A video", "titleUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "time": iso(now_ms() - DAY)}
+    ]);
+    let path = h.tmp.path().join("takeout-001.zip");
+    huge_takeout(&path, watches.to_string().as_bytes());
+    assert!(std::fs::metadata(&path).unwrap().len() > 12 << 30);
+    let rec = h
+        .import(
+            SecretString::new(path.to_str().unwrap().to_owned()),
+            ImportHint::Youtube,
+        )
+        .await;
+    assert_eq!(rec.state, ImportState::Done, "{rec:?}");
+    assert_eq!((rec.counts.entries, rec.counts.inserted), (1, 1));
+
+    // A part with only videos: a code of its own, so the dashboard goes on
+    // with the next part.
+    let videos = zip(&[("Takeout/YouTube and YouTube Music/videos/b.mp4", b"x")]);
+    let videos = h.file("takeout-002.zip", &videos);
+    assert!(matches!(
+        h.client.import_file(videos, ImportHint::Youtube).await,
+        Err(IpcError::Remote {
+            code: ErrorCode::NotFound,
+            ..
+        })
+    ));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn many_video_descriptions_do_not_hide_the_history() {
+    let mut h = start("imports-videos", Limits::default()).await;
+    let watches = serde_json::json!([
+        {"header": "YouTube", "title": "Angesehen: Ein Video", "titleUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "time": iso(now_ms() - DAY)}
+    ])
+    .to_string();
+    let names: Vec<String> = (0..200)
+        .map(|i| format!("Takeout/YouTube/videos/clip {i}.json"))
+        .collect();
+    // Many folders with JSON files and no history: nothing found, not an error.
+    let folders: Vec<String> = (0..100)
+        .map(|i| format!("Takeout/YouTube/folder {i}/a.json"))
+        .collect();
+    let entries: Vec<(&str, &[u8])> = folders.iter().map(|n| (n.as_str(), &b"[{}]"[..])).collect();
+    let folders = h.file("folders.zip", &zip(&entries));
+    assert!(matches!(
+        h.client.import_file(folders, ImportHint::Youtube).await,
+        Err(IpcError::Remote {
+            code: ErrorCode::NotFound,
+            ..
+        })
+    ));
+    for history in [
+        "Verlauf/Wiedergabeverlauf.json",
+        "history/watch-history.json",
+    ] {
+        let history = format!("Takeout/YouTube/{history}");
+        let mut entries: Vec<(&str, &[u8])> =
+            names.iter().map(|n| (n.as_str(), &b"[{}]"[..])).collect();
+        entries.push((&history, watches.as_bytes()));
+        let file = h.file("takeout.zip", &zip(&entries));
+        let rec = h.import(file, ImportHint::Youtube).await;
+        assert_eq!(rec.state, ImportState::Done, "{rec:?}");
+        assert_eq!(rec.counts.entries, 1);
+    }
     h.finish().await;
 }

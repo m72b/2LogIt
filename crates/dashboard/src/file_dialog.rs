@@ -16,17 +16,21 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
-    FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileOpenDialog, FileSaveDialog, IFileOpenDialog,
-    IFileSaveDialog, SIGDN_FILESYSPATH,
+    FOS_ALLOWMULTISELECT, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+    FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileOpenDialog, FileSaveDialog,
+    IFileOpenDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-/// Show the dialog; `None` if the user cancelled.
-pub async fn pick_history_file(
+/// More files than this are never one export.
+const MAX_FILES: u32 = 500;
+
+/// Show the dialog; empty if the user cancelled. For YouTube several files
+/// can be chosen: Google splits a large Takeout export into parts.
+pub async fn pick_history_files(
     owner: Option<isize>,
     kind: ImportHint,
-) -> Result<Option<SecretString>, String> {
+) -> Result<Vec<SecretString>, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("2logit-file-dialog".into())
@@ -38,7 +42,7 @@ pub async fn pick_history_file(
         .map_err(|_| "the file dialog closed unexpectedly".to_owned())?
 }
 
-fn show(owner: Option<isize>, kind: ImportHint) -> Result<Option<SecretString>, String> {
+fn show(owner: Option<isize>, kind: ImportHint) -> Result<Vec<SecretString>, String> {
     // SAFETY: COM is initialised for this thread only and uninitialised
     // before it ends; every interface is released before that (scope).
     unsafe {
@@ -95,7 +99,7 @@ fn save_png(owner: Option<isize>, file_name: &str, bytes: &[u8]) -> Result<bool,
         let result = (|| {
             let dialog: IFileSaveDialog =
                 CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).map_err(fail)?;
-            dialog.SetTitle(w!("Save calendar image")).map_err(fail)?;
+            dialog.SetTitle(w!("Save picture")).map_err(fail)?;
             dialog
                 .SetFileName(&HSTRING::from(file_name))
                 .map_err(fail)?;
@@ -141,10 +145,7 @@ fn save_png(owner: Option<isize>, file_name: &str, bytes: &[u8]) -> Result<bool,
     }
 }
 
-unsafe fn show_in_com(
-    owner: Option<isize>,
-    kind: ImportHint,
-) -> Result<Option<SecretString>, String> {
+unsafe fn show_in_com(owner: Option<isize>, kind: ImportHint) -> Result<Vec<SecretString>, String> {
     let fail = |_| "could not open the file dialog".to_owned();
     // SAFETY (whole function): plain COM calls on a live interface; strings
     // passed outlive the calls.
@@ -158,7 +159,7 @@ unsafe fn show_in_com(
             ),
             ImportHint::Youtube => (
                 w!("Google Takeout (*.zip; *.json)"),
-                "Choose your YouTube watch history (Takeout ZIP or watch-history.json)",
+                "Choose your YouTube watch history (all ZIP parts, or watch-history.json)",
             ),
             ImportHint::Auto => (
                 w!("History files (*.zip; *.json)"),
@@ -170,7 +171,10 @@ unsafe fn show_in_com(
             pszSpec: w!("*.zip;*.json"),
         }];
         dialog.SetFileTypes(&filters).map_err(fail)?;
-        let options = dialog.GetOptions().map_err(fail)?;
+        let mut options = dialog.GetOptions().map_err(fail)?;
+        if kind == ImportHint::Youtube {
+            options |= FOS_ALLOWMULTISELECT;
+        }
         dialog
             .SetOptions(
                 options
@@ -186,18 +190,27 @@ unsafe fn show_in_com(
         let owner = owner.map(|h| HWND(h as *mut _));
         if let Err(e) = dialog.Show(owner) {
             if e.code() == ERROR_CANCELLED.to_hresult() {
-                return Ok(None);
+                return Ok(Vec::new());
             }
             return Err("the file dialog failed".into());
         }
-        let item = dialog.GetResult().map_err(fail)?;
-        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(fail)?;
-        let path = raw.to_string();
-        CoTaskMemFree(Some(raw.0 as *const _));
-        match path {
-            Ok(p) if !p.is_empty() && p.len() <= 1024 => Ok(Some(SecretString::new(p))),
-            Ok(_) => Err("the chosen path is too long".into()),
-            Err(_) => Err("the chosen path could not be read".into()),
+        let items = dialog.GetResults().map_err(fail)?;
+        let count = items.GetCount().map_err(fail)?;
+        if count > MAX_FILES {
+            return Err(format!("choose at most {MAX_FILES} files"));
         }
+        (0..count)
+            .map(|i| {
+                let item = items.GetItemAt(i).map_err(fail)?;
+                let raw = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(fail)?;
+                let path = raw.to_string();
+                CoTaskMemFree(Some(raw.0 as *const _));
+                match path {
+                    Ok(p) if !p.is_empty() && p.len() <= 1024 => Ok(SecretString::new(p)),
+                    Ok(_) => Err("the chosen path is too long".into()),
+                    Err(_) => Err("the chosen path could not be read".into()),
+                }
+            })
+            .collect()
     }
 }

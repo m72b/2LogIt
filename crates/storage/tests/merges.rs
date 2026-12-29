@@ -737,14 +737,14 @@ fn a_version_8_database_upgrades_to_9_with_the_same_totals() {
         read(&conn)
     };
     assert_eq!(before.len(), 6);
-    let db9 = Database::open(&path).unwrap();
-    assert_eq!(db9.schema_version(), 9);
+    let upgraded = Database::open(&path).unwrap();
+    assert_eq!(upgraded.schema_version(), migrations::latest_version());
     assert_eq!(
-        read(db9.connection()),
+        read(upgraded.connection()),
         before,
         "same view rows after the upgrade"
     );
-    let db = Db::with(dir, db9);
+    let db = Db::with(dir, upgraded);
     // Episode 20 min; the film 1 h (Trakt's copy of it is a duplicate) plus
     // the corrected span (30 min); the excluded film and the episode of the
     // excluded show are left out (raw totals only leave out the own flag).

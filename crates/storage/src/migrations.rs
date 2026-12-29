@@ -10,6 +10,8 @@
 //!
 //! Rules for migration SQL:
 //!
+//! * Never edit a migration that any build has run, not even a test build on
+//!   the owner's PC: add a new one (0010 repairs such an edit of 0006).
 //! * It must **not** contain `BEGIN`, `COMMIT`, `ROLLBACK` or `SAVEPOINT`
 //!   statements: the runner owns the transaction.
 //! * It must not change `PRAGMA foreign_keys` (a no-op inside a transaction
@@ -94,6 +96,13 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "subject_merges",
         sql: include_str!("../migrations/0009_subject_merges.sql"),
         // Creates a table and replaces views; no table is rebuilt.
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 10,
+        name: "repair_music_replaced",
+        sql: include_str!("../migrations/0010_repair_music_replaced.sql"),
+        // Creates a table where it is missing.
         disable_foreign_keys: false,
     },
 ];

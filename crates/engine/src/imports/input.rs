@@ -22,7 +22,9 @@ use windows::core::PCWSTR;
 /// Size caps of the picked file.
 #[derive(Debug, Clone, Copy)]
 pub struct FileLimits {
-    /// A `.zip` (Google Takeout splits archives at 2 GB by default).
+    /// A `.zip`. No limit by default: only its directory and the selected
+    /// history entries are read (which have their own caps, `zip::Limits`),
+    /// and a Google Takeout part with the user's videos can be 50 GB.
     pub max_zip: u64,
     /// A `.json`.
     pub max_json: u64,
@@ -31,8 +33,8 @@ pub struct FileLimits {
 impl Default for FileLimits {
     fn default() -> Self {
         Self {
-            max_zip: 2 << 30,
-            max_json: 256 << 20,
+            max_zip: u64::MAX,
+            max_json: 1 << 30,
         }
     }
 }
@@ -272,7 +274,7 @@ pub fn open(path: &str, limits: &FileLimits) -> Result<Opened, String> {
     };
     if len > max {
         return Err(format!(
-            "the file is larger than {} MiB; for Google Takeout export only the YouTube history",
+            "the file is larger than {} MiB; a listening or watch history is much smaller",
             max >> 20
         ));
     }

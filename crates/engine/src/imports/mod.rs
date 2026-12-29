@@ -48,6 +48,15 @@ use self::parse::{Play, RawEntry, Skip, View};
 /// Plays deleted per writer transaction when an import is removed.
 const REMOVE_CHUNK: u32 = 5000;
 
+/// JSON files of one YouTube folder that are checked for watches (the history
+/// folder has two or three).
+const MAX_JSON_PER_FOLDER: usize = 5;
+/// YouTube folders looked at for that.
+const MAX_FOLDERS: usize = 1000;
+/// How much of such a file is read at most. The answer to the request waits
+/// for it.
+const MAX_LOOK: u64 = 4 << 20;
+
 /// Caps and batch size of the import (tests use small ones).
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -558,6 +567,15 @@ impl Sources {
     }
 }
 
+/// Why a file is refused before an import exists: `NotFound` when it is
+/// fine but has no history in it (another part of a split export may),
+/// `BadRequest` for everything else.
+type Refusal = (ErrorCode, String);
+
+fn bad(message: impl Into<String>) -> Refusal {
+    (ErrorCode::BadRequest, message.into())
+}
+
 fn hint_allows(hint: ImportHint, kind: ImportKind) -> bool {
     match hint {
         ImportHint::Auto => true,
@@ -578,15 +596,16 @@ impl Job {
         let opened = input::open(path.expose(), &self.inner.limits.file);
         drop(path);
         let sources = match opened
+            .map_err(bad)
             .and_then(|o| select_sources(o, hint, &self.inner.limits))
-            .and_then(|mut s| precheck(&mut s).map(|()| s))
+            .and_then(|mut s| precheck(&mut s).map(|()| s).map_err(bad))
         {
             Ok(s) => s,
             // `finished` is set before replying, so a request sent right
             // after this answer never sees a stale "running" import.
-            Err(message) => {
+            Err((code, message)) => {
                 self.finished.store(true, Ordering::SeqCst);
-                let _ = reply.send(Response::error(ErrorCode::BadRequest, message));
+                let _ = reply.send(Response::error(code, message));
                 return;
             }
         };
@@ -1056,7 +1075,7 @@ fn looks_like_watch_history(file: &mut File, entry: &zip::Entry) -> bool {
     };
     let guard = Guard::new(
         reader,
-        entry.size,
+        MAX_LOOK,
         Arc::new(AtomicU64::new(0)),
         Arc::new(AtomicBool::new(false)),
     );
@@ -1088,7 +1107,7 @@ fn looks_like_watch_history(file: &mut File, entry: &zip::Entry) -> bool {
 }
 
 /// Pick the history entries of a ZIP (or classify a JSON file).
-fn select_sources(opened: Opened, hint: ImportHint, limits: &Limits) -> Result<Sources, String> {
+fn select_sources(opened: Opened, hint: ImportHint, limits: &Limits) -> Result<Sources, Refusal> {
     let Opened {
         mut file,
         len,
@@ -1099,20 +1118,48 @@ fn select_sources(opened: Opened, hint: ImportHint, limits: &Limits) -> Result<S
         let role = role_of(&name_lower).unwrap_or(Role::Unknown);
         if let Some(kind) = role.kind() {
             if !hint_allows(hint, kind) {
-                return Err(wrong_service(hint));
+                return Err(bad(wrong_service(hint)));
             }
         }
         return Ok(Sources::Json(file, role, len));
     }
     let mut html = false;
-    let entries = zip::list_entries(&mut file, &limits.zip, |name| {
+    let allowed =
+        |lower: &str| role_of(lower).filter(|r| r.kind().is_some_and(|k| hint_allows(hint, k)));
+    // First the names that are certainly a history.
+    let mut entries = zip::list_entries(&mut file, &limits.zip, |name| {
         let lower = name.to_lowercase();
         if lower.contains("youtube") && (lower.ends_with(".html") || lower.ends_with(".htm")) {
             html = true;
         }
-        role_of(&lower).is_some_and(|r| r.kind().is_some_and(|k| hint_allows(hint, k)))
+        allowed(&lower)
+            .is_some_and(|r| r != Role::Youtube || base_name(&lower) == "watch-history.json")
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| bad(e.to_string()))?;
+    if entries.is_empty() && hint_allows(hint, ImportKind::Youtube) {
+        // Then localised names. A folder with many JSON files is not the
+        // history (older exports have one per uploaded video), so only the
+        // first few of each folder are looked at.
+        let mut per_folder = std::collections::HashMap::<String, usize>::new();
+        let maybe = zip::Limits {
+            skip_excess: true,
+            ..limits.zip
+        };
+        entries = zip::list_entries(&mut file, &maybe, |name| {
+            let lower = name.to_lowercase();
+            if allowed(&lower) != Some(Role::Youtube) {
+                return false;
+            }
+            let folder = &lower[..lower.len() - base_name(&lower).len()];
+            if !per_folder.contains_key(folder) && per_folder.len() >= MAX_FOLDERS {
+                return false;
+            }
+            let seen = per_folder.entry(folder.to_owned()).or_default();
+            *seen += 1;
+            *seen <= MAX_JSON_PER_FOLDER
+        })
+        .map_err(|e| bad(e.to_string()))?;
+    }
     let mut with_roles: Vec<(zip::Entry, Role)> = entries
         .into_iter()
         .filter_map(|e| role_of(&e.name.to_lowercase()).map(|r| (e, r)))
@@ -1135,24 +1182,22 @@ fn select_sources(opened: Opened, hint: ImportHint, limits: &Limits) -> Result<S
     .into_iter()
     .find(|k| with_roles.iter().any(|(_, r)| r.kind() == Some(*k)));
     let Some(kind) = pick else {
-        return Err(if html {
-            "this Takeout archive contains the HTML version of the YouTube history; in Google \
-             Takeout choose the JSON format for the YouTube history and export again"
-                .into()
-        } else {
-            match hint {
-                ImportHint::Youtube => {
-                    "no YouTube watch history (watch-history.json) was found in this ZIP".into()
-                }
-                ImportHint::Spotify => {
-                    "no Spotify streaming history files were found in this ZIP".into()
-                }
-                ImportHint::Auto => {
-                    "no Spotify streaming history or YouTube watch history was found in this ZIP"
-                        .into()
-                }
+        if html {
+            return Err(bad(
+                "this Takeout archive contains the HTML version of the YouTube history; in \
+                 Google Takeout choose the JSON format for the YouTube history and export again",
+            ));
+        }
+        let message = match hint {
+            ImportHint::Youtube => {
+                "no YouTube watch history (watch-history.json) was found in this ZIP"
             }
-        });
+            ImportHint::Spotify => "no Spotify streaming history files were found in this ZIP",
+            ImportHint::Auto => {
+                "no Spotify streaming history or YouTube watch history was found in this ZIP"
+            }
+        };
+        return Err((ErrorCode::NotFound, message.into()));
     };
     let list = with_roles
         .into_iter()

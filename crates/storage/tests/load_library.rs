@@ -167,6 +167,33 @@ fn measure(db: &Database) {
             .unwrap(),
         )
     });
+    // The year in review reads a year in pages of 500, month by month.
+    let pages = |from: i64, to: i64| {
+        let mut offset = 0;
+        loop {
+            let query = SpanQuery {
+                kind: Some(twologit_core::ActivityKind::MediaPlayback),
+                from_ms: Some(from),
+                to_ms: Some(to),
+                limit: 500,
+                offset,
+                ..SpanQuery::default()
+            };
+            let page = queries::list_spans(conn, &query).unwrap();
+            offset += page.items.len() as u64;
+            if page.items.is_empty() || offset >= page.total {
+                break;
+            }
+        }
+    };
+    let year = NOW - 365 * DAY;
+    time("a year of media, by month", &|| {
+        (0..12).for_each(|m| pages(year + m * 365 * DAY / 12, year + (m + 1) * 365 * DAY / 12));
+    });
+    time("a year of media, by week", &|| {
+        (0..52).for_each(|w| pages(year + w * 365 * DAY / 52, year + (w + 1) * 365 * DAY / 52));
+    });
+    time("a year of media, at once", &|| pages(year, NOW));
     time("list games", &|| {
         drop(game_queries::list_games(conn, &GameQuery::default(), NOW).unwrap())
     });
