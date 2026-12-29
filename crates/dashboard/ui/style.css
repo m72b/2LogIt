@@ -233,6 +233,7 @@ tr.detail-row .table-wrap { margin-bottom: 0.2rem; }
 .settings-panel details.howto { background: var(--bg); }
 .settings-panel .addon-url code { overflow-wrap: anywhere; }
 .field-error { color: var(--err); margin: 0.2rem 0; }
+.update-notes { max-height: 14rem; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* Media servers and Stremio (Settings) */
 .settings-block.wide { max-width: 56rem; }

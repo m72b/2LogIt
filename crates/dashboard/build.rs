@@ -98,6 +98,12 @@ fn main() {
             "trakt_sign_in_poll",
             "trakt_sync_now",
             "trakt_disconnect",
+            "update_status",
+            "set_update_check",
+            "update_check",
+            "update_check_daily",
+            "update_progress",
+            "update_install",
         ]));
     tauri_build::try_build(attributes).expect("failed to run tauri-build");
 }

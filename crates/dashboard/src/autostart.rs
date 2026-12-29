@@ -363,7 +363,7 @@ fn read_binary(path: &str, name: &str) -> Result<Option<Vec<u8>>> {
     })
 }
 
-fn read_dword(path: &str, name: &str) -> Result<Option<u32>> {
+pub(crate) fn read_dword(path: &str, name: &str) -> Result<Option<u32>> {
     Ok(match read_raw(path, name)? {
         Some((ty, bytes)) if ty == REG_DWORD && bytes.len() >= 4 => {
             Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
@@ -396,7 +396,7 @@ fn write_binary(path: &str, name: &str, data: &[u8]) -> Result<()> {
     write_raw(path, name, REG_BINARY, data)
 }
 
-fn write_dword(path: &str, name: &str, value: u32) -> Result<()> {
+pub(crate) fn write_dword(path: &str, name: &str, value: u32) -> Result<()> {
     write_raw(path, name, REG_DWORD, &value.to_le_bytes())
 }
 

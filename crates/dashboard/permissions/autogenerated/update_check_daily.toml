@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-update-check-daily"
+description = "Enables the update_check_daily command without any pre-configured scope."
+commands.allow = ["update_check_daily"]
+
+[[permission]]
+identifier = "deny-update-check-daily"
+description = "Denies the update_check_daily command without any pre-configured scope."
+commands.deny = ["update_check_daily"]

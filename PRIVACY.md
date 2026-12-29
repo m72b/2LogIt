@@ -1,6 +1,6 @@
 # Privacy policy: 2LogIt website tracking
 
-Last updated: 28 December 2026
+Last updated: 29 December 2026
 
 The "2LogIt website tracking" browser extension works together with the 2LogIt app for Windows, on the same PC. It lets you see how long you spend on each site.
 
@@ -20,9 +20,13 @@ The app stores site names and times in a database on your PC. The developer does
 
 The app has a setting called "Look up online artwork". It is off unless you turn it on. When it is on, the app sends names, including site names, to Wikidata to find a matching picture and downloads pictures from Wikimedia. These services also receive your IP address. The app does not send times or your history to them.
 
+## Updates
+
+If you agree to a daily check, or press "Check for updates", the app asks GitHub for the newest version. If you install an update, the app downloads it from GitHub. GitHub receives your IP address, as with any download. The app sends no history and no identifier.
+
 ## Selling and sharing
 
-Your data is not sold, not used for advertising, and not used to judge creditworthiness. Apart from the optional picture lookup above, it is not shared with anyone.
+Your data is not sold, not used for advertising, and not used to judge creditworthiness. Apart from the optional picture lookup and update check above, it is not shared with anyone.
 
 The use of information received from Google APIs will adhere to the [Chrome Web Store User Data Policy](https://developer.chrome.com/docs/webstore/program-policies/user-data-faq), including the Limited Use requirements.
 

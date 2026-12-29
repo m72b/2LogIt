@@ -28,6 +28,11 @@ serde.workspace = true
 serde_json.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 base64 = "0.22"
+# Updates (src/updates.rs), driven only from Rust. No "zip": releases are plain
+# installers. The exact minor version, because `updater-http` must be the
+# reqwest the plugin uses.
+tauri-plugin-updater = { version = "~2.14", default-features = false, features = ["rustls-tls", "system-proxy"] }
+updater-http = { package = "reqwest", version = "0.13", default-features = false }
 # Time driver for polling the engine after a start/stop request.
 tokio = { workspace = true, features = ["rt", "time", "sync"] }
 
@@ -47,3 +52,6 @@ features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[dev-dependencies]
+tauri = { workspace = true, features = ["test"] }

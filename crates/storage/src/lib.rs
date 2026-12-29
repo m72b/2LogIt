@@ -29,7 +29,8 @@ pub mod writer;
 
 pub use clock::{Clock, UtcClock};
 pub use db::{
-    CLEANUP_BACKUP_INFIX, Database, LOCAL_DEVICE_NAME, ReadOnlyDatabase, back_up_before_cleanup,
+    APP_UPDATE_BACKUP_INFIX, CLEANUP_BACKUP_INFIX, Database, LOCAL_DEVICE_NAME, ReadOnlyDatabase,
+    back_up_before_app_update, back_up_before_cleanup,
 };
 pub use error::{Error, Result};
 pub use meta::AppMeta;

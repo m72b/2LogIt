@@ -35,6 +35,12 @@ fn main() -> ExitCode {
     {
         return setup::run(engines);
     }
+    if browser_args
+        .first()
+        .is_some_and(|a| *a == *setup::BACKUP_FLAG)
+    {
+        return setup::back_up();
+    }
 
     let paths = match AppPaths::resolve() {
         Ok(paths) => paths,

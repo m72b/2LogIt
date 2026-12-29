@@ -7,6 +7,7 @@ mod browser;
 mod engine_proc;
 mod file_dialog;
 mod single_instance;
+mod updates;
 
 use std::path::PathBuf;
 
@@ -915,7 +916,10 @@ fn main() {
     if let Ok(setup) = browser_setup() {
         let _ = setup.refresh();
     }
+    updates::remove_old_installers(&std::env::temp_dir());
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Updates::default())
         .invoke_handler(tauri::generate_handler![
             artwork::find_artwork,
             artwork::calendar_album_cover,
@@ -1009,6 +1013,12 @@ fn main() {
             trakt_sign_in_poll,
             trakt_sync_now,
             trakt_disconnect,
+            updates::update_status,
+            updates::set_update_check,
+            updates::update_check,
+            updates::update_check_daily,
+            updates::update_progress,
+            updates::update_install,
             initial_view
         ])
         .run(tauri::generate_context!())

@@ -10,6 +10,7 @@ import { mediaServersBlock, stremioBlock } from "./media-servers.js";
 import { musicServicesBlock } from "./music-services.js";
 import { onlineArtworkSection } from "./online-artwork.js";
 import { traktBlock } from "./trakt.js";
+import { updatesSection } from "./updates.js";
 import { websitesBlock } from "./websites.js";
 
 const AUTOSTART_TEXT = {
@@ -28,6 +29,11 @@ const categories = [
   ["imports", "File imports"],
 ];
 let category = "general";
+
+/** The next time Settings opens, it shows General. */
+export function openGeneralSettings() {
+  category = "general";
+}
 
 async function readSettings(load) {
   try {
@@ -595,13 +601,15 @@ export function settings(container, technicalViews, openView) {
       const [status, statusError] = await readSettings(api.status);
       const panels = [];
       if (selected === "general") {
-        const [[startup, startupError], [idle, idleError]] = await Promise.all([
+        const [[startup, startupError], [updates, updatesError], [idle, idleError]] = await Promise.all([
           readSettings(api.autostartStatus),
+          readSettings(api.updateStatus),
           status ? readSettings(api.getSettings) : [null, null],
         ]);
         panels.push(
           engineSection(status, statusError),
           startup ? autostartSection(startup) : el("p", { role: "alert" }, describeError(startupError).text),
+          updates ? updatesSection(updates) : el("p", { role: "alert" }, describeError(updatesError).text),
           idleSection(status, idle, idleError),
           onlineArtworkSection(),
           cleanupSection(Boolean(status)),

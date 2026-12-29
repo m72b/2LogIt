@@ -38,6 +38,7 @@ function Wait-Until([scriptblock]$condition, [int]$seconds = 20) {
   $true
 }
 function Get-Engine { Get-Process 2logit-engine -ErrorAction SilentlyContinue | Where-Object Path -eq $engine }
+function Get-Dashboard { Get-Process 2logit-dashboard -ErrorAction SilentlyContinue | Where-Object Path -eq "$dir\2logit-dashboard.exe" }
 function Get-LogText {
   (Get-ChildItem "$dir\logs" -File -ErrorAction SilentlyContinue | ForEach-Object {
     $s = [IO.File]::Open($_.FullName, 'Open', 'Read', 'ReadWrite,Delete')
@@ -61,6 +62,8 @@ function Set-Registrations {
   Set-ItemProperty $runKey '2LogIt' "`"$engine`" --autostart"
   New-Item $appKey -Force | Out-Null
   Set-ItemProperty $appKey 'AutostartInitialized' 1 -Type DWord
+  Set-ItemProperty $appKey 'UpdateCheckDaily' 1 -Type DWord
+  Set-ItemProperty $appKey 'UpdateLastCheck' ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds().ToString())
   New-Item $chromeKey -Force -Value "$dir\browser\native-chrome.json" | Out-Null
   New-Item $edgeKey -Force -Value 'C:\someone\else.json' | Out-Null
   New-Item "$dir\browser" -ItemType Directory -Force | Out-Null
@@ -115,6 +118,21 @@ Check (Wait-Until { [bool](Get-Engine) }) 'the engine runs again'
 Check ([bool](Get-Run) -and [bool](Get-ItemProperty $appKey).AutostartInitialized -and (Test-Path $chromeKey) -and (Test-Path "$dir\browser")) 'the settings stay'
 Check ((Read-Database 'SELECT id FROM devices LIMIT 1') -eq $device) 'the history is the same'
 Check (Wait-Until { (Get-Count 'IPC server listening') -ge 4 }) 'the new engine is ready'
+
+Write-Host '--- as the app starts it for an update, after copying the database'
+$copy = Start-Process $engine -ArgumentList '--setup-backup' -PassThru
+$null = $copy.Handle
+Check ($copy.WaitForExit(60000) -and $copy.ExitCode -eq 0) 'the database is copied beside the running engine'
+Check (@(Get-ChildItem "$dir\2logit.db.before-app-update-*").Count -eq 1) 'there is one copy'
+$old = (Get-Engine).Id
+$starts = Get-Count 'IPC server listening'
+Check ((Invoke-Setup $Installer '/P /UPDATE /R') -eq 0) 'installs'
+Check (-not (Get-Process -Id $old -ErrorAction SilentlyContinue)) 'the old engine ended'
+Check (Wait-Until { (Get-Count 'IPC server listening') -gt $starts }) 'the engine runs again'
+Check (Wait-Until { [bool](Get-Dashboard) }) 'the dashboard opens again'
+Check ([bool](Get-Run) -and (Get-ItemProperty $appKey).UpdateCheckDaily -eq 1) 'the settings stay'
+Get-Dashboard | Stop-Process -Force
+Check (Wait-Until { -not (Get-Dashboard) }) 'the dashboard is closed for the next step'
 
 Write-Host '--- the old version uninstalled first, as part of an update'
 $env:TWOLOGIT_SETUP_UPGRADE = '1'

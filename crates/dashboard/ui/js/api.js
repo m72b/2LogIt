@@ -45,6 +45,18 @@ export const api = {
   setAutostart: (enabled) => invoke("set_autostart", { enabled }),
   fixAutostartPath: () => invoke("fix_autostart_path"),
   startEngine: () => invoke("start_engine"),
+  // Updates of the app (updates.rs). updateStatus: {version, available,
+  // daily: null (not asked) | bool, found: null | {version, notes}}.
+  // updateCheck and updateCheckDaily resolve to found; the daily one only
+  // goes online when the user agreed and a day has passed. updateInstall
+  // ends the program when it succeeds; meanwhile poll updateProgress:
+  // {phase: "idle" | "downloading" | "copying" | "installing", downloaded, total}.
+  updateStatus: () => invoke("update_status"),
+  setUpdateCheck: (daily) => invoke("set_update_check", { daily }),
+  updateCheck: () => invoke("update_check"),
+  updateCheckDaily: () => invoke("update_check_daily"),
+  updateProgress: () => invoke("update_progress"),
+  updateInstall: (version) => invoke("update_install", { version }),
   stopEngine: () => invoke("stop_engine"),
   gameCandidates: () => invoke("list_game_candidates"),
   answerGameCandidate: (candidateId, answer) => invoke("answer_game_candidate", { candidateId, answer }),
@@ -196,6 +208,8 @@ export function describeError(err) {
       return { title: "Not accepted", text: message };
     case "timeout":
       return { title: "Engine did not answer", text: message };
+    case "update_error":
+      return { title: "Update", text: message };
     case "browser_error":
       return { title: "Could not open the browser", text: message };
     default:

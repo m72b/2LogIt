@@ -2,7 +2,7 @@
 
 For maintainers. `.github/workflows/release.yml` builds, signs and publishes the Windows installer.
 
-**Not ready for a public release yet.** The app has no updater and no public signing key, so the sign job stops with an error.
+**Not ready for a public release yet.** There is no signing key, so the sign job stops with an error, and the app's updater stays off until the public key is set (step 5 of the setup).
 
 ## Test the installer build
 
@@ -25,11 +25,11 @@ Do this before the first `v*` tag is pushed. Otherwise GitHub creates the `relea
    ```powershell
    node tools/release/node_modules/@tauri-apps/cli/tauri.js signer generate -w "$HOME\2logit-updater.key"
    ```
-   Keep a backup of the key and its password somewhere safe. If the key is lost, installed copies can no longer update themselves. If it leaks, its holder can sign updates that those copies accept.
+   Keep a backup of the key and its password somewhere safe. If the key is lost, installed copies can no longer update themselves. If it leaks, its holder can sign updates that those copies accept, and there is no way to withdraw it: publish a version with a new public key, signed with the old key, as soon as possible.
 2. In **Settings > Environments**, create `release`. Add yourself as **required reviewer**, and under **Deployment branches and tags** allow only the tag rule `v*`.
 3. Add two secrets to that environment, not to the repository: `TAURI_SIGNING_PRIVATE_KEY` (the contents of the key file) and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 4. In **Settings > Rules > Rulesets**, add a tag ruleset for `v*` so that only you can create, change or delete those tags.
-5. Put the public key (the `.pub` file) into `crates/dashboard/tauri.conf.json` as `plugins.updater.pubkey`.
+5. Put the public key (the contents of the `.pub` file) into `crates/dashboard/tauri.conf.json` as `plugins.updater.pubkey`. This also turns on **Settings > General > Updates** in release builds.
 
 Never commit the private key or its password.
 
@@ -53,6 +53,12 @@ Never commit the private key or its password.
 | publish | Creates the release with the installer, its `.sig` and `latest.json` | May write releases; runs no project code |
 
 Versions such as `0.9.0-rc.1` are published as pre-releases and are not offered as updates.
+
+## Updates in the app
+
+Installed copies read `latest.json` from the release marked **Latest** (`crates/dashboard/src/updates.rs`). They only accept a newer version whose installer belongs to that release of this repository and is signed for exactly that version. Then they copy the database, and the installer stops the engine and starts everything again.
+
+The complete path can only be tried with two real releases. After the first one, publish a small second one and update a spare PC or virtual machine before announcing it.
 
 ## If a release goes wrong
 

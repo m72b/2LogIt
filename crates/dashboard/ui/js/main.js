@@ -10,8 +10,9 @@ import { spans, spanSelection } from "./views/spans.js";
 import { subjects } from "./views/subjects.js";
 import { devices, sources } from "./views/simple.js";
 import { categories } from "./views/categories.js";
-import { settings } from "./views/settings.js";
+import { openGeneralSettings, settings } from "./views/settings.js";
 import { calendar } from "./views/calendar.js";
+import { startUpdates } from "./views/updates.js";
 import { reports } from "./views/reports.js";
 import { windowBar } from "./window-bar.js";
 
@@ -47,6 +48,11 @@ for (const b of buttons) b.addEventListener("click", () => show(b.dataset.view))
 windowBar();
 // The tray menu can pause tracking while the window is open.
 window.addEventListener("focus", refreshPause);
+
+startUpdates(() => {
+  openGeneralSettings();
+  show("settings");
+});
 
 // Optional dev-only start view (TWOLOGIT_DASHBOARD_VIEW), used for screenshots.
 api.initialView().then(

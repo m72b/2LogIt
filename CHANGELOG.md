@@ -7,3 +7,4 @@ Changes that people who use 2LogIt will notice. Nothing has been released yet; t
 - Records games, music, movies, shows, apps and, if you turn it on, websites, all stored on your PC.
 - Connects to Spotify, Last.fm, Trakt, Jellyfin and Plex if you want.
 - Pause recording from the tray icon.
+- Installs updates from within the app, after checking their signature and saving a copy of your history.

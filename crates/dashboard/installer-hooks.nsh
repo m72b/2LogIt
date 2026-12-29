@@ -154,10 +154,12 @@ Var TwoResult
   ${If} $UpdateMode <> 1
   ${AndIf} $LOCALAPPDATA != ""
   ${AndIf} $APPDATA != ""
-    ; Notifications, the 2logit: link and "the sign-in start was set up once"
+    ; Notifications, the 2logit: link, and the dashboard's own few settings
     DeleteRegKey HKCU "Software\Classes\AppUserModelId\2LogIt"
     DeleteRegKey HKCU "Software\Classes\2logit"
     DeleteRegValue HKCU "Software\2LogIt" "AutostartInitialized"
+    DeleteRegValue HKCU "Software\2LogIt" "UpdateCheckDaily"
+    DeleteRegValue HKCU "Software\2LogIt" "UpdateLastCheck"
     DeleteRegKey /ifempty HKCU "Software\2LogIt"
     !insertmacro TwoForgetBrowser "Google\Chrome" "native-chrome.json"
     !insertmacro TwoForgetBrowser "Microsoft\Edge" "native-chrome.json"

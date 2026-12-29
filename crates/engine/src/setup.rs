@@ -21,6 +21,31 @@ use windows::Win32::System::Threading::{
 use windows::core::PWSTR;
 
 pub const STOP_FLAG: &str = "--setup-stop";
+/// `2logit-engine.exe --setup-backup`: what the dashboard runs before it
+/// installs an update. Copies the database, whether an engine runs or not.
+pub const BACKUP_FLAG: &str = "--setup-backup";
+/// Exit code of [`BACKUP_FLAG`] when the disk is full.
+pub const BACKUP_DISK_FULL: u8 = 3;
+
+pub fn back_up() -> ExitCode {
+    let copied = twologit_core::AppPaths::resolve().is_ok_and(|paths| {
+        match twologit_storage::back_up_before_app_update(
+            &paths.database_path(),
+            twologit_storage::clock::system_now_ms(),
+        ) {
+            Ok(_) => true,
+            Err(twologit_storage::Error::Backup(e)) if e == "DiskFull" => {
+                std::process::exit(BACKUP_DISK_FULL.into())
+            }
+            Err(_) => false,
+        }
+    });
+    if copied {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
 
 /// Normally it takes well under a second; a running import, a slow disk or a
 /// virus scanner can need longer.

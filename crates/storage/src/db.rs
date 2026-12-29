@@ -100,7 +100,8 @@ const PRIVATE_TABLES: [&str; 5] = [
 
 /// Empty [`PRIVATE_TABLES`] in the copy at `path`, leaving no bytes behind.
 fn remove_private_rows(path: &Path) -> rusqlite::Result<()> {
-    let copy = Connection::open(path)?;
+    // Never created here: a missing copy must be an error, not an empty copy.
+    let copy = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     copy.pragma_update(None, "foreign_keys", "OFF")?;
     for table in PRIVATE_TABLES {
         if copy.table_exists(None, table)? {
@@ -157,7 +158,8 @@ fn copy_database(conn: &Connection, target: &Path) -> std::result::Result<(), St
 /// removes later lives on in it. Copies made before a clean-up
 /// ([`back_up_before_cleanup`]) are pruned here the same way.
 fn back_up_before_update(conn: &Connection, path: &Path) {
-    prune_cleanup_copies(path);
+    prune_copies(path, CLEANUP_BACKUP_INFIX);
+    prune_copies(path, APP_UPDATE_BACKUP_INFIX);
     let target = with_suffix(path, UPDATE_BACKUP_SUFFIX);
     match migrations::current_version(conn) {
         Ok(v) if v > 0 && v < migrations::latest_version() => {}
@@ -188,37 +190,86 @@ pub const CLEANUP_BACKUP_INFIX: &str = ".before-cleanup-";
 /// path; on any failure (disk full, ...) nothing is left behind and the
 /// caller must not delete anything.
 pub fn back_up_before_cleanup(conn: &Connection, db_path: &Path, now_ms: i64) -> Result<PathBuf> {
-    prune_cleanup_copies(db_path);
-    let stamp = utc_stamp(now_ms);
-    let mut target = with_suffix(db_path, &format!("{CLEANUP_BACKUP_INFIX}{stamp}"));
-    let mut n = 1;
-    while target.exists() || with_suffix(&target, ".tmp").exists() {
-        n += 1;
-        target = with_suffix(db_path, &format!("{CLEANUP_BACKUP_INFIX}{stamp}-{n}"));
-    }
+    prune_copies(db_path, CLEANUP_BACKUP_INFIX);
+    let target = unused_copy_name(db_path, CLEANUP_BACKUP_INFIX, now_ms);
     copy_database(conn, &target).map_err(Error::Backup)?;
     Ok(target)
 }
 
-/// Delete copies made before a clean-up that are older than
-/// [`UPDATE_BACKUP_DAYS`] (left-over `.tmp` files too).
-fn prune_cleanup_copies(db_path: &Path) {
-    let (Some(dir), Some(name)) = (db_path.parent(), db_path.file_name()) else {
-        return;
-    };
-    let mut prefix = name.to_owned();
-    prefix.push(CLEANUP_BACKUP_INFIX);
-    let prefix = prefix.to_string_lossy().into_owned();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let file = entry.file_name();
-        if !file.to_string_lossy().starts_with(&prefix) {
-            continue;
+/// File name part of the copy made before the app installs an update:
+/// `2logit.db.before-app-update-20261229-153045`.
+pub const APP_UPDATE_BACKUP_INFIX: &str = ".before-app-update-";
+
+/// Copy the database at `db_path` before the app installs an update. Reads
+/// only, so it works beside a running engine and without one. Only the newest
+/// of these copies is kept, for [`UPDATE_BACKUP_DAYS`]; like the others it
+/// leaves out sign-ins and pictures. `None` if there is no database yet; on
+/// any failure nothing is left behind and the update must not go on.
+pub fn back_up_before_app_update(db_path: &Path, now_ms: i64) -> Result<Option<PathBuf>> {
+    if !db_path.exists() {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    prune_copies(db_path, APP_UPDATE_BACKUP_INFIX);
+    let target = unused_copy_name(db_path, APP_UPDATE_BACKUP_INFIX, now_ms);
+    copy_database(&conn, &target).map_err(Error::Backup)?;
+    for older in copies(db_path, APP_UPDATE_BACKUP_INFIX) {
+        if older != target {
+            let _ = std::fs::remove_file(older);
         }
-        let path = entry.path();
-        if entry.file_type().is_ok_and(|t| t.is_file()) && is_expired(&path) {
+    }
+    Ok(Some(target))
+}
+
+/// A name with the UTC time that no copy (or half-written copy) has yet.
+fn unused_copy_name(db_path: &Path, infix: &str, now_ms: i64) -> PathBuf {
+    let stamp = utc_stamp(now_ms);
+    let mut target = with_suffix(db_path, &format!("{infix}{stamp}"));
+    let mut n = 1;
+    while target.exists() || with_suffix(&target, ".tmp").exists() {
+        n += 1;
+        target = with_suffix(db_path, &format!("{infix}{stamp}-{n}"));
+    }
+    target
+}
+
+/// The copies next to the database whose name has `infix` (left-over `.tmp`
+/// files too).
+fn copies(db_path: &Path, infix: &str) -> Vec<PathBuf> {
+    let (Some(dir), Some(name)) = (db_path.parent(), db_path.file_name()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{}{infix}", name.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// `<copy>.tmp` or one of SQLite's files beside it.
+fn is_half_written(path: &Path) -> bool {
+    path.extension().is_some_and(|e| {
+        ["tmp", "tmp-journal", "tmp-wal", "tmp-shm"]
+            .iter()
+            .any(|t| e == *t)
+    })
+}
+
+/// Delete those copies when they are older than [`UPDATE_BACKUP_DAYS`], and
+/// half-written ones at once: they can still contain sign-ins. (One that is
+/// being written right now is locked and stays.)
+fn prune_copies(db_path: &Path, infix: &str) {
+    for path in copies(db_path, infix) {
+        if is_expired(&path) || is_half_written(&path) {
             if let Err(e) = std::fs::remove_file(&path) {
                 tracing::warn!(error = %e, "could not delete an old database copy");
             }
@@ -314,6 +365,51 @@ fn configure(conn: &Connection) -> Result<()> {
 mod tests {
     use super::*;
     use crate::migrations::{MIGRATIONS, latest_version};
+
+    #[test]
+    fn a_copy_is_made_before_an_app_update_with_and_without_an_engine() {
+        let (_t, path) = db_path();
+        assert_eq!(back_up_before_app_update(&path, 0).unwrap(), None);
+        let db = Database::open(&path).unwrap();
+        let id = db.device_id().to_owned();
+        // While an engine has it open...
+        let first = back_up_before_app_update(&path, 1_000).unwrap().unwrap();
+        assert!(
+            first
+                .to_string_lossy()
+                .ends_with(".before-app-update-19700101-000001")
+        );
+        drop(db);
+        // ...and after it closed the database. Only the newest copy stays.
+        let second = back_up_before_app_update(&path, 1_000).unwrap().unwrap();
+        let third = back_up_before_app_update(&path, 90_000_000)
+            .unwrap()
+            .unwrap();
+        assert!(!first.exists() && !second.exists() && third.is_file());
+        let copy = Connection::open(&third).unwrap();
+        let found: String = copy
+            .query_row("SELECT id FROM devices", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(found, id);
+        assert_eq!(
+            copies(&path, APP_UPDATE_BACKUP_INFIX),
+            std::slice::from_ref(&third)
+        );
+
+        // A copy that was cut off is deleted the next time an engine starts.
+        let half = with_suffix(&path, ".before-app-update-20200101-000000.tmp");
+        let journal = with_suffix(&half, "-journal");
+        std::fs::write(&half, "x").unwrap();
+        std::fs::write(&journal, "x").unwrap();
+        drop(Database::open(&path).unwrap());
+        assert!(!half.exists() && !journal.exists() && third.is_file());
+        assert!(remove_private_rows(&half).is_err() && !half.exists());
+
+        // Not a database: an error, and the earlier copy stays.
+        std::fs::write(&path, "not a database").unwrap();
+        assert!(back_up_before_app_update(&path, 180_000_000).is_err());
+        assert_eq!(copies(&path, APP_UPDATE_BACKUP_INFIX), [third]);
+    }
 
     fn db_path() -> (tempfile::TempDir, std::path::PathBuf) {
         let tmp = tempfile::tempdir().unwrap();

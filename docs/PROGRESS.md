@@ -112,6 +112,16 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### Updates in the app (2026-12-29, 0.9.0)
+
+* **Settings > General > Updates** shows the version, checks GitHub, shows the release notes and installs. The app asks once whether it may check every day; until then, and after a No, it goes online only when **Check for updates** is pressed.
+* Rules in `crates/dashboard/src/updates.rs`: the signature must match the app's key and the exact version, only newer versions, only files of that release in this repository, redirects only to GitHub, a size limit, and notes as plain text. The Tauri updater plugin does the download and signature check; the page has no access to it.
+* Before installing, `2logit-engine.exe --setup-backup` copies the database (`2logit.db.before-app-update-<time>`; without sign-ins and pictures, the newest one, for 14 days). If anything fails up to there, nothing changes and recording goes on.
+* Tauri went from 2.11 to 2.13, which the plugin needs.
+* Off until the public signing key is in `tauri.conf.json`; the page then says that this version cannot update itself.
+* Checked: 646 tests passed, 12 ignored; Clippy and formatting clean; the page in a hidden browser with faked answers; the installer builds; a separate security review and a re-check of its fixes.
+* Not tested: a real update from one release to the next, which needs the key and two releases; the app in a real window with the new Tauri; the installer test on GitHub with this version.
+
 ### Two tests fixed (2026-12-29, 0.8.4)
 
 * The Jellyfin history test failed on GitHub between 23:35 and midnight UTC: its play crossed midnight, which the daily view splits correctly. The test now always crosses midnight and checks the split.
