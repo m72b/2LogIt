@@ -542,10 +542,14 @@ async fn jellyfin_sign_in_live_sessions_and_history() {
     // With the plugin.
     let now = twologit_storage::clock::system_now_ms();
     let day_ms = 86_400_000;
+    // 25 minutes from ten to midnight on this PC, whose days the daily view
+    // uses: the play always counts for two of them.
+    let tz_ms = i64::from(twologit_engine::clock::tz_offset_at(now - day_ms)) * 60_000;
+    let played = (now + tz_ms).div_euclid(day_ms) * day_ms - tz_ms - day_ms - 600_000;
     let date = {
-        // A day ago as the plugin writes it: the server's local time. The
-        // server runs in UTC (Jellyfin in Docker), whatever this PC's zone.
-        let t = now - day_ms;
+        // As the plugin writes it: the server's local time. The server runs
+        // in UTC (Jellyfin in Docker), whatever this PC's zone.
+        let t = played;
         let days = t.div_euclid(day_ms);
         let (y, m, d) = civil(days);
         let secs = t.rem_euclid(day_ms) / 1000;
@@ -619,14 +623,20 @@ async fn jellyfin_sign_in_live_sessions_and_history() {
         })
         .await
         .unwrap();
-    let row = daily.rows.iter().find(|r| r.name == "Fake Show").unwrap();
-    assert_eq!(row.total_ms, 1_500_000);
+    let rows: Vec<_> = daily
+        .rows
+        .iter()
+        .filter(|r| r.name == "Fake Show")
+        .collect();
+    let mut per_day: Vec<_> = rows.iter().map(|r| r.total_ms).collect();
+    per_day.sort_unstable();
+    assert_eq!(per_day, [600_000, 900_000], "split at midnight");
     assert_eq!(r.history_message, None, "the server's own offset was used");
     let sessions = h
         .client
         .media_sessions(&twologit_core::query::MediaSessionsQuery {
             service: None,
-            subject_id: row.subject_id,
+            subject_id: rows[0].subject_id,
             from_ms: now - 3 * day_ms,
             to_ms: now,
             limit: 10,
@@ -635,12 +645,11 @@ async fn jellyfin_sign_in_live_sessions_and_history() {
         .await
         .unwrap();
     assert_eq!(
-        sessions.items[0].start_utc_ms,
-        (now - day_ms) / 1000 * 1000,
+        sessions.items[0].start_utc_ms, played,
         "UTC server time stored as UTC, not shifted by this PC's zone"
     );
-    assert_eq!(row.services, ["jellyfin"]);
-    assert_eq!(row.devices, ["Living Room (Jellyfin Android TV)"]);
+    assert_eq!(rows[0].services, ["jellyfin"]);
+    assert_eq!(rows[0].devices, ["Living Room (Jellyfin Android TV)"]);
 
     // The server's history emptied: held back until accepted.
     jf.route(

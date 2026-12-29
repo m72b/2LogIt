@@ -112,6 +112,12 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### Two tests fixed (2026-12-29, 0.8.4)
+
+* The Jellyfin history test failed on GitHub between 23:35 and midnight UTC: its play crossed midnight, which the daily view splits correctly. The test now always crosses midnight and checks the split.
+* The new test for stopping an older engine failed in processes with administrator rights, such as GitHub's: its pipe belonged to the Administrators group, which the client rightly refuses. It now sets the owner, as the engine does. No change to the app.
+* The 0.8.3 installer test passed on GitHub (run 52408969634): first installation, installing over a running engine, a locked file, the same version again, uninstalling with and without the data.
+
 ### Safe install over a running copy (2026-12-29, 0.8.3)
 
 * The installer and uninstaller stop the engine through its normal shutdown request, whatever protocol version it speaks (`2logit-engine.exe --setup-stop`, `crates/engine/src/setup.rs`), wait until it has saved and ended, and start it again after an update. It is never ended by force; if it does not stop, nothing is replaced.

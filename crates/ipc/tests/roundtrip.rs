@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::ClientOptions;
-use tokio::net::windows::named_pipe::ServerOptions;
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use twologit_ipc::frame::{read_message, write_message};
 use twologit_ipc::{
     Client, EngineApi, EngineStatus, ErrorCode, IpcError, IpcListener, IpcServer, MAX_FRAME_LEN,
@@ -142,13 +142,13 @@ async fn protocol_version_mismatch_is_rejected() {
     server.stop().await;
 }
 
-/// A hand-rolled server in this process (so it passes the identity check)
-/// that answers the client's Hello with `reply`.
+/// A pipe instance for a hand-rolled server in this process (so it passes the
+/// identity check).
 ///
 /// The pipe gets an explicit owner (the current user). With default security
 /// an elevated process (e.g. a CI runner) creates pipes owned by
 /// BUILTIN\Administrators, which the client's owner check rightly refuses.
-async fn fake_server_replying(name: &str, reply: Response) -> tokio::task::JoinHandle<()> {
+fn owned_pipe(name: &str, first: bool) -> NamedPipeServer {
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -177,14 +177,19 @@ async fn fake_server_replying(name: &str, reply: Response) -> tokio::task::JoinH
     // SAFETY: `attributes` and its descriptor outlive the create call.
     let created = unsafe {
         ServerOptions::new()
-            .first_pipe_instance(true)
+            .first_pipe_instance(first)
             .create_with_security_attributes_raw(name, (&raw mut attributes).cast())
     };
     // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
     unsafe {
         let _ = LocalFree(Some(HLOCAL(descriptor.0)));
     }
-    let mut server = created.unwrap();
+    created.unwrap()
+}
+
+/// A hand-rolled server that answers the client's Hello with `reply`.
+async fn fake_server_replying(name: &str, reply: Response) -> tokio::task::JoinHandle<()> {
+    let mut server = owned_pipe(name, true);
     tokio::spawn(async move {
         server.connect().await.unwrap();
         let _: Option<Request> = read_message(&mut server).await.unwrap();
@@ -417,11 +422,8 @@ async fn malformed_request_gets_error_and_connection_stays_usable() {
 #[tokio::test]
 async fn shutdown_works_with_an_older_engine() {
     let name = unique_pipe();
-    let mut first = ServerOptions::new()
-        .first_pipe_instance(true)
-        .create(&name)
-        .unwrap();
-    let mut second = ServerOptions::new().create(&name).unwrap();
+    let mut first = owned_pipe(&name, true);
+    let mut second = owned_pipe(&name, false);
     let engine = tokio::spawn(async move {
         first.connect().await.unwrap();
         let hello: Request = read_message(&mut first).await.unwrap().unwrap();
