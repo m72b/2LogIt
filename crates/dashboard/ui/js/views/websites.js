@@ -34,19 +34,6 @@ export function websitesBlock(first, firstStatus, setup, error) {
     msg.hidden = false;
   };
 
-  const copyable = (text) => {
-    const button = el("button", { type: "button" }, "Copy");
-    button.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(text);
-        show("ok", "Copied.");
-      } catch {
-        show("err", "Could not copy; select the text and copy it by hand.");
-      }
-    });
-    return el("div", { class: "toolbar addon-url" }, el("code", { class: "mono" }, text), button);
-  };
-
   const enable = el("input", { type: "checkbox", id: "web-enable", checked: current.enabled });
   enable.addEventListener("change", async () => {
     enable.disabled = true;
@@ -100,6 +87,23 @@ export function websitesBlock(first, firstStatus, setup, error) {
     firefox.disabled = false;
   });
 
+  // Opens the extension's store page in the browser of the button.
+  const storeNames = { chrome: "Chrome", edge: "Edge", brave: "Brave" };
+  const stores = setup.store_browsers.map((browser) => {
+    const button = el("button", { type: "button", class: "primary" }, `Add to ${storeNames[browser]}`);
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        await api.openExtensionStore(browser);
+        show("ok", `The Chrome Web Store is opening in ${storeNames[browser]}. Press “Add to Chrome” there.`);
+      } catch (err) {
+        show("err", errText(err));
+      }
+      button.disabled = false;
+    });
+    return button;
+  });
+
   const status = el("div", {});
   function paintStatus(s) {
     if (!s.enabled) {
@@ -147,15 +151,14 @@ export function websitesBlock(first, firstStatus, setup, error) {
       el("ol", { class: "steps" },
         el("li", {}, "Turn on “Record the sites I use” above."),
         el("li", {}, "Press this button. Firefox opens and asks whether to add the extension.", el("div", { class: "toolbar" }, firefox)),
-        el("li", {}, "Press “Add” in Firefox.")),
-      el("p", { class: "muted" }, "Needs Firefox 142 or newer. If nothing happens, drag this file into a Firefox window:"),
-      copyable(setup.firefox_file)),
+        el("li", {}, "Press “Add” in Firefox."))),
     el("details", { class: "howto" }, el("summary", {}, "Add to Chrome, Edge or Brave"),
       el("ol", { class: "steps" },
         el("li", {}, "Turn on “Record the sites I use” above."),
-        el("li", {}, "In the browser, open this address (Edge and Brave change it to their own):", copyable("chrome://extensions")),
-        el("li", {}, "Turn on Developer mode."),
-        el("li", {}, "Press “Load unpacked” and choose this folder:", copyable(setup.chrome_folder)))),
+        el("li", {}, "Open the extension in the Chrome Web Store:",
+          stores.length ? el("div", { class: "toolbar" }, stores) : el("p", { class: "muted" }, "Chrome, Edge and Brave were not found on this PC.")),
+        el("li", {}, "Press “Add to Chrome” there and confirm. Edge may ask you to allow extensions from other stores first.")),
+      el("p", { class: "muted" }, "Did you load the extension from a folder before? Remove that copy in the browser's extension list, so only the one from the store is left.")),
     el("div", { class: "settings-block" },
       el("label", { class: "field", for: "web-never" }, el("span", {}, "Never record these sites"), never),
       el("p", { class: "muted", id: "web-never-help" }, "One site per line, for example bank.example. Its subdomains are included. Time already recorded stays; you can hide it on the History page."),

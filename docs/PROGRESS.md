@@ -112,6 +112,12 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### Extension from the Chrome Web Store (2026-12-30, 0.10.1)
+
+* The extension is published in the Chrome Web Store as `cgbpjfgepggnbalcbbniahmjpkadolma` (version 1.0.1). Earlier versions of 2LogIt only knew the id of a draft, so the store version could not reach them; that id is replaced.
+* **Settings > Websites** has a button for each installed one of Chrome, Edge and Brave, which opens the store page in that browser (`open_extension_store`: fixed address, started by the full path its installer registered). The Developer mode steps are gone; a copy loaded from the folder keeps working.
+* Checked: 650 tests passed, 12 ignored; Clippy and formatting clean; the settings page in a hidden browser with faked answers; an independent review (no must-fix). The owner installed the extension from the store and it connects to the app. What to do when a button does not work is in the guide, not on the settings page.
+
 ### Year in review, YouTube exports of any size, clean-up fix (2026-12-30, 0.10.0)
 
 * **Year in review** (`ui/js/views/year-review.js`, button in the Calendar's Year tab): up to nine 1080 x 1920 pages (year, games, music, albums, shows, movies, records, new this year, best of it), each saved as PNG. Pages without data are left out; "New this year" needs history from before that year. Reads the history only when opened; nothing goes online before **Fetch artwork**. The review itself needs no engine, protocol or database change.

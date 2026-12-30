@@ -8,8 +8,10 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
-use twologit_ipc::web::{CHROME_EXTENSION_IDS, FIREFOX_EXTENSION_ID, NATIVE_HOST};
+use serde::{Deserialize, Serialize};
+use twologit_ipc::web::{
+    CHROME_EXTENSION_IDS, CHROME_STORE_EXTENSION_ID, FIREFOX_EXTENSION_ID, NATIVE_HOST,
+};
 
 use crate::autostart::{delete_value, read_string, write_string};
 
@@ -25,13 +27,32 @@ const XPI_NAME: &str = "2logit-firefox.xpi";
 
 type Result<T> = std::result::Result<T, String>;
 
-/// Where the user finds the extension.
+/// Browsers that install the extension from the Chrome Web Store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreBrowser {
+    Chrome,
+    Edge,
+    Brave,
+}
+
+impl StoreBrowser {
+    const ALL: [Self; 3] = [Self::Chrome, Self::Edge, Self::Brave];
+
+    fn program(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Chrome => ("Chrome", "chrome.exe"),
+            Self::Edge => ("Edge", "msedge.exe"),
+            Self::Brave => ("Brave", "brave.exe"),
+        }
+    }
+}
+
+/// What the settings page shows.
 #[derive(Debug, Clone, Serialize)]
 pub struct Info {
-    /// Folder to load in Chrome, Edge and other Chromium browsers.
-    pub chrome_folder: String,
-    /// The signed extension for Firefox.
-    pub firefox_file: String,
+    /// Installed browsers that can use the Chrome Web Store.
+    pub store_browsers: Vec<StoreBrowser>,
     /// The browsers know the helper of this installation.
     pub registered: bool,
 }
@@ -75,10 +96,11 @@ impl BrowserSetup {
             let stored = read_string(&key, "").map_err(|e| e.to_string())?;
             registered &= stored.is_some_and(|s| s == file.to_string_lossy());
         }
-        let shown = |p: PathBuf| p.to_string_lossy().into_owned();
         Ok(Info {
-            chrome_folder: shown(self.dir.join("chrome")),
-            firefox_file: shown(self.dir.join(XPI_NAME)),
+            store_browsers: StoreBrowser::ALL
+                .into_iter()
+                .filter(|browser| installed(browser.program().1).is_some())
+                .collect(),
             registered,
         })
     }
@@ -121,17 +143,21 @@ impl BrowserSetup {
             return Err("turn on “Record the sites I use” first".into());
         }
         self.write_files()?;
-        let firefox = firefox_exe().ok_or("Firefox was not found on this PC")?;
-        // Started by its full path, without a shell that would search for it.
-        std::process::Command::new(&firefox)
-            .arg(self.dir.join(XPI_NAME))
-            .current_dir(firefox.parent().unwrap_or(&self.dir))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map(drop)
-            .map_err(|_| "Firefox could not be started".into())
+        start(
+            "Firefox",
+            "firefox.exe",
+            self.dir.join(XPI_NAME).as_os_str(),
+        )
+    }
+
+    /// Open the extension's page of the Chrome Web Store in `browser`.
+    pub fn open_store(&self, browser: StoreBrowser) -> Result<()> {
+        if !self.info()?.registered {
+            return Err("turn on “Record the sites I use” first".into());
+        }
+        self.write_files()?;
+        let (name, exe) = browser.program();
+        start(name, exe, store_url().as_ref())
     }
 
     /// Bring the helper up to date. Windows (a virus scanner, a program that
@@ -218,25 +244,50 @@ impl BrowserSetup {
     }
 }
 
-/// Where Firefox's installer registered it, for this user or for everyone.
-fn firefox_exe() -> Option<PathBuf> {
+fn store_url() -> String {
+    format!("https://chromewebstore.google.com/detail/{CHROME_STORE_EXTENSION_ID}")
+}
+
+/// Start an installed browser with one argument, by its full path and without
+/// a shell that would search for it.
+fn start(name: &str, exe: &str, argument: &std::ffi::OsStr) -> Result<()> {
+    let program = installed(exe).ok_or_else(|| format!("{name} was not found on this PC"))?;
+    let mut command = std::process::Command::new(&program);
+    if let Some(folder) = program.parent() {
+        command.current_dir(folder);
+    }
+    command
+        .arg(argument)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(drop)
+        .map_err(|_| format!("{name} could not be started"))
+}
+
+/// Where a browser's installer registered it, for this user or for everyone.
+fn installed(exe: &str) -> Option<PathBuf> {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
         .into_iter()
-        .filter_map(app_path)
+        .filter_map(|root| app_path(root, exe))
         .find(|exe| exe.is_absolute() && exe.is_file())
 }
 
-fn app_path(root: windows::Win32::System::Registry::HKEY) -> Option<PathBuf> {
+fn app_path(root: windows::Win32::System::Registry::HKEY, exe: &str) -> Option<PathBuf> {
     use windows::Win32::System::Registry::{RRF_RT_REG_SZ, RegGetValueW};
-    use windows::core::{PCWSTR, w};
+    use windows::core::{HSTRING, PCWSTR};
+    let key = HSTRING::from(format!(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}"
+    ));
     let mut text = [0u16; 1024];
     let mut bytes = size_of_val(&text) as u32;
     // SAFETY: NUL-terminated names; the buffer is valid for `bytes` bytes.
     let result = unsafe {
         RegGetValueW(
             root,
-            w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe"),
+            &key,
             PCWSTR::null(),
             RRF_RT_REG_SZ,
             None,
@@ -295,17 +346,23 @@ mod tests {
 
         assert!(setup.enable().is_err(), "no engine, nothing registered");
         assert!(setup.add_to_firefox().is_err(), "not turned on");
+        assert!(setup.open_store(StoreBrowser::Chrome).is_err());
         assert!(!setup.info().unwrap().registered);
         std::fs::write(&engine, b"").unwrap();
         setup.enable().unwrap();
         let info = setup.info().unwrap();
         assert!(info.registered);
-        assert_eq!(std::fs::read(&info.firefox_file).unwrap(), FIREFOX_XPI);
-        assert!(
-            Path::new(&info.chrome_folder)
-                .join("background.js")
-                .is_file()
+        assert_eq!(
+            std::fs::read(setup.dir.join(XPI_NAME)).unwrap(),
+            FIREFOX_XPI
         );
+        // Still written: a copy loaded from this folder keeps working.
+        assert!(setup.dir.join("chrome").join("background.js").is_file());
+        assert_eq!(
+            store_url(),
+            "https://chromewebstore.google.com/detail/cgbpjfgepggnbalcbbniahmjpkadolma"
+        );
+        assert!(installed("no-such-browser-2logit.exe").is_none());
 
         let read = |name: &str| -> serde_json::Value {
             serde_json::from_slice(&std::fs::read(setup.dir.join(name)).unwrap()).unwrap()

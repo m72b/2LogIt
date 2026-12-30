@@ -107,6 +107,8 @@ export const api = {
   webSetupInfo: () => invoke("web_setup_info"),
   // Firefox opens and asks whether to add the signed extension.
   addToFirefox: () => invoke("add_to_firefox"),
+  // browser: "chrome" | "edge" | "brave" (webSetupInfo().store_browsers).
+  openExtensionStore: (browser) => invoke("open_extension_store", { browser }),
   // file imports (protocol 7). importPickFile opens the Windows file dialog
   // (kind "auto" | "spotify" | "youtube") and starts the import; it resolves
   // to the ImportRecord (state "running"), or null if the dialog was closed.

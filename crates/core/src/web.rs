@@ -8,8 +8,10 @@ pub const NATIVE_HOST: &str = "app.twologit.browser";
 /// Store (given by Google).
 pub const CHROME_EXTENSION_IDS: [&str; 2] = [
     "kfbogfoagkjpciadfdcjfhpllajlpohi",
-    "apbemkljapgppeppemcemodennobflna",
+    CHROME_STORE_EXTENSION_ID,
 ];
+/// The published extension in the Chrome Web Store.
+pub const CHROME_STORE_EXTENSION_ID: &str = "cgbpjfgepggnbalcbbniahmjpkadolma";
 /// Id of the Firefox extension (`gecko.id` in its manifest).
 pub const FIREFOX_EXTENSION_ID: &str = "website-tracking@2logit.app";
 

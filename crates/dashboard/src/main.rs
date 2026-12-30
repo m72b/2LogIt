@@ -542,6 +542,17 @@ async fn add_to_firefox() -> CmdResult<()> {
     .map_err(|e| browser_error(e.to_string()))?
 }
 
+/// Open the extension's page of the Chrome Web Store in Chrome, Edge or Brave.
+/// The page only names the browser; the address is fixed.
+#[tauri::command]
+async fn open_extension_store(browser: browser::StoreBrowser) -> CmdResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        browser_setup()?.open_store(browser).map_err(browser_error)
+    })
+    .await
+    .map_err(|e| browser_error(e.to_string()))?
+}
+
 // ---- file imports (protocol 7) ----
 
 /// The answer when none of the chosen files could be imported. A file that has
@@ -1027,6 +1038,7 @@ fn main() {
             web_status,
             web_setup_info,
             add_to_firefox,
+            open_extension_store,
             set_pause,
             cleanup_preview,
             cleanup_run,

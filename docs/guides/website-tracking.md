@@ -11,8 +11,6 @@
 2. Turn on **Record the sites I use**. 2LogIt writes the extension to your PC and lets your browsers talk to it.
 3. Add sites you never want recorded, such as your bank, and press **Save list**.
 
-The page shows the exact file paths for the next steps, each with a **Copy** button.
-
 ## Firefox
 
 1. In **Settings → Websites**, open **Add to Firefox** and press the button.
@@ -22,13 +20,16 @@ The extension is signed by Mozilla and stays installed. Firefox does not update 
 
 Firefox 142 or newer is needed.
 
+**If nothing happens when you press the button:** open the folder `%LOCALAPPDATA%\2LogIt\browser` in File Explorer and drag `2logit-firefox.xpi` into a Firefox window. The file is there once **Record the sites I use** is on.
+
 ## Chrome, Edge and Brave
 
-1. Open `chrome://extensions` (Edge and Brave change it to their own address).
-2. Turn on **Developer mode**.
-3. Press **Load unpacked** and choose the `chrome` folder shown in 2LogIt.
+1. In **Settings → Websites**, open **Add to Chrome, Edge or Brave** and press the button for your browser. It opens the extension in the [Chrome Web Store](https://chromewebstore.google.com/detail/2logit-website-tracking/cgbpjfgepggnbalcbbniahmjpkadolma).
+2. Press **Add to Chrome** and confirm. Edge may ask you to allow extensions from other stores first.
 
-The browser may remind you about developer mode extensions when it starts. That is expected for an extension that does not come from a store.
+**Other Chromium browsers, or if the button does not work:** open the [store page](https://chromewebstore.google.com/detail/2logit-website-tracking/cgbpjfgepggnbalcbbniahmjpkadolma) in that browser yourself. Browsers other than Chrome, Edge and Brave are not tested.
+
+The browser updates the extension by itself. 2LogIt 0.10.1 or newer is needed for the version from the store. If you loaded the extension from a folder before, remove that copy in the browser's extension list.
 
 ## Check that it works
 

@@ -72,6 +72,7 @@ fn main() {
             "web_status",
             "web_setup_info",
             "add_to_firefox",
+            "open_extension_store",
             "set_pause",
             "cleanup_preview",
             "cleanup_run",

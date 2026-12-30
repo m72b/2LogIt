@@ -63,6 +63,7 @@
     "allow-set-web-settings",
     "allow-web-status",
     "allow-add-to-firefox",
+    "allow-open-extension-store",
     "allow-set-pause",
     "allow-cleanup-preview",
     "allow-cleanup-run",

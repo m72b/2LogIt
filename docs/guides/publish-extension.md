@@ -16,7 +16,7 @@ One listing covers Chrome, Edge and Brave. Everything to upload is in `target\ch
 4. Press **New item** and upload `2logit-chrome-store-1.0.1.zip`.
 5. Copy the **item ID**: 32 letters, shown in the dashboard and in the page address.
 
-2LogIt must know this ID, otherwise the store version cannot reach the app. The current ID, `apbemkljapgppeppemcemodennobflna`, is included from 0.7.0 on. Do not submit until that version can be downloaded.
+2LogIt must know this ID, otherwise the store version cannot reach the app. The published ID, `cgbpjfgepggnbalcbbniahmjpkadolma`, is included from 0.10.1 on. If you publish your own copy, put its ID into `crates/core/src/web.rs`.
 
 ## Part 2: store listing
 
