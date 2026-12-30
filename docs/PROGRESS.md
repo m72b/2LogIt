@@ -112,6 +112,11 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### Signing key set, updates turned on (2026-12-30, 1.10.3-rc.1)
+
+* The owner created the signing key and set up the `release` environment (approval by the owner, only `v*` tags), its two secrets and a ruleset for version tags. The public key is in `tauri.conf.json`, which turns on **Settings > General > Updates**.
+* This version is a pre-release to try signing and publishing. It is not offered as an update.
+
 ### Starts on a fresh Windows (2026-12-30, 1.10.2)
 
 * The owner tried the installer in Windows Sandbox: the engine did not start there ("VCRUNTIME140.dll was not found"). The runtime is on most PCs and on GitHub's test machines, so no earlier check noticed. The release build now links it into the engine (`+crt-static`); the dashboard already had it from Tauri.

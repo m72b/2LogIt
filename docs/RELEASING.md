@@ -2,7 +2,7 @@
 
 For maintainers. `.github/workflows/release.yml` builds, signs and publishes the Windows installer.
 
-**Not ready for a public release yet.** There is no signing key, so the sign job stops with an error, and the app's updater stays off until the public key is set (step 5 of the setup).
+The one-time setup below is done (2026-12-30): the signing key is in the `release` environment and its public key is in the app.
 
 ## Test the installer build
 
