@@ -1,44 +1,76 @@
-# 2LogIt
+<p align="center">
+  <img src="crates/dashboard/ui/wordmark.svg" alt="2LogIt" width="260">
+</p>
 
-See what you play, listen to and watch on your Windows PC, and how long you spend on it.
+<p align="center">
+  A private record of what you play, listen to and watch on your Windows PC.
+</p>
 
-![2LogIt website settings](docs/images/websites.png)
+<p align="center">
+  <a href="https://github.com/m72b/2LogIt/releases/latest"><b>Download</b></a> ·
+  <a href="#guides">Guides</a> ·
+  <a href="PRIVACY.md">Privacy</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
-## What it does
+![The Calendar page: a month of activity, and the games, music and movies of one day](docs/images/calendar.png)
 
-* **Games:** records when you play and for how long, and can import from Game Lobby.
-* **Music, movies and shows:** records what plays on your PC. You can also connect services such as Spotify, Last.fm, Trakt, Jellyfin and Plex.
-* **Apps and websites:** shows how long you used them. Websites are off until you turn them on.
-* **Year in review:** your games, music, shows and movies of a year as pictures you can edit and save.
-* **Pause:** stop recording for 15 minutes, 1 hour or 4 hours from the tray icon.
+## Features
 
-Your history is stored in a database on your PC. There is no 2LogIt account and no 2LogIt server. The app goes online only for services you connect, for pictures you ask it to look up, and to check for updates if you want that. The [privacy policy](PRIVACY.md) covers the browser extension, pictures and updates.
+| | What you get |
+| --- | --- |
+| **Games** | When you played and for how long. Can also import from Game Lobby. |
+| **Music** | What plays on your PC, plus your history from Spotify or Last.fm. |
+| **Movies and shows** | What you watch in local players and browsers, or with Stremio, Trakt, Plex and Jellyfin. |
+| **Apps and websites** | How long you used them. Websites are off until you turn them on. |
+| **History you control** | Search, correct, merge or hide any entry, or add your own activities. |
+| **Imports** | Your past listening and watching, from the files Spotify and Google give you. |
+
+### Year in review
+
+Your year as a set of pictures: top games, artists, songs, albums, shows and movies, and your records. Choose the order, change any cover, and save the pages you like.
+
+![Three pages of a year in review: games, music and records](docs/images/year-review.png)
+
+<sub>The names, numbers and covers in these pictures are made up.</sub>
+
+## Private by default
+
+* Your history is stored in a database on your PC. There is no 2LogIt account and no 2LogIt server.
+* 2LogIt never takes screenshots or records what you type, and it does not store window titles, page addresses or file paths.
+* It goes online only for services you connect, pictures you ask it to look up, and update checks if you allow them.
+* You can pause recording from the tray icon for 15 minutes, 1 hour or 4 hours.
+
+Details are in the [privacy policy](PRIVACY.md).
 
 ## Install
 
-The first release is not out yet. When it is:
+**Requirements:** Windows 10 or 11, 64-bit.
 
-1. Download `2LogIt_<version>_x64-setup.exe` from the [releases page](https://github.com/m72b/2LogIt/releases).
+The first stable release is not out yet. Until then, the releases page only has a test version (marked **Pre-release**).
+
+1. Download `2LogIt_<version>_x64-setup.exe` from the [latest release](https://github.com/m72b/2LogIt/releases/latest).
 2. Run it. It installs for your Windows user only and needs no administrator rights.
 3. Open 2LogIt. It keeps recording in the background, with an icon in the tray.
 
-2LogIt needs Windows 10 or 11, 64-bit. The installer is not code-signed yet, so Windows may show "Windows protected your PC". If you trust the download, choose **More info**, then **Run anyway**.
+> [!NOTE]
+> The installer does not have a paid Windows certificate yet, so Windows may show "Windows protected your PC". If you downloaded it from this page, choose **More info**, then **Run anyway**.
 
-### Updates
-
-2LogIt asks once whether it may check GitHub for a new version every day. You can change that, or check yourself, under **Settings > General > Updates**. An update is only installed when you choose **Install and restart**, after its signature was checked and a copy of your history was saved.
+**Updates:** 2LogIt asks once whether it may check for new versions every day. It installs one only when you choose to, after checking its signature and saving a copy of your history.
 
 ## Guides
 
 * [Connect Spotify](docs/guides/spotify-setup.md)
-* [Connect Last.fm](docs/guides/lastfm-setup.md)
+* [Connect Last.fm](docs/guides/lastfm-setup.md) (needs Last.fm Pro)
 * [Connect Trakt](docs/guides/trakt-setup.md)
-* [Record the sites you use](docs/guides/website-tracking.md)
+* [Record the sites you use](docs/guides/website-tracking.md), with the extension for [Chrome, Edge and Brave](https://chromewebstore.google.com/detail/2logit-website-tracking/cgbpjfgepggnbalcbbniahmjpkadolma) or Firefox
+
+Plex, Jellyfin and Last.fm pass the automatic tests but have not been tried with real accounts yet. If something does not work, please [tell us](https://github.com/m72b/2LogIt/issues).
+
+## Help and feedback
+
+Open an [issue](https://github.com/m72b/2LogIt/issues). Issues are public, so please leave out your history and account details.
 
 ## License
 
-2LogIt is licensed under the [GNU General Public License v3.0](LICENSE) (GPL-3.0-only). You may use, change and share it under that license; if you share a changed version, you must share its source code under the same license. The open-source parts it contains keep their own licenses, which are installed with the app.
-
-## Contact
-
-Open an [issue](https://github.com/m72b/2LogIt/issues). Please do not post your history or account details there.
+[GPL-3.0-only](LICENSE). You may use, change and share 2LogIt; if you share a changed version, share its source code under the same license. The open-source parts it contains keep their own licenses, which are installed with the app.
