@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { appVersion, checkTag } from '../../tools/release/version.mjs'
+import { runtimeDlls } from "../../tools/release/runtime.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '..', '..')
@@ -80,3 +81,12 @@ test('the workflow keeps its limits', () => {
   // A run started by hand never signs or publishes.
   for (const name of ['sign', 'publish']) assert.match(job(name), /\n {4}if: github\.event_name == 'push'\n/)
 })
+
+test("a program that needs the Visual C++ runtime is recognised", () => {
+  const program = (...names) => Buffer.from("MZ\0" + names.join("\0") + "\0");
+  assert.deepEqual(
+    runtimeDlls(program("KERNEL32.dll", "VCRUNTIME140.dll", "MSVCP140.dll", "VCRUNTIME140_1.dll", "vcruntime140.dll")),
+    ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"],
+  );
+  assert.deepEqual(runtimeDlls(program("KERNEL32.dll", "api-ms-win-crt-heap-l1-1-0.dll", "bcryptprimitives.dll")), []);
+});

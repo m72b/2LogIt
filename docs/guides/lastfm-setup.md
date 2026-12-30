@@ -2,9 +2,11 @@
 
 Last.fm records ("scrobbles") what you play from Spotify, phone players and many other apps. 2LogIt reads your public scrobbles, so it works without Spotify Premium and for music played on any device.
 
+**You need Last.fm Pro.** Since 1 December 2026, Last.fm only gives API keys to accounts with a paid Pro subscription, and 2LogIt needs such a key. Without Pro, use [Spotify](spotify-setup.md) or let 2LogIt record what plays on your PC.
+
 ## Step 1: Get your plays into Last.fm
 
-1. Create a free account at https://www.last.fm if you do not have one.
+1. Create an account at https://www.last.fm if you do not have one.
 2. Connect your music to it:
    - **Spotify:** on last.fm, open your Settings and look for Applications (the Spotify connection), or in the Spotify app look under Settings for a "Connect to Last.fm" or scrobbling option. The exact menu names change over time; follow the current prompts.
    - **Other players** (phone players, desktop players, speakers, streaming apps): most have a Last.fm or "scrobbling" option in their own settings, or you can use Last.fm's scrobbler apps. Check the player's help.
@@ -15,7 +17,7 @@ Last.fm records ("scrobbles") what you play from Spotify, phone players and many
 
 2LogIt uses your own Last.fm API key, so nothing is shared with other people.
 
-1. While logged in to Last.fm, open https://www.last.fm/api/account/create.
+1. While logged in to Last.fm with an active Pro subscription, open https://www.last.fm/api/account/create.
 2. Fill in the form: a contact e-mail, an application name (for example `2LogIt personal`) and a short description (for example `My own listening history`). Leave **Callback URL** and **Application homepage** empty: Last.fm says the callback URL is only used for web sign-in, and 2LogIt doesn't sign in to Last.fm at all. Submitting the form means you agree to the Last.fm API terms of service.
 3. Submit. Last.fm shows an **API key** and a **shared secret**. Copy the API key (32 characters). You do **not** need the shared secret.
 

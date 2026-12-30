@@ -8,6 +8,7 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, copyFileSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkRuntime } from "./runtime.mjs";
 import { appVersion } from "./version.mjs";
 
 const TARGET = "x86_64-pc-windows-msvc";
@@ -25,7 +26,10 @@ const installer = join(targetDir, TARGET, "release", "bundle", "nsis", `2LogIt_$
 rmSync(installer, { force: true });
 mkdirSync(input, { recursive: true });
 
-run("cargo", ["build", "--release", "--locked", "-p", "twologit-engine", "--target", TARGET]);
+// With the Visual C++ runtime inside, which a fresh Windows does not have (Tauri does the same
+// for the dashboard).
+const staticRuntime = `target.${TARGET}.rustflags=["-C","target-feature=+crt-static"]`;
+run("cargo", ["build", "--release", "--locked", "-p", "twologit-engine", "--target", TARGET, "--config", staticRuntime]);
 copyFileSync(join(targetDir, TARGET, "release", "2logit-engine.exe"), join(input, `2logit-engine-${TARGET}.exe`));
 run(process.execPath, [join(here, "notices.mjs"), join(input, "THIRD-PARTY-NOTICES.txt")]);
 run(
@@ -34,6 +38,7 @@ run(
   join(root, "crates", "dashboard"),
 );
 
+checkRuntime(["2logit-engine.exe", "2logit-dashboard.exe"].map((name) => join(targetDir, TARGET, "release", name)));
 statSync(installer); // throws when it is missing
 if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `installer=${installer}\n`);
 console.log(installer);

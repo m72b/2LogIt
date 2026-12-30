@@ -112,6 +112,14 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### Starts on a fresh Windows (2026-12-30, 1.10.2)
+
+* The owner tried the installer in Windows Sandbox: the engine did not start there ("VCRUNTIME140.dll was not found"). The runtime is on most PCs and on GitHub's test machines, so no earlier check noticed. The release build now links it into the engine (`+crt-static`); the dashboard already had it from Tauri.
+* `tools/release/runtime.mjs` stops the installer build when a program needs a Visual C++ runtime DLL.
+* The owner confirmed it in a new Windows Sandbox: installing, recording, installing again after uninstalling, and uninstalling with and without the data.
+* The version went from 0.10.1 to 1.10.2 because the owner considers the app ready.
+* The Last.fm guide says that an API key needs Last.fm Pro since 2026-12-01.
+
 ### Extension from the Chrome Web Store (2026-12-30, 0.10.1)
 
 * The extension is published in the Chrome Web Store as `cgbpjfgepggnbalcbbniahmjpkadolma` (version 1.0.1). Earlier versions of 2LogIt only knew the id of a draft, so the store version could not reach them; that id is replaced.
