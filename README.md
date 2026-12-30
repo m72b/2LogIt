@@ -1,9 +1,19 @@
 <p align="center">
-  <img src="crates/dashboard/ui/wordmark.svg" alt="2LogIt" width="260">
+  <img src="crates/dashboard/ui/icon.svg" alt="" width="112">
 </p>
+
+<h1 align="center">2LogIt</h1>
 
 <p align="center">
   A private record of what you play, listen to and watch on your Windows PC.
+</p>
+
+<p align="center">
+  <a href="https://github.com/m72b/2LogIt/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/m72b/2LogIt/ci.yml?branch=main&label=CI" alt="CI status"></a>
+  <a href="https://github.com/m72b/2LogIt/releases"><img src="https://img.shields.io/github/v/release/m72b/2LogIt?include_prereleases&sort=semver&label=version&color=f5a623" alt="Newest version"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-f5a623" alt="License: GPL-3.0"></a>
+  <a href="#install"><img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4" alt="Platform: Windows 10 and 11"></a>
+  <a href="https://tauri.app"><img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20Tauri-e14b42?logo=rust" alt="Built with Rust and Tauri"></a>
 </p>
 
 <p align="center">
