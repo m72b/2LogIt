@@ -1,5 +1,5 @@
 //! Mirror imports: keep the spans of one import source equal to an external
-//! data set (Game Lobby's play sessions, later Feature 8 services) without
+//! data set (GameLobbies' play sessions, later Feature 8 services) without
 //! ever modifying an observed row.
 //!
 //! * New external items become `imported_*` spans (idempotent per

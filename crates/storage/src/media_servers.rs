@@ -6,7 +6,7 @@
 //! * Live playback is stored by the media tracker under
 //!   [`live_source_id`]; imported history under [`history_source_id`]
 //!   through the generic mirror ([`crate::imports`]) with the same guard
-//!   rules as the Game Lobby import (ADR 0004), plus two media rules:
+//!   rules as the GameLobbies import (ADR 0004), plus two media rules:
 //!   - the server prunes old history on its own, so only imported plays
 //!     starting at or after the oldest play the server still returns can be
 //!     hidden ([`crate::imports::plan_mirror_since`]);

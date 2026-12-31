@@ -1,6 +1,7 @@
-import { describeError } from "../api.js";
+import { api, describeError } from "../api.js";
+import { cover } from "../covers.js";
 import { el } from "../dom.js";
-import { formatDuration } from "../format.js";
+import { formatDuration, formatHours } from "../format.js";
 import { calendarActivity, dailyTotals, dateKey, dayFill, dayLevel, spansBetween, spansByMonth } from "./activity-data.js";
 import { activityEntries, activityList } from "./activity-list.js";
 import { openCalendarExport } from "./calendar-export.js";
@@ -22,6 +23,26 @@ function bounds(date, mode) {
   }
   if (mode === "Year") return [new Date(y, 0, 1), new Date(y + 1, 0, 1)];
   return [new Date(y, m, 1), new Date(y, m + 1, 1)];
+}
+
+/** Up to three covers per day: the games, shows and movies with the most time. */
+async function dayCovers(start, end, cellOf) {
+  const range = { from_ms: +start, to_ms: +end };
+  const [games, media] = await Promise.all([
+    api.gamesDaily({ ...range, subject_id: null }).catch(() => ({ rows: [] })),
+    api.mediaDaily({ ...range, media_types: ["show", "movie"], service: null }).catch(() => ({ rows: [] })),
+  ]);
+  const days = new Map();
+  for (const row of [...games.rows.map((game) => ({ ...game, subject_kind: "game" })), ...media.rows]) {
+    if (!days.has(row.local_date)) days.set(row.local_date, []);
+    days.get(row.local_date).push(row);
+  }
+  for (const [key, rows] of days) {
+    const holder = cellOf.get(key)?.querySelector(".calendar-day-covers");
+    if (!holder) continue;
+    rows.sort((a, b) => b.total_ms - a.total_ms);
+    holder.append(...rows.slice(0, 3).map((row) => cover({ kind: row.subject_kind, name: row.name, id: row.subject_id })));
+  }
 }
 
 export function calendar(container) {
@@ -125,6 +146,7 @@ export function calendar(container) {
         if (request === dayRequest) activity.replaceChildren(el("p", { class: "muted", role: "alert" }, describeError(error).text));
       }
     }
+    const cellOf = new Map();
     const cells = mode === "Month" ? weekdays.map((day) => el("span", { class: "calendar-weekday" }, day)) : [];
     for (let i = 0; i < start.getDay(); i++) cells.push(el("span", { class: yearView ? "heatmap-cell is-empty" : "calendar-day is-empty" }));
     for (let date = start; date < end; date = addDays(date, 1)) {
@@ -132,7 +154,7 @@ export function calendar(container) {
       const total = days.get(key) || 0;
       const label = key + " · " + formatDuration(total);
       const cellClass = (weekView ? "calendar-bar-day" : yearView ? "heatmap-cell" : "calendar-day")
-        + " heat-" + dayLevel(total);
+        + (yearView || weekView ? " heat-" + dayLevel(total) : "");
       const cell = el("button", { type: "button", class: cellClass,
         title: label, "aria-label": label, "aria-pressed": "false", onclick: () => { selected = date; showDay(date, cell); } });
       const height = dayFill(total) * 100 + "%";
@@ -142,22 +164,24 @@ export function calendar(container) {
           el("span", {}, weekdays[date.getDay()]), el("small", { class: "mono" }, formatDuration(total)));
       } else if (!yearView) {
         cell.append(
-          el("span", { class: "calendar-day-fill", style: "height:" + height, "aria-hidden": "true" }),
-          el("span", { class: "calendar-day-number" }, String(date.getDate())),
+          el("span", { class: "calendar-day-head" }, el("strong", {}, String(date.getDate())), el("small", { class: "muted" }, total ? formatHours(total) : "")),
+          el("span", { class: "calendar-day-covers" }),
         );
       }
       cells.push(cell);
+      cellOf.set(key, cell);
       if (+date === +chosen) showDay(date, cell);
     }
     const grid = el("div", { class: weekView ? "calendar-week-chart" : yearView ? "year-heatmap" : "calendar-grid" }, cells);
-    out.append(el("div", { role: "tabpanel", id: "calendar-period", "aria-labelledby": "calendar-tab-" + mode },
+    out.append(el("div", { role: "tabpanel", id: "calendar-period", class: mode === "Month" ? "calendar-split" : "", "aria-labelledby": "calendar-tab-" + mode },
       el("section", { class: "surface-card" }, el("div", { class: "section-heading" }, el("h2", {}, title),
         el("div", { class: "calendar-export-actions" }, controls, reviewButton, exportButton)),
         exportStatus,
         yearView ? el("div", { class: "year-heatmap-wrap" }, el("div", { class: "heatmap-weekdays" },
           weekdays.map((day, i) => el("span", {}, i % 2 ? day[0] : ""))), grid) : grid,
-        weekView ? null : el("div", { class: "heatmap-legend" }, "Less", ...[1, 2, 3, 4].map((level) => el("span", { class: "heatmap-cell heat-" + level })), "More")),
+        yearView ? el("div", { class: "heatmap-legend" }, "Less", ...[1, 2, 3, 4].map((level) => el("span", { class: "heatmap-cell heat-" + level })), "More") : null),
       detail));
+    if (mode === "Month") dayCovers(start, end, cellOf);
   }});
   container.querySelector(".view-head").after(tabs);
 }

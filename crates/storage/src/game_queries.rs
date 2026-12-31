@@ -4,7 +4,7 @@
 //! Storage keeps every session exactly; these views aggregate:
 //!
 //! * **Union across sources.** Per game, overlapping `game_session` time is
-//!   merged before it is summed, so the same play recorded by Game Lobby and
+//!   merged before it is summed, so the same play recorded by GameLobbies and
 //!   by the engine counts once. `session_count` is the number of separate
 //!   sessions after merging.
 //! * **Local days.** A span's local time is its UTC time plus its stored

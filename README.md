@@ -23,18 +23,26 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-![The Calendar page: a month of activity, and the games, music and movies of one day](docs/images/calendar.png)
+![The Home page: the show you watched last, this month's games, this week's music, and today at a glance](docs/images/home.png)
 
 ## Features
 
 | | What you get |
 | --- | --- |
-| **Games** | When you played and for how long. Can also import from Game Lobby. |
+| **Games** | When you played and for how long. Can also import from GameLobbies. |
 | **Music** | What plays on your PC, plus your history from Spotify or Last.fm. |
 | **Movies and shows** | What you watch in local players and browsers, or with Stremio, Trakt, Plex and Jellyfin. |
 | **Apps and websites** | How long you used them. Websites are off until you turn them on. |
 | **History you control** | Search, correct, merge or hide any entry, or add your own activities. |
 | **Imports** | Your past listening and watching, from the files Spotify and Google give you. |
+
+### Every title, every day
+
+Your shows, movies, games and music as walls of covers, with a page for each one, and a calendar of what you did each day.
+
+| A show | The calendar |
+| --- | --- |
+| ![The page of a show: its seasons, episodes and the time spent](docs/images/show.png) | ![The Calendar page: a month with covers on each day, and everything from one day](docs/images/calendar.png) |
 
 ### Year in review
 

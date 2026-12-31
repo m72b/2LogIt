@@ -1,21 +1,13 @@
 import { api, describeError } from "../api.js";
 import { badge, el, labeled, select, table } from "../dom.js";
-import { dateInputToMs, formatDuration, formatTime, startOfTodayMs } from "../format.js";
+import { dayText, dateInputToMs, formatDuration, formatTime, startOfTodayMs } from "../format.js";
 import { mountView } from "../view.js";
-import { mergeSection } from "./merge.js";
 import { lastfmCredit } from "./music-services.js";
 
-const MAX_DAYS = 400; // the engine's limit for one media_daily request
-const DAY_MS = 86400000;
+export const MAX_DAYS = 400; // the engine's limit for one media_daily request
 const SESSION_PAGE = 100;
-const LIBRARY_PAGE = 50;
 const STATUS_REFRESH_MS = 5000;
 const state = { type: "", source: "", range: "7d", from: "", to: "" };
-// The library keeps its own filters: it is all time, whatever the days above.
-const library = { type: "", search: "", sort: "time" };
-// Groups whose rows open their items (episodes, tracks) instead of sessions.
-const GROUP_KINDS = new Set(["tv_show", "artist", "music_album", "podcast"]);
-
 const TYPE_NAMES = { show: "Show", movie: "Movie", video: "Video", music: "Music", podcast: "Podcast", audiobook: "Audiobook" };
 const ITEM_NAMES = {
   show: ["episode", "episodes"],
@@ -34,7 +26,7 @@ const DETECTION = {
 };
 // "spotify" covers both the live Spotify service and an imported Spotify history file.
 const SERVICE_NAMES = { windows: "This PC", jellyfin: "Jellyfin", plex: "Plex", stremio: "Stremio", trakt: "Trakt", spotify: "Spotify", lastfm: "Last.fm", youtube: "YouTube" };
-const serviceName = (s) => SERVICE_NAMES[s] || s;
+export const serviceName = (s) => SERVICE_NAMES[s] || s;
 /** "Plex · Living room TV" for a server-sourced session, else the app name. */
 const sourceText = (service, device, app) => {
   if (service && service !== "windows") return [serviceName(service), device].filter(Boolean).join(" · ");
@@ -69,7 +61,7 @@ function resolveRange() {
 }
 
 /** "S2 E5", "S2 E5–E6", "E5" or "" for something that is not an episode. */
-function episodeLabel(s) {
+export function episodeLabel(s) {
   if (s.episode === null || s.episode === undefined) return s.season ? `Season ${s.season}` : "";
   const e = s.episode_end && s.episode_end !== s.episode ? `E${s.episode}–E${s.episode_end}` : `E${s.episode}`;
   return s.season ? `S${s.season} ${e}` : e;
@@ -222,6 +214,42 @@ function nowPlayingCard(first) {
   return card;
 }
 
+/** Sessions of `query` (media_sessions without paging), newest first, with "Show more"; `withDay` adds the date. */
+export function sessionsList(query, emptyText, withDay = false) {
+  const columns = withDay ? [{ label: "Day", class: "nowrap", render: (s) => dayText(s.start_utc_ms) }, ...SESSION_COLUMNS] : SESSION_COLUMNS;
+  const holder = el("div", {}, el("p", { class: "muted" }, "Loading sessions…"));
+  let offset = 0;
+  let shown = [];
+
+  async function load() {
+    try {
+      const page = await api.mediaSessions({ ...query, limit: SESSION_PAGE, offset });
+      shown = shown.concat(page.items);
+      offset += page.items.length;
+      const parts = [];
+      if (shown.length === 0) parts.push(el("p", { class: "muted" }, emptyText));
+      else parts.push(table(columns, shown));
+      if (offset < page.total) {
+        const more = el("button", { type: "button" }, `Show more (${page.total - offset} left)`);
+        more.addEventListener("click", () => {
+          more.disabled = true;
+          load();
+        });
+        parts.push(el("div", { class: "pager" }, more));
+      }
+      const estimates = new Set(shown.filter((s) => s.confidence === "estimated")
+        .map((s) => IMPORT_ESTIMATES[s.service] || ESTIMATED_HELP));
+      for (const explanation of estimates) parts.push(el("p", { class: "muted" }, explanation));
+      holder.replaceChildren(...parts);
+    } catch (err) {
+      const d = describeError(err);
+      holder.replaceChildren(el("p", { class: "notice err", role: "alert" }, `${d.title}: ${d.text}`));
+    }
+  }
+  load();
+  return holder;
+}
+
 /** "YouTube views": per day, views only (no watch times), never part of time totals. */
 function viewsSection(views, error) {
   const head = el("div", { class: "section-head" }, el("h2", {}, "YouTube views"));
@@ -232,7 +260,7 @@ function viewsSection(views, error) {
   if (views.rows.length === 0) {
     return [
       head,
-      el("p", { class: "muted" }, "No YouTube views in this period. Import your YouTube history in Settings > Imports to see them here."),
+      el("p", { class: "muted" }, "No YouTube views in this period. Import your YouTube history on the Import page to see them here."),
     ];
   }
   const total = views.rows.reduce((sum, row) => sum + row.view_count, 0);
@@ -305,41 +333,6 @@ export function media(container) {
     return sessionsList({ subject_id: row.subject_id, service: state.source || null, from_ms: Math.max(dayFrom, r.from), to_ms: Math.min(dayTo, r.to) }, "No sessions found for this day.");
   }
 
-  /** Sessions of `query` (media_sessions without paging), newest first, with "Show more". */
-  function sessionsList(query, emptyText) {
-    const holder = el("div", {}, el("p", { class: "muted" }, "Loading sessions…"));
-    let offset = 0;
-    let shown = [];
-
-    async function load() {
-      try {
-        const page = await api.mediaSessions({ ...query, limit: SESSION_PAGE, offset });
-        shown = shown.concat(page.items);
-        offset += page.items.length;
-        const parts = [];
-        if (shown.length === 0) parts.push(el("p", { class: "muted" }, emptyText));
-        else parts.push(table(SESSION_COLUMNS, shown));
-        if (offset < page.total) {
-          const more = el("button", { type: "button" }, `Show more (${page.total - offset} left)`);
-          more.addEventListener("click", () => {
-            more.disabled = true;
-            load();
-          });
-          parts.push(el("div", { class: "pager" }, more));
-        }
-        const estimates = new Set(shown.filter((s) => s.confidence === "estimated")
-          .map((s) => IMPORT_ESTIMATES[s.service] || ESTIMATED_HELP));
-        for (const explanation of estimates) parts.push(el("p", { class: "muted" }, explanation));
-        holder.replaceChildren(...parts);
-      } catch (err) {
-        const d = describeError(err);
-        holder.replaceChildren(el("p", { class: "notice err", role: "alert" }, `${d.title}: ${d.text}`));
-      }
-    }
-    load();
-    return holder;
-  }
-
   // ---- the per-day list ----
 
   function dailyTable(daily, r) {
@@ -383,144 +376,6 @@ export function media(container) {
     });
   }
 
-  // ---- the library: everything ever played, all time ----
-
-  let refreshLibrary = () => {};
-
-  /** Opens a row: the items of a show / artist / podcast, else its sessions. */
-  function libraryDetail(row, reload) {
-    const parts = [];
-    if (GROUP_KINDS.has(row.subject_kind)) {
-      parts.push(libraryList({ group_subject_id: row.subject_id }, true));
-    } else if (row.last_played_utc_ms !== null && row.total_ms > 0) {
-      // media_sessions reads at most 400 days: the ones up to the last play.
-      const to = row.last_played_utc_ms + 1;
-      parts.push(
-        el("p", { class: "muted" }, `Sessions of the ${MAX_DAYS} days up to the last play.`),
-        sessionsList({ subject_id: row.subject_id, service: null, from_ms: Math.max(0, to - MAX_DAYS * DAY_MS), to_ms: to }, "No sessions with a watch time."),
-      );
-    } else {
-      parts.push(el("p", { class: "muted" }, "Views only: there are no sessions with a watch time."));
-    }
-    const subject = { id: row.subject_id, kind: row.subject_kind, display_name: row.name, merged_count: row.merged_count };
-    parts.push(el("details", { class: "howto" }, el("summary", {}, "Merge with another entry"), mergeSection(subject, { onChanged: reload })));
-    return el("div", { class: "library-detail" }, parts);
-  }
-
-  const LIBRARY_COLUMNS = [
-    {
-      label: "Name",
-      render: (row) => el("span", {}, row.name, row.group_name && row.group_name !== row.name ? el("small", { class: "muted" }, ` · ${row.group_name}`) : null,
-        row.merged_count ? el("small", { class: "muted" }, ` · ${plural(row.merged_count, "merged entry", "merged entries")}`) : null),
-    },
-    { label: "Type", render: (row) => badge(TYPE_NAMES[row.media_type] || row.media_type, "info") },
-    { label: "Time", class: "num", render: (row) => (row.total_ms > 0 ? formatDuration(row.total_ms) : "") },
-    { label: "Plays", class: "num", render: (row) => [row.play_count ? String(row.play_count) : "", row.view_count ? el("small", { class: "muted" }, ` ${plural(row.view_count, "view", "views")}`) : null] },
-    { label: "Played", render: (row) => (row.item_count > 1 ? itemText(row.media_type, row.item_count) : "") },
-    { label: "Last played", class: "nowrap", render: (row) => (row.playing_now ? badge("playing now", "ok") : row.last_played_utc_ms === null ? "" : formatTime(row.last_played_utc_ms).slice(0, 10)) },
-    { label: "Services", render: (row) => (row.services || []).map(serviceName).join(", ") },
-  ];
-
-  /** A paged library table ("Load more"); rows open in place. */
-  function libraryList(extra, nested) {
-    const holder = el("div", {}, el("p", { class: "muted" }, "Loading…"));
-    let rows = [];
-    let total = 0;
-    async function load(reset) {
-      try {
-        const page = await api.listMedia({
-          // The filters apply to the top list; a group's items are all shown.
-          media_types: !nested && library.type ? [library.type] : [],
-          search: (!nested && library.search) || null,
-          sort: nested ? "time" : library.sort,
-          limit: LIBRARY_PAGE,
-          offset: reset ? 0 : rows.length,
-          ...extra,
-        });
-        rows = reset ? page.items : rows.concat(page.items);
-        total = page.total;
-        paint();
-      } catch (err) {
-        const d = describeError(err);
-        holder.replaceChildren(el("p", { class: "notice err", role: "alert" }, `${d.title}: ${d.text}`));
-      }
-    }
-    function paint() {
-      if (rows.length === 0) {
-        holder.replaceChildren(el("p", { class: "muted" }, nested ? "Nothing played." : library.search || library.type ? "Nothing matches." : "Nothing played yet."));
-        return;
-      }
-      const details = new WeakMap();
-      const grid = table(LIBRARY_COLUMNS, rows, {
-        onRowClick(row, tr) {
-          const existing = details.get(tr);
-          if (existing) {
-            existing.remove();
-            details.delete(tr);
-            tr.removeAttribute("aria-expanded");
-            tr.classList.remove("selected");
-            return;
-          }
-          // After a merge or a separation everything is counted anew.
-          const detail = el("tr", { class: "detail-row" }, el("td", { colSpan: LIBRARY_COLUMNS.length }, libraryDetail(row, (message) => {
-            refreshLibrary(message);
-            view.reload();
-          })));
-          tr.after(detail);
-          details.set(tr, detail);
-          tr.setAttribute("aria-expanded", "true");
-          tr.classList.add("selected");
-        },
-      });
-      const parts = [grid];
-      if (rows.length < total) {
-        const more = el("button", { type: "button" }, `Load more (${total - rows.length} left)`);
-        more.addEventListener("click", () => {
-          more.disabled = true;
-          load(false);
-        });
-        parts.push(el("div", { class: "pager" }, more));
-      }
-      holder.replaceChildren(...parts);
-    }
-    load(true);
-    return holder;
-  }
-
-  // Built once and kept across reloads of the days above, so the search and
-  // the opened rows stay.
-  function librarySection() {
-    const type = select(
-      [["", "All"], ["show", "Shows"], ["movie", "Movies"], ["video", "Videos"], ["music", "Music"], ["podcast", "Podcasts"], ["audiobook", "Audiobooks"]],
-      library.type,
-    );
-    const sort = select([["time", "Most time"], ["last_played", "Last played"], ["plays", "Most plays"], ["name", "Name"]], library.sort);
-    const search = el("input", { type: "search", placeholder: "Name, show or artist", value: library.search, maxLength: 100 });
-    const body = el("div", {});
-    const note = el("p", { class: "notice ok", role: "status", hidden: true });
-    const refresh = () => {
-      Object.assign(library, { type: type.value, sort: sort.value, search: search.value.trim() });
-      note.hidden = true;
-      body.replaceChildren(libraryList({}, false));
-    };
-    refreshLibrary = (message) => {
-      refresh();
-      note.textContent = message;
-      note.hidden = !message;
-    };
-    type.addEventListener("change", refresh);
-    sort.addEventListener("change", refresh);
-    search.addEventListener("change", refresh);
-    refresh();
-    return el("section", { class: "library", "aria-label": "Library" },
-      el("div", { class: "section-head" }, el("h2", {}, "Library"), el("span", { class: "muted" }, "Everything played, all time")),
-      el("div", { class: "toolbar library-tools" }, labeled("Type", type), labeled("Search", search), labeled("Sort", sort)),
-      note,
-      body,
-      el("p", { class: "muted" }, "Select a row to see its episodes, tracks or sessions. Time is counted once when two sources saw the same playback; YouTube views have no watch time."));
-  }
-  const librarySectionNode = librarySection();
-
   function emptyHelp() {
     return el(
       "div",
@@ -542,14 +397,14 @@ export function media(container) {
   }
 
   view = mountView(container, {
-    title: "Media",
+    title: "Media by day",
     toolbar: [labeled("Type", type), labeled("Source", source), labeled("Days", range), custom],
     async load(out) {
       let r;
       try {
         r = resolveRange();
       } catch (err) {
-        out.append(el("p", { class: "notice err", role: "alert" }, err.message), librarySectionNode);
+        out.append(el("p", { class: "notice err", role: "alert" }, err.message));
         return;
       }
       // YouTube views have no durations, so they live in their own table. They
@@ -571,7 +426,7 @@ export function media(container) {
       if (status) out.append(nowPlayingCard(status));
       if (daily.rows.some((row) => row.services?.includes("lastfm"))) out.append(lastfmCredit());
       if (daily.rows.length === 0 && views.rows.length === 0 && !viewsError) {
-        out.append(el("div", { class: "section-head" }, el("h2", {}, "Watched and listened to, by day")), emptyHelp(), librarySectionNode);
+        out.append(el("div", { class: "section-head" }, el("h2", {}, "Watched and listened to, by day")), emptyHelp());
         return;
       }
       if (!onlyViews) {
@@ -592,7 +447,6 @@ export function media(container) {
         }
       }
       if (wantViews) out.append(...viewsSection(views, viewsError));
-      out.append(librarySectionNode);
     },
   });
 }

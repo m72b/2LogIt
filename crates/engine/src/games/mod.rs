@@ -1,5 +1,5 @@
 //! Game tracking (Feature 6, ADR 0004), engine side: the tracker's hooks
-//! (candidate persistence, toast), the Game Lobby importer and the IPC
+//! (candidate persistence, toast), the GameLobbies importer and the IPC
 //! command handlers. The detection itself lives in the application tracker
 //! (`crate::apps`).
 

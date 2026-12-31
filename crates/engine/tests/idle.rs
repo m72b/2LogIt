@@ -15,7 +15,7 @@ async fn engine_with_all_trackers() {
         paths: AppPaths::under_root(tmp.path()),
         pipe_name: format!(r"\\.\pipe\2LogIt.test.idle.{}", std::process::id()),
         settings: EngineSettings {
-            // Never read the real Game Lobby file or show a notification.
+            // Never read the real GameLobbies file or show a notification.
             gamelobby_db: GameLobbyDb::Disabled,
             notifications: false,
             ..EngineSettings::default()

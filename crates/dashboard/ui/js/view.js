@@ -2,16 +2,24 @@ import { describeError } from "./api.js";
 import { el, errorState } from "./dom.js";
 import { startEngineButton } from "./engine-controls.js";
 
+/** Continue at the page title, for the keyboard and screen readers, after the button that was used is gone. */
+export function focusTitle(container) {
+  const heading = container.querySelector("h1");
+  if (!heading) return;
+  heading.tabIndex = -1;
+  heading.focus({ preventScroll: true });
+}
+
 /**
  * Standard view frame: title, a toolbar (with Refresh), and a body that shows
  * loading / error / content. `load(body)` fills the body (or throws).
- * Returns {reload}. Refresh is on demand only; nothing polls.
+ * `back`: a button shown before the title. Returns {reload}. Refresh is on demand only; nothing polls.
  */
-export function mountView(container, { title, toolbar, load }) {
-  const refresh = el("button", { type: "button", class: "primary" }, "Refresh");
+export function mountView(container, { title, toolbar, load, back }) {
+  const refresh = el("button", { type: "button", class: "quiet" }, "Refresh");
   const body = el("div", { class: "view-body" });
   container.replaceChildren(
-    el("header", { class: "view-head" }, el("h1", {}, title), el("div", { class: "toolbar" }, toolbar || [], refresh)),
+    el("header", { class: "view-head" }, back || null, el("h1", { dir: "auto" }, title), el("div", { class: "toolbar" }, toolbar || [], refresh)),
     body,
   );
 

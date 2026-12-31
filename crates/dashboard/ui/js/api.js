@@ -3,7 +3,9 @@
 const invoke = window.__TAURI__.core.invoke;
 
 export const api = {
-  artwork: (kind, name, artist = null, steamId = null) => invoke("find_artwork", { kind, name, artist, steamId }),
+  // savedOnly: null unless the picture is already on this PC.
+  artwork: (kind, name, artist = null, steamId = null, savedOnly = false) => invoke("find_artwork", { kind, name, artist, steamId, savedOnly }),
+  forgetPictures: () => invoke("forget_pictures"),
   calendarAlbumCover: (album, artist, track = null, releaseId = null) => invoke("calendar_album_cover", { album, artist, track, releaseId }),
   calendarMusicBrainzReleases: (title, artist) => invoke("calendar_musicbrainz_releases", { title, artist }),
   // {photos: {name: data URI}, busy}: all artists of an export in one go.

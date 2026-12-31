@@ -585,7 +585,7 @@ pub fn unmark_game(
         tx.execute("DELETE FROM game_executables WHERE exe_key = ?1", [&exe])?;
         // A game the engine made from this executable alone is no game any
         // more: hide it (marking the application again shows it again).
-        // Games from other sources (Game Lobby) stay.
+        // Games from other sources (GameLobbies) stay.
         if let Some((game_id, key)) = game {
             let others: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM game_executables WHERE game_subject_id = ?1)",

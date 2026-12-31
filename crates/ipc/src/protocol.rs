@@ -457,7 +457,7 @@ pub enum Request {
     GamelobbySyncNow,
     /// -> [`Response::GameLobbyStatus`]
     GamelobbyAcceptChanges,
-    /// Local Game Lobby cover filenames for an imported game.
+    /// Local GameLobbies cover filenames for an imported game.
     GamelobbyCoverFiles {
         key: String,
     },

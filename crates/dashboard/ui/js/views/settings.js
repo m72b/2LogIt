@@ -5,7 +5,6 @@ import { formatTime } from "../format.js";
 import { onPauseChange, pauseControls } from "../pause.js";
 import { mountView } from "../view.js";
 import { cleanupSection } from "./cleanup.js";
-import { importsBlock } from "./imports.js";
 import { mediaServersBlock, stremioBlock } from "./media-servers.js";
 import { musicServicesBlock } from "./music-services.js";
 import { onlineArtworkSection } from "./online-artwork.js";
@@ -26,13 +25,12 @@ const categories = [
   ["music", "Music services"],
   ["servers", "Media connections"],
   ["websites", "Websites"],
-  ["imports", "File imports"],
 ];
 let category = "general";
 
-/** The next time Settings opens, it shows General. */
-export function openGeneralSettings() {
-  category = "general";
+/** The next time Settings opens, it shows this category. */
+export function openSettings(id) {
+  if (id) category = id;
 }
 
 async function readSettings(load) {
@@ -191,7 +189,7 @@ export function settings(container, technicalViews, openView) {
     const c = lobby.counts;
     const schema = lobby.schema_ok === null || lobby.schema_ok === undefined ? "not checked yet" : lobby.schema_ok ? "compatible" : "not compatible";
     const parts = [
-      el("h3", {}, "Game Lobby"),
+      el("h3", {}, "GameLobbies"),
       keyValues([
         ["Installed", badge(lobby.installed ? "Found" : "Not found", lobby.installed ? "ok" : "warn")],
         ["Import", badge(lobby.mode_active ? (lobby.syncing ? "Active, syncing" : "Active") : "Off", lobby.mode_active ? "ok" : "")],
@@ -201,7 +199,7 @@ export function settings(container, technicalViews, openView) {
       diagnostics("Sync details", keyValues([
         ["Last attempt", when(lobby.last_attempt_utc_ms)],
         ["Database layout", schema],
-        ["Hidden sessions", `${c.hidden_sessions} (changed or deleted in Game Lobby)`],
+        ["Hidden sessions", `${c.hidden_sessions} (changed or deleted in GameLobbies)`],
         [
           "Last sync changed",
           `${c.last_inserted} added, ${c.last_hidden} hidden, ${c.last_unhidden} shown again` +
@@ -212,7 +210,7 @@ export function settings(container, technicalViews, openView) {
     ];
     if (lobby.last_error) parts.push(el("p", { class: "warn-text", role: "alert" }, `The last sync failed: ${lobby.last_error}`));
     if (!lobby.installed) {
-      parts.push(el("p", { class: "muted" }, "Game Lobby's library database was not found on this PC, so there is nothing to import."));
+      parts.push(el("p", { class: "muted" }, "GameLobbies' library database was not found on this PC, so there is nothing to import."));
     }
     const sync = el("button", { type: "button", class: "primary" }, "Sync now");
     sync.disabled = !lobby.installed || !lobby.mode_active;
@@ -255,7 +253,7 @@ export function settings(container, technicalViews, openView) {
           reload(
             after.pending_guard_warning
               ? { kind: "err", text: "The changes could not be applied yet; try again in a moment." }
-              : { kind: "ok", text: "The Game Lobby changes were applied." },
+              : { kind: "ok", text: "The GameLobbies changes were applied." },
           );
         } catch (err) {
           fail(err);
@@ -264,13 +262,13 @@ export function settings(container, technicalViews, openView) {
       slot.replaceChildren(
         el(
           "div",
-          { class: "confirm-box", role: "alertdialog", "aria-label": "Confirm accepting the Game Lobby changes" },
-          el("p", { class: "empty-title" }, "Apply the Game Lobby changes?"),
+          { class: "confirm-box", role: "alertdialog", "aria-label": "Confirm accepting the GameLobbies changes" },
+          el("p", { class: "empty-title" }, "Apply the GameLobbies changes?"),
           el(
             "p",
             {},
-            "Sessions that Game Lobby no longer reports will be hidden from your games. " +
-              "Only accept this if you meant to change or reset Game Lobby.",
+            "Sessions that GameLobbies no longer reports will be hidden from your games. " +
+              "Only accept this if you meant to change or reset GameLobbies.",
           ),
           el("div", { class: "toolbar" }, confirm, cancel),
         ),
@@ -281,13 +279,13 @@ export function settings(container, technicalViews, openView) {
       el(
         "div",
         { class: "confirm-box", role: "alert" },
-        el("p", { class: "empty-title" }, "A Game Lobby sync is on hold"),
+        el("p", { class: "empty-title" }, "A GameLobbies sync is on hold"),
         el(
           "p",
           {},
-          "The last sync would have hidden many of your imported sessions, or the Game Lobby database looks " +
+          "The last sync would have hidden many of your imported sessions, or the GameLobbies database looks " +
             "replaced (for example reinstalled or restored from an older copy). Nothing has been changed. " +
-            "Check Game Lobby first; if the change is expected, accept it.",
+            "Check GameLobbies first; if the change is expected, accept it.",
         ),
         el("p", { class: "muted" }, lobby.pending_guard_warning),
         el("div", { class: "toolbar" }, accept),
@@ -319,7 +317,7 @@ export function settings(container, technicalViews, openView) {
         await api.setGamesSource(source);
         reload({
           kind: "ok",
-          text: source === "gamelobby" ? "Game tracking now imports from Game Lobby." : "Game tracking now uses 2LogIt's own detection.",
+          text: source === "gamelobby" ? "Game tracking now imports from GameLobbies." : "Game tracking now uses 2LogIt's own detection.",
         });
       } catch (err) {
         fail(err);
@@ -335,17 +333,17 @@ export function settings(container, technicalViews, openView) {
       ),
       sourceChoice(
         "gamelobby",
-        "Game Lobby",
-        "Imports sessions from your Game Lobby library on this PC.",
+        "GameLobbies",
+        "Imports sessions from your GameLobbies library on this PC.",
         games.source,
         pick,
       ),
     );
     if (lobby && (games.source === "gamelobby" || lobby.pending_guard_warning)) parts.push(...lobbyStatusBlock(lobby));
-    else if (lobby) parts.push(diagnostics("Game Lobby status", lobbyStatusBlock(lobby)));
+    else if (lobby) parts.push(diagnostics("GameLobbies status", lobbyStatusBlock(lobby)));
     else if (gamesError) {
       const d = describeError(gamesError);
-      parts.push(el("p", { class: "warn-text", role: "alert" }, `Could not read the Game Lobby status: ${d.title}: ${d.text}`));
+      parts.push(el("p", { class: "warn-text", role: "alert" }, `Could not read the GameLobbies status: ${d.title}: ${d.text}`));
     }
     return parts;
   }
@@ -649,8 +647,6 @@ export function settings(container, technicalViews, openView) {
           readSettings(api.webSettings), readSettings(api.webStatus), readSettings(api.webSetupInfo),
         ]);
         panels.push(websitesBlock(web, webStatus, setup, webError || setupError));
-      } else if (selected === "imports") {
-        panels.push(importsBlock());
       }
       if (notice && selected === category) {
         out.append(el("p", { class: notice.kind === "ok" ? "notice ok" : "notice err", role: "status" }, notice.text));

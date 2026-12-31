@@ -774,13 +774,13 @@ impl Default for GameQuery {
 
 /// One game with its lifetime figures (`list_games`), most recently
 /// played first. All durations are unions over the game's sessions from
-/// every source, so play recorded by both Game Lobby and the engine counts
+/// every source, so play recorded by both GameLobbies and the engine counts
 /// once.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameSummary {
     pub subject_id: i64,
     pub name: String,
-    /// `steam:620`, `gog:...`, `gamelobby:<id>` (Game Lobby) or
+    /// `steam:620`, `gog:...`, `gamelobby:<id>` (GameLobbies) or
     /// `exe:<file name>` (2LogIt's own detection).
     pub canonical_key: String,
     /// Union of all `game_session` time (open sessions up to now).
@@ -848,18 +848,18 @@ pub struct GamesSettings {
     pub source: crate::config::GameSource,
 }
 
-/// Figures of the Game Lobby import.
+/// Figures of the GameLobbies import.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameLobbyCounts {
     /// Imported sessions currently shown (not hidden because they were
-    /// changed or deleted in Game Lobby).
+    /// changed or deleted in GameLobbies).
     pub imported_sessions: u64,
-    /// Imported sessions hidden because Game Lobby changed or deleted them.
+    /// Imported sessions hidden because GameLobbies changed or deleted them.
     pub hidden_sessions: u64,
     /// Games that have imported sessions.
     pub games: u64,
     /// Last sync: sessions added, hidden, shown again, still running in
-    /// Game Lobby (skipped until they end), and invalid rows skipped.
+    /// GameLobbies (skipped until they end), and invalid rows skipped.
     pub last_inserted: u64,
     pub last_hidden: u64,
     pub last_unhidden: u64,
@@ -871,7 +871,7 @@ pub struct GameLobbyCounts {
 /// `gamelobby_accept_changes`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameLobbyStatus {
-    /// Game Lobby's library database exists on this PC.
+    /// GameLobbies' library database exists on this PC.
     pub installed: bool,
     /// `[games] source = "gamelobby"`: the import is on.
     pub mode_active: bool,
@@ -883,7 +883,7 @@ pub struct GameLobbyStatus {
     pub last_success_utc_ms: Option<UtcMillis>,
     /// Why the last attempt failed (schema mismatch, database busy, ...).
     pub last_error: Option<String>,
-    /// Set when a sync would have hidden many sessions or the Game Lobby
+    /// Set when a sync would have hidden many sessions or the GameLobbies
     /// database looks replaced: nothing was changed, and the import waits
     /// for `gamelobby_accept_changes`.
     pub pending_guard_warning: Option<String>,

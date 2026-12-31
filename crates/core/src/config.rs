@@ -185,10 +185,10 @@ impl MediaConfig {
 #[serde(rename_all = "snake_case")]
 pub enum GameSource {
     /// 2LogIt's own detection (running game processes) records sessions;
-    /// the Game Lobby import is off.
+    /// the GameLobbies import is off.
     #[default]
     Engine,
-    /// Sessions are imported from Game Lobby; 2LogIt's own game-session
+    /// Sessions are imported from GameLobbies; 2LogIt's own game-session
     /// detection is off (application tracking continues).
     Gamelobby,
 }

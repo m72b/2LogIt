@@ -1,4 +1,5 @@
 import { api, describeError } from "../api.js";
+import { cover, coverOf, withCredit } from "../covers.js";
 import { badge, el, emptyState, errorState, keyValues, labeled, pager, select } from "../dom.js";
 import { dateInputToMs, formatDuration, formatTime, humanize, startOfTodayMs } from "../format.js";
 import { mountView } from "../view.js";
@@ -271,7 +272,7 @@ export function history(container) {
         node.classList.add("selected");
         open(span.id);
       } },
-      el("span", { class: "mono muted" }, time),
+      el("span", { class: "mono muted" }, time), cover(coverOf(span), { shape: "square" }),
       el("span", {}, el("strong", { dir: "auto" }, entryName(span)),
         el("span", { class: "badges" }, el("small", { class: "muted" }, humanize(span.effective_subject_kind)),
           span.corrected && !span.span_excluded ? badge("edited", "info") : null,
@@ -290,7 +291,7 @@ export function history(container) {
     const end = Math.max(...items.map(endOf));
     const entries = el("ul", { class: "history-list history-group" });
     const node = el("button", { type: "button", class: "history-entry" + (isHidden(items[0]) ? " is-hidden" : "") },
-      el("span", { class: "mono muted" }, clock(start) + " – " + (running ? "now" : clock(end))),
+      el("span", { class: "mono muted" }, clock(start) + " – " + (running ? "now" : clock(end))), cover(coverOf(items[0]), { shape: "square" }),
       el("span", {}, el("strong", { dir: "auto" }, entryName(items[0])),
         el("span", { class: "badges" }, el("small", { class: "muted" }, humanize(items[0].effective_subject_kind)),
           badge(items.length + " entries"),
@@ -337,7 +338,7 @@ export function history(container) {
       }
       for (const [name, spans] of days) {
         out.append(el("h2", { class: "history-day" }, name),
-          el("ul", { class: "history-list" }, groupEntries(spans).map(groupRow)));
+          withCredit(el("div", {}, el("ul", { class: "history-list" }, groupEntries(spans).map(groupRow)))));
       }
       if (page.total > PAGE || state.offset) {
         out.append(pager({ offset: page.offset, limit: PAGE, total: page.total, onChange: (offset) => {

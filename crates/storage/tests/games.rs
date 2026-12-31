@@ -483,7 +483,7 @@ fn daily_rows_merge_sessions_per_local_day_and_split_at_midnight() {
 fn the_same_play_from_two_sources_counts_once() {
     let mut db = Db::new();
     let portal = gl_game("steam:620", "Portal 2");
-    // The engine saw 10:00-12:00, Game Lobby 10:05-12:10 (UTC, offset 0).
+    // The engine saw 10:00-12:00, GameLobbies 10:05-12:10 (UTC, offset 0).
     db.observed(
         &portal,
         ActivityKind::GameSession,
@@ -492,7 +492,7 @@ fn the_same_play_from_two_sources_counts_once() {
         0,
     );
     db.imported(&portal, D0 + 10 * H + 5 * M, D0 + 12 * H + 10 * M, 0);
-    // A separate evening session from Game Lobby only.
+    // A separate evening session from GameLobbies only.
     db.imported(&portal, D0 + 20 * H, D0 + 21 * H, 0);
     let daily = game_queries::games_daily(
         db.conn(),

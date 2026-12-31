@@ -15,29 +15,36 @@
     <nav id="nav" aria-label="Views">
       <div class="brand" data-tauri-drag-region>
         <img class="brand-mark" src="icon.svg" alt="" draggable="false" data-tauri-drag-region />
-        <span class="brand-copy" data-tauri-drag-region><strong data-tauri-drag-region>2LogIt</strong><small data-tauri-drag-region>Your digital life, in perspective.</small></span>
+        <strong data-tauri-drag-region>2LogIt</strong>
       </div>
-      <div class="nav-group" aria-label="Your activity">
-        <button type="button" data-view="overview">Overview</button>
-        <button type="button" data-view="history">History</button>
-        <button type="button" data-view="calendar">Calendar</button>
-        <button type="button" data-view="reports">Reports</button>
+      <div class="nav-group">
+        <button type="button" data-view="overview" data-icon="home">Home</button>
+        <button type="button" data-view="history" data-icon="history">History</button>
       </div>
-      <span class="nav-divider"></span>
-      <div class="nav-group" aria-label="Tracked activity">
-        <button type="button" data-view="games">Games <span id="games-badge" class="count" hidden></span></button>
-        <button type="button" data-view="media">Media</button>
-        <button type="button" data-view="totals">Totals</button>
-        <button type="button" data-view="devices">Devices</button>
-        <button type="button" data-view="categories">Categories</button>
+      <div class="nav-group" role="group" aria-labelledby="nav-library">
+        <span id="nav-library" class="nav-label">Library</span>
+        <button type="button" data-view="video" data-icon="video">Shows and movies</button>
+        <button type="button" data-view="games" data-icon="games">Games <span id="games-badge" class="count" hidden></span></button>
+        <button type="button" data-view="music" data-icon="music">Music</button>
+      </div>
+      <div class="nav-group" role="group" aria-labelledby="nav-insights">
+        <span id="nav-insights" class="nav-label">Insights</span>
+        <button type="button" data-view="calendar" data-icon="calendar">Calendar</button>
+        <button type="button" data-view="reports" data-icon="reports">Reports</button>
       </div>
       <div class="nav-bottom">
+        <div class="nav-group">
+          <button type="button" data-view="import" data-icon="import">Import</button>
+          <button type="button" data-view="settings" data-icon="settings">Settings</button>
+        </div>
         <div id="update-status" class="pause-status" role="status" hidden></div>
-        <div id="pause-status" class="pause-status" role="status" hidden></div>
-        <button type="button" data-view="settings">Settings</button>
+        <div id="live" class="live"></div>
       </div>
     </nav>
-    <main id="view" aria-live="polite"></main>
+    <main id="page">
+      <div id="view-tabs" class="tabs view-tabs" role="group" aria-label="Pages" hidden></div>
+      <div id="view" aria-live="polite"></div>
+    </main>
     <script type="module" src="js/main.js"></script>
   </body>
 </html>

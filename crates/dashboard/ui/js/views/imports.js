@@ -1,6 +1,6 @@
-// Settings > Imports: offline imports of Spotify and YouTube history files.
+// Import: offline imports of Spotify and YouTube history files.
 // The file dialog is opened by the app and the picked path goes straight to
-// the engine; this page never sees it. While an import runs, the block polls
+// the engine; this page never sees it. While an import runs, the page polls
 // its status every IMPORT_POLL_MS, only while it is on the page and the
 // window is visible. State (list, open confirmation) lives in variables and
 // the list is repainted from it, so a poll never loses an open confirm box.
@@ -64,54 +64,41 @@ export function countsText(rec) {
   return `${parts.join(", ")}. ${num(c.entries)} entries read.`;
 }
 
-function howTo(items) {
-  const open = items.length === 0;
-  return [
-    el(
-      "details",
-      { class: "howto", open },
-      el("summary", {}, "How to get your Spotify history"),
-      el(
-        "ol",
-        { class: "steps" },
-        el("li", {}, "On spotify.com, open Account > Privacy settings and request \"Extended streaming history\"."),
-        el("li", {}, "Spotify emails you a download link within a few days. Download the ZIP file (you do not need to unpack it)."),
-        el("li", {}, "Press \"Import Spotify history…\" here and pick that ZIP."),
-      ),
-      el(
-        "p",
-        { class: "muted" },
-        "The shorter \"Account data\" export also works, but it only covers the last year and has less detail (end times to the minute).",
-      ),
-    ),
-    el(
-      "details",
-      { class: "howto", open },
-      el("summary", {}, "How to get your YouTube history"),
-      el(
-        "ol",
-        { class: "steps" },
-        el("li", {}, "Open Google Takeout (takeout.google.com) and press \"Deselect all\", then select only \"YouTube and YouTube Music\"."),
-        el("li", {}, "Under \"All YouTube data included\", keep only \"history\"."),
-        el("li", {}, "Under \"Multiple formats\", change the history format from HTML to JSON."),
-        el("li", {}, "Create the export as ZIP, download it, and pick it (or watch-history.json) with \"Import YouTube history…\"."),
-      ),
-      el(
-        "p",
-        { class: "muted" },
-        "With only \"history\" selected the download is small. Already have a large export with your videos in it? Any size works: " +
-          "select all of its ZIP parts together. 2LogIt finds the small history file and leaves the videos alone; nothing is unpacked or copied.",
-      ),
-      el(
-        "p",
-        { class: "muted" },
-        "YouTube's file only says what you opened and when, not how long you watched. These show up as views in Media, not in time totals.",
-      ),
-    ),
-  ];
-}
+const HOW_TO = {
+  spotify: {
+    title: "Get your Spotify history",
+    steps: [
+      "On spotify.com, open Account > Privacy settings and request \"Extended streaming history\".",
+      "Spotify emails you a download link within a few days. Download the ZIP file (you do not need to unpack it).",
+      "Choose that ZIP here.",
+    ],
+    notes: [
+      "Plays from a private session or shorter than 30 s are skipped. IP addresses, country and device in the file are thrown away.",
+      "The shorter \"Account data\" export also works, but it only covers the last year and has less detail (end times to the minute).",
+    ],
+  },
+  youtube: {
+    title: "Get your YouTube history",
+    steps: [
+      "Open Google Takeout (takeout.google.com) and press \"Deselect all\", then select only \"YouTube and YouTube Music\".",
+      "Under \"All YouTube data included\", keep only \"history\".",
+      "Under \"Multiple formats\", change the history format from HTML to JSON.",
+      "Create the export as ZIP, download it, and choose it (or watch-history.json) here.",
+    ],
+    notes: [
+      "With only \"history\" selected the download is small. Already have a large export with your videos in it? Any size works: " +
+        "select all of its ZIP parts together. 2LogIt finds the small history file and leaves the videos alone; nothing is unpacked or copied.",
+      "YouTube's file only says what you opened and when, not how long you watched. These show up as views under Shows and movies, not in time totals.",
+    ],
+  },
+};
 
-export function importsBlock() {
+/**
+ * The file imports of the Import page: `steps` (what to do for the source
+ * given to choose(kind), and its button) and `past` (messages and every
+ * import so far). onList(records) runs whenever the list changes.
+ */
+export function fileImports(onList) {
   let items = [];
   let loaded = false;
   let loadError = null;
@@ -120,37 +107,23 @@ export function importsBlock() {
   let timer = null;
   let busy = false;
   let focusConfirm = false;
-  let helpDone = false;
+  let kind = "spotify";
 
   const notice = el("div", {});
   const list = el("div", {});
   const help = el("div", {});
-  const spotify = el("button", { type: "button", class: "primary" }, "Import Spotify history…");
-  const youtube = el("button", { type: "button", class: "primary" }, "Import YouTube history…");
-  const other = el("button", { type: "button" }, "Other file…");
-  const root = el(
-    "section",
-    { class: "settings-block wide", "aria-label": "Imports" },
-    el("h2", {}, "Imports"),
-    el(
-      "p",
-      { class: "muted" },
-      "Add your listening and watching history from before 2LogIt, from files you download from Spotify and Google. " +
-        "Nothing is uploaded: the file is read on this PC only. IP addresses, country, device and web addresses in it are " +
-        "thrown away, and plays from a private session or shorter than 30 s are skipped.",
-    ),
-    help,
-    el("div", { class: "toolbar" }, spotify, youtube, other),
-    notice,
-    list,
-  );
+  const file = el("button", { type: "button", class: "primary" }, "Choose file…");
+  const other = el("button", { type: "button" }, "Another kind of file…");
+  other.title = "2LogIt finds out by itself what is in the file";
+  const steps = el("section", { class: "panel import-steps", hidden: true }, help, el("div", { class: "toolbar" }, file, other));
+  const root = el("section", { class: "import-past", "aria-label": "Imported files" }, notice, list);
 
   const say = (kind, text) => notice.replaceChildren(text ? el("p", { class: `notice ${kind}`, role: kind === "err" ? "alert" : "status" }, text) : "");
   const anyRunning = () => items.some((i) => i.state === "running");
 
   function syncButtons() {
     const off = picking || anyRunning();
-    for (const b of [spotify, youtube, other]) b.disabled = off;
+    for (const b of [file, other]) b.disabled = off;
   }
 
   // ---- polling
@@ -339,10 +312,7 @@ export function importsBlock() {
 
   function paint() {
     syncButtons();
-    if (loaded && !helpDone) {
-      helpDone = true; // painted once, so a poll never closes a section the user opened
-      help.replaceChildren(...howTo(items));
-    }
+    if (loaded && !loadError) onList(items);
     if (loadError) {
       list.replaceChildren(el("p", { class: "warn-text", role: "alert" }, `Could not read your imports: ${errText(loadError)}`));
       return;
@@ -352,10 +322,10 @@ export function importsBlock() {
       return;
     }
     if (items.length === 0) {
-      list.replaceChildren(el("p", { class: "muted" }, "No files imported yet."));
+      list.replaceChildren();
       return;
     }
-    list.replaceChildren(el("h3", {}, "Past imports"), ...items.map(card));
+    list.replaceChildren(el("h2", {}, "Imported files"), ...items.map(card));
     if (focusConfirm) {
       focusConfirm = false;
       const last = list.querySelector(".confirm-box .toolbar button:last-child");
@@ -365,6 +335,7 @@ export function importsBlock() {
 
   async function pick(kind) {
     say("ok", "");
+    root.scrollIntoView({ block: "nearest" });
     picking = true;
     syncButtons();
     try {
@@ -387,11 +358,10 @@ export function importsBlock() {
       paint();
     }
   }
-  spotify.addEventListener("click", () => pick("spotify"));
-  youtube.addEventListener("click", () => pick("youtube"));
+  file.addEventListener("click", () => pick(kind));
   other.addEventListener("click", () => pick("auto"));
   const onVisible = () => {
-    // The block is rebuilt on every Settings visit: drop this listener once it is gone.
+    // The list is rebuilt on every visit: drop this listener once it is gone.
     if (!root.isConnected) {
       document.removeEventListener("visibilitychange", onVisible);
       return;
@@ -412,5 +382,14 @@ export function importsBlock() {
     paint();
     if (anyRunning()) startPolling();
   })();
-  return root;
+  return {
+    steps,
+    past: root,
+    choose(next) {
+      kind = next;
+      const { title, steps: todo, notes } = HOW_TO[next];
+      steps.setAttribute("aria-label", title);
+      help.replaceChildren(el("h2", {}, title), el("ol", { class: "steps" }, todo.map((text) => el("li", {}, text))), ...notes.map((text) => el("p", { class: "muted" }, text)));
+    },
+  };
 }

@@ -87,7 +87,7 @@ pub const LAUNCHER_EXECUTABLES: &[&str] = &[
     "playnite.fullscreenapp.exe",
     "launchbox.exe",
     "bigbox.exe",
-    // Game Lobby (the user's own launcher).
+    // GameLobbies (the user's own launcher).
     "gamelobbies.exe",
     "game-lobby.exe",
     // Windows' own file manager / shell.

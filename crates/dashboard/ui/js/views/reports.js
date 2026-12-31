@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 import { el, emptyState, labeled, select, table } from "../dom.js";
-import { dateInputToMs, formatDuration, formatTime, humanize, startOfTodayMs } from "../format.js";
+import { dateInputToMs, formatDuration, formatHours, formatTime, humanize, startOfTodayMs } from "../format.js";
 import { dailyTotals, heatLevel } from "./activity-data.js";
 import { mountView } from "../view.js";
 
@@ -16,10 +16,10 @@ const FILTERS = [
   ["custom", "My activities"],
 ];
 const METRICS = [
-  ["app_foreground", "Apps"],
-  ["game_session", "Games"],
-  ["media_playback", "Media"],
-  ["custom", "My activities"],
+  ["media_playback", "Shows, music and other media", "video"],
+  ["game_session", "Games", "games"],
+  ["app_foreground", "Apps", "apps"],
+  ["custom", "My activities", "other"],
 ];
 const state = { period: "30d", from: "", to: "", category: "all", search: "" };
 
@@ -97,16 +97,18 @@ export function reports(container) {
     });
     const priorByMetric = new Map(priorTotals.rows.map((row) => [row.metric, row.total_ms]));
     const reportByMetric = new Map(totals.rows.map((row) => [row.metric, row.total_ms]));
-    const summaries = el("section", { class: "report-metrics" }, ...METRICS.map(([metric, label]) => {
-      const current = reportByMetric.get(metric) || 0;
-      const prior = priorByMetric.get(metric) || 0;
-      const delta = prior > 0 ? Math.round(((current - prior) / prior) * 100) : null;
-      return el("article", { class: "metric-card" },
-        el("span", { class: "metric-label" }, label),
-        el("strong", { class: "metric-value mono" }, formatDuration(current)),
-        el("span", { class: "metric-foot" }, delta === null ? "No activity in previous period" : `${delta > 0 ? "+" : ""}${delta}% vs ${formatDuration(prior)} in previous period`),
-      );
-    }));
+    const metricSum = METRICS.reduce((sum, [metric]) => sum + (reportByMetric.get(metric) || 0), 0);
+    const allTime = [...days.values()].reduce((sum, ms) => sum + ms, 0);
+    const split = el("section", { class: "surface-card" }, el("h2", {}, "Where it went"),
+      metricSum ? el("div", { class: "split-bar", "aria-hidden": "true" }, METRICS.map(([metric, , color]) => reportByMetric.get(metric) ? el("i", { class: `fill-${color}`, style: `flex-grow:${reportByMetric.get(metric)}` }) : null)) : null,
+      el("dl", { class: "legend split-legend" }, METRICS.flatMap(([metric, label, color]) => {
+        const current = reportByMetric.get(metric) || 0;
+        const prior = priorByMetric.get(metric) || 0;
+        const delta = prior > 0 ? Math.round(((current - prior) / prior) * 100) : null;
+        return [el("dt", {}, el("i", { class: `swatch fill-${color}` }), label),
+          el("dd", {}, formatHours(current), el("small", { class: "muted", title: `${formatHours(prior)} in the period before` }, delta === null ? "" : `${delta > 0 ? "+" : ""}${delta}% vs before`))];
+      })),
+      metricSum > allTime + 60_000 ? el("p", { class: "muted overlap-note" }, "Things done at the same time count for each kind, but once in the total.") : null);
     const activeDays = [...days.values()].filter((duration) => duration > 0).length;
     const dailyRows = Array.from(days, ([key, duration]) => ({ key, duration }));
     const heatCells = dailyRows.map(({ key, duration }) => {
@@ -120,20 +122,12 @@ export function reports(container) {
       }))
       : dailyRows;
     const maxTrend = Math.max(1, ...trendRows.map((day) => day.duration));
-    const top = rows[0];
-    const feature = el("section", { class: "report-feature surface-card" },
-      el("div", { class: "report-feature-art" }, el("span", { class: "eyebrow" }, "Your highlight"), top ? el("strong", { class: "mono" }, formatDuration(top.total_ms)) : null),
-      el("div", { class: "report-feature-copy" },
-        el("p", { class: "eyebrow" }, top ? top.type : "Your activity"),
-        el("h2", {}, top ? top.name : "A clearer view of your time"),
-        el("p", { class: "muted" }, top ? `${top.span_count.toLocaleString()} ${top.category === "music" ? "plays" : "sessions"} in this period.` : "Your reports will take shape as activity is recorded."),
-      ),
-    );
     const chart = el("section", { class: "surface-card report-chart" },
-      el("div", { class: "section-heading" }, el("div", {}, el("p", { class: "eyebrow" }, "Activity trend"), el("h2", {}, "Time tracked")), el("span", { class: "muted" }, `${activeDays} active days`)),
-      el("div", { class: "report-trend" }, ...trendRows.map((day) => el("span", { class: `report-bar heat-${day.duration === 0 ? 0 : day.duration / maxTrend < 0.25 ? 1 : day.duration / maxTrend < 0.5 ? 2 : day.duration / maxTrend < 0.75 ? 3 : 4}`, title: `${day.key} · ${formatDuration(day.duration)}`, style: `height:${Math.max(day.duration ? 5 : 2, day.duration / maxTrend * 100)}%` }))),
+      el("h2", {}, trendRows === dailyRows ? "Time by day" : "Time by week"),
+      el("div", { class: "report-trend" }, ...trendRows.map((day) => el("span", { class: `report-bar heat-${day.duration === 0 ? 0 : day.duration === maxTrend ? "top" : "bar"}`, title: `${day.key} · ${formatDuration(day.duration)}`, style: `height:${Math.max(day.duration ? 5 : 2, day.duration / maxTrend * 100)}%` }))),
       el("div", { class: "trend-labels" }, el("span", { class: "mono" }, trendRows[0]?.key || ""), el("span", { class: "mono" }, trendRows.at(-1)?.key || "")),
-      el("div", { class: "section-heading heatmap-heading" }, el("div", {}, el("p", { class: "eyebrow" }, "Consistency"), el("h2", {}, "Activity by day"))),
+    );
+    const consistency = el("section", { class: "surface-card" }, el("h2", {}, "Day by day"),
       el("div", { class: "report-heatmap" }, heatCells.length ? heatCells : el("span", { class: "muted" }, "No activity in this period.")),
       el("div", { class: "heatmap-legend" }, "Less", ...[1, 2, 3, 4].map((level) => el("span", { class: `heatmap-cell heat-${level}` })), "More"),
     );
@@ -176,10 +170,11 @@ export function reports(container) {
     search.addEventListener("input", () => { state.search = search.value; renderRows(); });
     renderRows();
     out.append(
-      summaries,
-      el("div", { class: "report-grid" }, feature, chart),
+      el("p", { class: "report-total" }, el("strong", { class: "big-number" }, formatHours(allTime)), el("span", { class: "muted" }, `on ${activeDays} active ${activeDays === 1 ? "day" : "days"}`)),
+      el("div", { class: "report-grid" }, chart, split),
+      consistency,
       el("section", { class: "surface-card report-table-card" },
-        el("div", { class: "section-heading" }, el("div", {}, el("p", { class: "eyebrow" }, "Your library"), el("h2", {}, "Tracked activity")), search),
+        el("div", { class: "section-heading" }, el("h2", {}, "Everything tracked"), search),
         categoryTabs,
         tableHost,
       ),

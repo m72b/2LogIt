@@ -1,3 +1,4 @@
+import { cover, coverOf, withCredit } from "../covers.js";
 import { el } from "../dom.js";
 import { formatDuration, formatTime } from "../format.js";
 import { groupedActivity, mergeIntervals } from "./activity-data.js";
@@ -46,8 +47,8 @@ export function activityEntries(spans, from, to) {
   return entries;
 }
 
-function summary(name, count, duration) {
-  return el("summary", {}, el("strong", { dir: "auto" }, name),
+function summary(name, count, duration, item) {
+  return el("summary", {}, item ? cover(item, { shape: "square" }) : null, el("strong", { dir: "auto" }, name),
     el("small", { class: "muted" }, count), el("span", { class: "mono" }, formatDuration(duration)));
 }
 
@@ -58,7 +59,7 @@ function sessionDetails({ span, intervals, duration }, label) {
     name = applicationNames.get(name) || name.replace(/\.exe$/i, "");
   }
   const details = el("details", {}, summary(label || name,
-    intervals.length === 1 ? "1 session" : intervals.length + " sessions", duration), list);
+    intervals.length === 1 ? "1 session" : intervals.length + " sessions", duration, label ? null : coverOf(span)), list);
   details.addEventListener("toggle", () => {
     if (!details.open || list.childElementCount) return;
     for (const [start, end] of intervals) {
@@ -72,13 +73,13 @@ function sessionDetails({ span, intervals, duration }, label) {
 
 export function activityList(entries, emptyMessage) {
   if (!entries.length) return el("p", { class: "muted" }, emptyMessage);
-  return el("div", { class: "grouped-activity" }, entries.map(entry => {
+  return withCredit(el("div", { class: "grouped-activity" }, entries.map(entry => {
     if (!entry.tracks) return sessionDetails(entry);
     const intervals = mergeIntervals(entry.tracks.flatMap(track => track.intervals));
     const duration = intervals.reduce((total, [start, end]) => total + end - start, 0);
     const tracks = el("div", { class: "activity-tracks" });
     const details = el("details", {}, summary(entry.name,
-      entry.tracks.length === 1 ? "1 track" : entry.tracks.length + " tracks", duration), tracks);
+      entry.tracks.length === 1 ? "1 track" : entry.tracks.length + " tracks", duration, entry.byAlbum ? coverOf(entry.tracks[0].span) : { kind: "artist", name: entry.name }), tracks);
     details.addEventListener("toggle", () => {
       if (!details.open || tracks.childElementCount) return;
       for (const track of entry.tracks) {
@@ -87,5 +88,5 @@ export function activityList(entries, emptyMessage) {
       }
     });
     return details;
-  }));
+  })));
 }

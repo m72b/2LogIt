@@ -1,4 +1,4 @@
-//! Game Lobby import against fake Game Lobby databases (and, `--ignored`,
+//! GameLobbies import against fake GameLobbies databases (and, `--ignored`,
 //! a read-only dry run against the real one).
 
 use super::*;
@@ -12,7 +12,7 @@ fn scratch() -> PathBuf {
     ))
 }
 
-/// Read with Game Lobby "not running".
+/// Read with GameLobbies "not running".
 fn read(path: &Path, now: i64) -> Result<GlSnapshot, ReadError> {
     let s = scratch();
     read_snapshot(
@@ -25,7 +25,7 @@ fn read(path: &Path, now: i64) -> Result<GlSnapshot, ReadError> {
     )
 }
 
-/// Read with Game Lobby "running" (live read-only connection).
+/// Read with GameLobbies "running" (live read-only connection).
 fn read_live(path: &Path, now: i64) -> Result<GlSnapshot, ReadError> {
     let s = scratch();
     read_snapshot(
@@ -43,14 +43,14 @@ fn stat(path: &Path) -> Option<(u64, std::time::SystemTime)> {
     Some((m.len(), m.modified().ok()?))
 }
 
-/// Read-only dry run against the user's real Game Lobby database: prints
+/// Read-only dry run against the user's real GameLobbies database: prints
 /// the two tables' CREATE statements and what an import would bring, and
 /// checks that the database file was not modified. Never writes anywhere.
 #[test]
-#[ignore = "reads the real Game Lobby database (read-only); run manually"]
+#[ignore = "reads the real GameLobbies database (read-only); run manually"]
 fn real_gamelobby_dry_run() {
     let Some(path) = default_db_path().filter(|p| p.is_file()) else {
-        eprintln!("Game Lobby is not installed; nothing to check");
+        eprintln!("GameLobbies is not installed; nothing to check");
         return;
     };
     let wal = path.with_file_name("library.sqlite-wal");
@@ -88,7 +88,7 @@ fn real_gamelobby_dry_run() {
         gamelobby_running: &gamelobby_process_running,
         scratch_dir: &s,
     };
-    eprintln!("Game Lobby running: {:?}", gamelobby_process_running());
+    eprintln!("GameLobbies running: {:?}", gamelobby_process_running());
     let snap = read_snapshot(&path, now, &env).expect("the real database passes the schema check");
     let read = started.elapsed();
     let items = snapshot_items(&snap, &crate::clock::tz_offset_at);
@@ -117,7 +117,7 @@ fn real_gamelobby_dry_run() {
     eprintln!("shm before/after: {:?} / {:?}", before.2, after.2);
 }
 
-// ---------------------------------------------------------------- fake Game Lobby
+// ---------------------------------------------------------------- fake GameLobbies
 
 /// Copied from the real database (read-only dry run above).
 const GL_GAMES: &str = "CREATE TABLE games(id TEXT PRIMARY KEY,title TEXT NOT NULL COLLATE NOCASE,cover TEXT,defaultCover TEXT,store TEXT NOT NULL,genre TEXT,playtimeMinutes INTEGER NOT NULL DEFAULT 0,playtimeSeconds INTEGER NOT NULL DEFAULT 0,lastPlayed INTEGER,hidden INTEGER NOT NULL DEFAULT 0,favorite INTEGER NOT NULL DEFAULT 0,routes TEXT NOT NULL DEFAULT '[]')";
@@ -247,7 +247,7 @@ fn three_sessions() -> Gl {
 #[test]
 fn imports_finished_sessions_with_their_identity() {
     let gl = three_sessions();
-    gl.session(4, "steam:620", T0 + 9 * H, None); // still running in Game Lobby
+    gl.session(4, "steam:620", T0 + 9 * H, None); // still running in GameLobbies
     let mut ours = Ours::new();
     let out = ours.sync(&gl, false);
     assert_eq!(out.guarded, None);
@@ -456,7 +456,7 @@ fn empty_or_replaced_database_is_held() {
     let gl = three_sessions();
     let mut ours = Ours::new();
     ours.sync(&gl, false);
-    // Game Lobby suddenly has no sessions at all.
+    // GameLobbies suddenly has no sessions at all.
     gl.exec("DELETE FROM play_sessions");
     let out = ours.sync(&gl, false);
     assert!(out.guarded.unwrap().contains("no play sessions"));
@@ -492,7 +492,7 @@ fn deleting_the_oldest_session_is_not_a_replacement() {
     let stored = format!("v2:1:100:{:016x}:9", fnv1a("steam:1"));
     // Deleting the oldest session: the first id goes up.
     assert!(!looks_replaced(&stored, &first(2, 300, "gog:2", false)));
-    // Editing its times: Game Lobby marks it edited.
+    // Editing its times: GameLobbies marks it edited.
     assert!(!looks_replaced(&stored, &first(1, 160, "steam:1", true)));
     assert!(!looks_replaced(&stored, &first(1, 100, "steam:1", false)));
     // Another database: different start without an edit, another game, or
@@ -538,7 +538,7 @@ fn schema_is_checked_before_every_sync() {
         read(&no_table.path, T0),
         Err(ReadError::Schema(_))
     ));
-    // A newer Game Lobby schema version.
+    // A newer GameLobbies schema version.
     let newer = Gl::with(&[GL_GAMES, GL_SESSIONS], 2);
     match read(&newer.path, T0) {
         Err(ReadError::Schema(m)) => assert!(m.contains("version 2"), "{m}"),
@@ -608,7 +608,7 @@ fn reading_never_modifies_the_game_lobby_database() {
         read(&gl.path, T0).unwrap();
     }
     assert_eq!(stat(&gl.path), before);
-    // Game Lobby closed (no -wal / -shm): reading leaves none behind.
+    // GameLobbies closed (no -wal / -shm): reading leaves none behind.
     assert_eq!(
         (wal.exists(), shm.exists()),
         sidecars,
@@ -720,7 +720,7 @@ fn importer_syncs_at_start_on_changes_and_on_request_only_while_active() {
         ["custom.png"]
     );
 
-    // A change in Game Lobby's folder triggers a (debounced) sync.
+    // A change in GameLobbies' folder triggers a (debounced) sync.
     gl.session(4, "steam:620", T0 + 20 * H, Some(T0 + 21 * H));
     wait_for("the change to be imported", || {
         control.status().counts.imported_sessions == 4
@@ -771,7 +771,7 @@ fn folder_watch_reports_only_library_files() {
     assert!(seen);
 }
 
-/// Leftover sidecar files of a Game Lobby that was killed: a copy of the
+/// Leftover sidecar files of a GameLobbies that was killed: a copy of the
 /// three files taken while a writer still had uncheckpointed data in the WAL.
 fn crashed_gamelobby() -> (tempfile::TempDir, PathBuf) {
     let live = three_sessions();
@@ -951,7 +951,7 @@ fn user_corrections_survive_the_mirror() {
         T0,
     )
     .unwrap();
-    // Game Lobby deletes both, then they come back.
+    // GameLobbies deletes both, then they come back.
     gl.exec("DELETE FROM play_sessions WHERE id IN (2, 3)");
     let out = ours.sync(&gl, true);
     assert_eq!(out.counts.last_hidden, 2);

@@ -167,6 +167,8 @@ Var TwoResult
     !insertmacro TwoForgetBrowser "Mozilla" "native-firefox.json"
     ; The browser helper and extension: programs, no history
     RMDir /r "$LOCALAPPDATA\2LogIt\browser"
+    ; Saved covers and program icons: they can be fetched again
+    RMDir /r "$LOCALAPPDATA\2LogIt\pictures"
     ${If} $DeleteAppDataCheckboxState = 1
       RMDir /r "$LOCALAPPDATA\2LogIt"
       RMDir /r "$APPDATA\2LogIt"

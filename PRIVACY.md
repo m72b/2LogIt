@@ -18,7 +18,7 @@ The app stores site names and times in a database on your PC. The developer does
 
 ## Optional online pictures
 
-The app has a setting called "Look up online artwork". It is off unless you turn it on. When it is on, the app sends names, including site names, to Wikidata to find a matching picture and downloads pictures from Wikimedia. These services also receive your IP address. The app does not send times or your history to them.
+The app has a setting called "Look up online covers". It is off unless you turn it on. When it is on, the app sends the names of what is on screen, including site names, to find a matching picture: shows and movies to Stremio's catalog, Wikidata and Apple; games to Steam and Wikidata; songs to Deezer and Apple; artists to Deezer, Wikipedia and Wikidata; apps and websites to Wikidata. Pictures are downloaded from these services, Wikimedia and MetaHub. These services also receive your IP address. They are never told when or for how long you used something. The pictures are kept on your PC so they need not be downloaded again; turning the setting off removes them.
 
 ## Updates
 

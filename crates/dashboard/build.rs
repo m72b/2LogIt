@@ -7,6 +7,7 @@ fn main() {
         tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
             "engine_status",
             "find_artwork",
+            "forget_pictures",
             "calendar_album_cover",
             "calendar_musicbrainz_releases",
             "calendar_highlight_art",

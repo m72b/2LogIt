@@ -1,6 +1,6 @@
-//! Game Lobby import (source `gamelobby`, Feature 6).
+//! GameLobbies import (source `gamelobby`, Feature 6).
 //!
-//! Game Lobby is a separate (Tauri) app that keeps its library in
+//! GameLobbies is a separate (Tauri) app that keeps its library in
 //! `%APPDATA%\app.gamelobby.desktop\library.sqlite` (WAL). Its play sessions
 //! are mirrored into 2LogIt as `game_session` spans:
 //!
@@ -14,17 +14,17 @@
 //! * **Schema check before every sync**: `user_version` <= 1 and every needed
 //!   column present (extra columns and tables are fine). On a mismatch the
 //!   import stops with a clear status and imports nothing.
-//! * **Identity**: subject key = the Game Lobby id when it is store-qualified
+//! * **Identity**: subject key = the GameLobbies id when it is store-qualified
 //!   (`steam:620`, `gog:...`), else `gamelobby:<id>`; name = its title.
 //!   Span `external_id` = `<session id>:<startedAt>:<endedAt>`, so an edited
 //!   session becomes a new span; open sessions (`endedAt` NULL) wait until
-//!   they end. Confidence `exact`, or `high` when Game Lobby marks the
+//!   they end. Confidence `exact`, or `high` when GameLobbies marks the
 //!   session `edited` (the user changed its times) or `interrupted` (closed
 //!   after a crash at its last saved length).
-//! * **Mirror**: spans whose session is gone from Game Lobby are hidden with
+//! * **Mirror**: spans whose session is gone from GameLobbies are hidden with
 //!   a correction (originals kept); see `twologit_storage::imports`.
 //! * **Mass-change guard**: if the database looks replaced (its oldest
-//!   session changed identity), Game Lobby returns no sessions while some
+//!   session changed identity), GameLobbies returns no sessions while some
 //!   were imported, or a sync would hide more than 30 % (and more than 3) of
 //!   the imported sessions, nothing at all is changed and the status asks for
 //!   `gamelobby_accept_changes`.
@@ -68,8 +68,8 @@ use windows::Win32::System::Threading::{
 use windows::core::PCWSTR;
 
 pub const SOURCE_ID: &str = "gamelobby";
-pub const SOURCE_NAME: &str = "Game Lobby";
-/// Highest Game Lobby `user_version` this build understands.
+pub const SOURCE_NAME: &str = "GameLobbies";
+/// Highest GameLobbies `user_version` this build understands.
 pub const KNOWN_USER_VERSION: i64 = 1;
 /// A change is synced this long after it was noticed.
 pub const DEBOUNCE: Duration = Duration::from_secs(10);
@@ -101,10 +101,10 @@ const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Executables of a running Game Lobby (lowercase).
+/// Executables of a running GameLobbies (lowercase).
 const GAMELOBBY_EXECUTABLES: &[&str] = &["gamelobbies.exe", "game-lobby.exe"];
 
-/// Game Lobby id prefixes that name a store, whose ids are kept as keys.
+/// GameLobbies id prefixes that name a store, whose ids are kept as keys.
 const STORE_PREFIXES: &[&str] = &[
     "steam",
     "gog",
@@ -133,7 +133,7 @@ pub fn default_db_path() -> Option<PathBuf> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadError {
-    /// The database file does not exist (Game Lobby not installed).
+    /// The database file does not exist (GameLobbies not installed).
     Missing,
     /// Locked or busy: retry later.
     Busy(String),
@@ -141,21 +141,21 @@ pub enum ReadError {
     Io(String),
     /// Not the schema this build knows: import disabled until it matches.
     Schema(String),
-    /// Too large to copy while Game Lobby is closed (bytes).
+    /// Too large to copy while GameLobbies is closed (bytes).
     TooLarge(u64),
 }
 
 impl std::fmt::Display for ReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ReadError::Missing => f.write_str("Game Lobby's library database was not found"),
-            ReadError::Busy(m) => write!(f, "Game Lobby's database is busy ({m})"),
-            ReadError::Io(m) => write!(f, "Game Lobby's database could not be read ({m})"),
+            ReadError::Missing => f.write_str("GameLobbies' library database was not found"),
+            ReadError::Busy(m) => write!(f, "GameLobbies' database is busy ({m})"),
+            ReadError::Io(m) => write!(f, "GameLobbies' database could not be read ({m})"),
             ReadError::Schema(m) => write!(f, "import disabled: {m}"),
             ReadError::TooLarge(n) => write!(
                 f,
-                "Game Lobby's database ({} MB) is larger than the {} MB 2LogIt copies while Game \
-                 Lobby is closed; open Game Lobby to sync",
+                "GameLobbies' database ({} MB) is larger than the {} MB 2LogIt copies while GameLobbies \
+                 is closed; open GameLobbies to sync",
                 n / (1024 * 1024),
                 MAX_IMAGE_BYTES / (1024 * 1024)
             ),
@@ -193,7 +193,7 @@ pub struct GlSession {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GlSnapshot {
     pub sessions: Vec<GlSession>,
-    /// Sessions still running in Game Lobby (`endedAt` NULL), skipped.
+    /// Sessions still running in GameLobbies (`endedAt` NULL), skipped.
     pub open: u64,
     /// Rows with impossible values, skipped.
     pub invalid: u64,
@@ -211,7 +211,7 @@ pub struct FirstSession {
     pub started: i64,
     /// FNV-1a hash of its `gameId` (the id itself is not stored).
     pub game_hash: u64,
-    /// Game Lobby marks sessions whose times the user changed.
+    /// GameLobbies marks sessions whose times the user changed.
     pub edited: bool,
 }
 
@@ -243,7 +243,7 @@ fn check_schema(conn: &Connection) -> Result<(), ReadError> {
         .map_err(classify)?;
     if !(0..=KNOWN_USER_VERSION).contains(&version) {
         return Err(ReadError::Schema(format!(
-            "Game Lobby's database has schema version {version}, this 2LogIt understands up to \
+            "GameLobbies' database has schema version {version}, this 2LogIt understands up to \
              {KNOWN_USER_VERSION}; update 2LogIt"
         )));
     }
@@ -257,7 +257,7 @@ fn check_schema(conn: &Connection) -> Result<(), ReadError> {
             .map_err(classify)?;
         if have.is_empty() {
             return Err(ReadError::Schema(format!(
-                "Game Lobby's database has no '{table}' table"
+                "GameLobbies' database has no '{table}' table"
             )));
         }
         let missing: Vec<&str> = needed
@@ -267,7 +267,7 @@ fn check_schema(conn: &Connection) -> Result<(), ReadError> {
             .collect();
         if !missing.is_empty() {
             return Err(ReadError::Schema(format!(
-                "Game Lobby's '{table}' table lacks {}",
+                "GameLobbies' '{table}' table lacks {}",
                 missing.join(", ")
             )));
         }
@@ -275,7 +275,7 @@ fn check_schema(conn: &Connection) -> Result<(), ReadError> {
     Ok(())
 }
 
-/// Largest database (plus WAL) copied while Game Lobby is closed.
+/// Largest database (plus WAL) copied while GameLobbies is closed.
 const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -289,7 +289,7 @@ fn file_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
     Some((m.len(), m.modified().ok()?))
 }
 
-/// Whether a Game Lobby process is running (Toolhelp snapshot, names only).
+/// Whether a GameLobbies process is running (Toolhelp snapshot, names only).
 pub fn gamelobby_process_running() -> Option<bool> {
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -322,15 +322,15 @@ pub fn gamelobby_process_running() -> Option<bool> {
     }
 }
 
-/// How [`read_snapshot`] may reach Game Lobby's files.
+/// How [`read_snapshot`] may reach GameLobbies' files.
 pub struct ReadEnv<'a> {
-    /// Whether Game Lobby is running right now.
+    /// Whether GameLobbies is running right now.
     pub gamelobby_running: &'a dyn Fn() -> Option<bool>,
     /// A private folder under 2LogIt's data directory for temporary copies.
     pub scratch_dir: &'a Path,
 }
 
-/// A temporary copy of Game Lobby's files; removed on drop.
+/// A temporary copy of GameLobbies' files; removed on drop.
 struct TempCopy(PathBuf);
 
 impl Drop for TempCopy {
@@ -346,7 +346,7 @@ struct Opened {
     _copy: Option<TempCopy>,
 }
 
-/// Game Lobby is closed and left no sidecar files: read an in-memory copy of
+/// GameLobbies is closed and left no sidecar files: read an in-memory copy of
 /// the file (a read-only SQLite connection on a WAL database would create
 /// `-wal` / `-shm`). Accepted only if the file did not change while it was
 /// read and no sidecar appeared; otherwise Busy (retried). Never falls back
@@ -362,7 +362,7 @@ fn open_image(path: &Path) -> Result<Connection, ReadError> {
         .any(|s| sidecar(path, s).exists());
     if file_stamp(path) != Some(before) || written_meanwhile || bytes.len() as u64 != before.0 {
         return Err(ReadError::Busy(
-            "Game Lobby wrote to its database while it was read".into(),
+            "GameLobbies wrote to its database while it was read".into(),
         ));
     }
     // A WAL-mode file (format bytes 2/2) is presented to the in-memory copy
@@ -379,7 +379,7 @@ fn open_image(path: &Path) -> Result<Connection, ReadError> {
     open().map_err(classify)
 }
 
-/// Game Lobby is running: its own files, read-only. SQLite then updates the
+/// GameLobbies is running: its own files, read-only. SQLite then updates the
 /// shared `-shm` (as every reader of a live WAL database does), but it never
 /// checkpoints or deletes anything on close (`NO_CKPT_ON_CLOSE`, set before
 /// the first read).
@@ -397,9 +397,9 @@ fn open_live(path: &Path) -> Result<Connection, ReadError> {
     Ok(conn)
 }
 
-/// Game Lobby is not running but left sidecar files (killed, crashed, ended
+/// GameLobbies is not running but left sidecar files (killed, crashed, ended
 /// by a shutdown): copy `library.sqlite` and its `-wal` / `-journal` into a
-/// private folder and read the copy, so SQLite never touches Game Lobby's
+/// private folder and read the copy, so SQLite never touches GameLobbies'
 /// own files. Accepted only if every original's size and mtime are
 /// unchanged after the copy (else Busy).
 fn open_copy(path: &Path, scratch: &Path) -> Result<Opened, ReadError> {
@@ -436,7 +436,7 @@ fn open_copy(path: &Path, scratch: &Path) -> Result<Opened, ReadError> {
         .all(|((p, _), before)| file_stamp(p) == *before);
     if !unchanged || sidecar(path, "-wal").exists() != originals.iter().any(|(_, s)| *s == "-wal") {
         return Err(ReadError::Busy(
-            "Game Lobby's files changed while they were copied".into(),
+            "GameLobbies' files changed while they were copied".into(),
         ));
     }
     // A private copy: a normal connection recovers its WAL / journal.
@@ -458,7 +458,7 @@ fn open_source(path: &Path, env: &ReadEnv<'_>) -> Result<Opened, ReadError> {
         Some(true) => open_live(path).map(|conn| Opened { conn, _copy: None }),
         Some(false) => open_copy(path, env.scratch_dir),
         None => Err(ReadError::Busy(
-            "could not check whether Game Lobby is running".into(),
+            "could not check whether GameLobbies is running".into(),
         )),
     }
 }
@@ -504,8 +504,8 @@ fn read_cover_files(path: &Path, env: &ReadEnv<'_>, key: &str) -> Result<Vec<Str
     Ok(Vec::new())
 }
 
-/// Read one consistent snapshot of Game Lobby's sessions, never writing to
-/// Game Lobby's files (see [`open_source`]).
+/// Read one consistent snapshot of GameLobbies' sessions, never writing to
+/// GameLobbies' files (see [`open_source`]).
 pub fn read_snapshot(
     path: &Path,
     now: UtcMillis,
@@ -616,7 +616,7 @@ fn fnv1a(text: &str) -> u64 {
     })
 }
 
-/// The `game` subject of a Game Lobby game.
+/// The `game` subject of a GameLobbies game.
 pub fn game_subject(game_id: &str, title: Option<&str>) -> SubjectRef {
     let id = game_id.trim();
     let store_qualified = id
@@ -643,7 +643,7 @@ pub fn game_subject(game_id: &str, title: Option<&str>) -> SubjectRef {
         .into_iter()
         .flatten()
         .find(|n| !n.is_empty() && valid(&key, n))
-        .unwrap_or("Game Lobby game")
+        .unwrap_or("GameLobbies game")
         .to_owned();
     SubjectRef::new(SubjectKind::Game, key, name).with_category_hint(GAMES_CATEGORY)
 }
@@ -689,8 +689,8 @@ pub fn fingerprint(snap: &GlSnapshot) -> Option<String> {
 
 /// The database was replaced (re-created, restored from elsewhere): its
 /// oldest session is not the one seen before. Not a replacement: deleting
-/// the oldest session (the first id goes up) or editing its times (Game
-/// Lobby marks it `edited`). An unknown stored format never counts.
+/// the oldest session (the first id goes up) or editing its times (GameLobbies
+/// marks it `edited`). An unknown stored format never counts.
 pub fn looks_replaced(stored: &str, first: &FirstSession) -> bool {
     let parts: Vec<&str> = stored.split(':').collect();
     let ["v2", id, start, hash, _max] = parts.as_slice() else {
@@ -761,19 +761,19 @@ pub fn apply_sync(
     };
     let guard = if replaced {
         Some(
-            "Game Lobby's database looks replaced (its oldest session is a different one). \
+            "GameLobbies' database looks replaced (its oldest session is a different one). \
              Nothing was changed; accept the changes to mirror it as it is now."
                 .to_owned(),
         )
     } else if emptied {
         Some(format!(
-            "Game Lobby reports no play sessions, but {visible} were imported. Nothing was \
+            "GameLobbies reports no play sessions, but {visible} were imported. Nothing was \
              changed; accept the changes to hide them."
         ))
     } else if mass {
         Some(format!(
-            "This sync would hide {} of {visible} imported sessions (changed or deleted in Game \
-             Lobby). Nothing was changed; accept the changes to apply it.",
+            "This sync would hide {} of {visible} imported sessions (changed or deleted in GameLobbies). \
+             Nothing was changed; accept the changes to apply it.",
             plan.hide.len()
         ))
     } else {
@@ -969,8 +969,8 @@ impl GlControl {
     }
 }
 
-/// The Game Lobby importer thread (`2logit-gamelobby`). Blocked in
-/// `WaitForMultipleObjects` while idle; watches Game Lobby's folder only
+/// The GameLobbies importer thread (`2logit-gamelobby`). Blocked in
+/// `WaitForMultipleObjects` while idle; watches GameLobbies' folder only
 /// while the import is on.
 pub struct GlImporter {
     control: GlControl,
@@ -989,7 +989,7 @@ pub struct GlConfig {
     pub debounce: Duration,
     /// Private folder for temporary copies (under 2LogIt's data directory).
     pub scratch_dir: PathBuf,
-    /// Whether Game Lobby runs ([gamelobby_process_running]).
+    /// Whether GameLobbies runs ([gamelobby_process_running]).
     pub gamelobby_running: fn() -> Option<bool>,
 }
 
@@ -1031,7 +1031,7 @@ impl GlImporter {
                     .take(),
             );
             if thread.join().is_err() {
-                tracing::error!("the Game Lobby importer thread panicked");
+                tracing::error!("the GameLobbies importer thread panicked");
             }
         }
     }
@@ -1077,7 +1077,7 @@ fn run(rx: Receiver<Msg>, shared: Arc<Shared>, config: GlConfig) {
     let mut retries = 0u32;
     let mut accept = false;
     let mut waiters: Vec<oneshot::Sender<()>> = Vec::new();
-    tracing::debug!(active, "Game Lobby importer started");
+    tracing::debug!(active, "GameLobbies importer started");
     'run: loop {
         if active && watch.is_none() {
             watch = dir.as_deref().and_then(DirWatch::open);
@@ -1094,7 +1094,7 @@ fn run(rx: Receiver<Msg>, shared: Arc<Shared>, config: GlConfig) {
                 Ok(Msg::Stop) | Err(mpsc::TryRecvError::Disconnected) => break 'run,
                 Ok(Msg::SetActive(a)) => {
                     if a != active {
-                        tracing::info!(active = a, "Game Lobby import switched");
+                        tracing::info!(active = a, "GameLobbies import switched");
                     }
                     active = a;
                     due = if active { Some(Instant::now()) } else { None };
@@ -1156,13 +1156,13 @@ fn run(rx: Receiver<Msg>, shared: Arc<Shared>, config: GlConfig) {
                     retries = 0;
                     accept = false;
                     tracing::warn!(
-                        "Game Lobby sync gave up after retries; waiting for the next change"
+                        "GameLobbies sync gave up after retries; waiting for the next change"
                     );
                 }
             }
             tracing::debug!(
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                "Game Lobby sync attempt"
+                "GameLobbies sync attempt"
             );
             update(&shared, |s| s.syncing = due.is_some());
             for w in waiters.drain(..) {
@@ -1200,14 +1200,14 @@ fn run(rx: Receiver<Msg>, shared: Arc<Shared>, config: GlConfig) {
             continue;
         }
         // WAIT_FAILED: avoid spinning.
-        tracing::warn!("waiting for Game Lobby changes failed; retrying in 1 s");
+        tracing::warn!("waiting for GameLobbies changes failed; retrying in 1 s");
         std::thread::sleep(Duration::from_secs(1));
     }
     for w in waiters.drain(..) {
         let _ = w.send(());
     }
     drop(watch);
-    tracing::debug!("Game Lobby importer stopped");
+    tracing::debug!("GameLobbies importer stopped");
 }
 
 fn sync_once(
@@ -1234,7 +1234,7 @@ fn sync_once(
                 ReadError::Schema(_) => ("disabled", false),
                 ReadError::Busy(_) | ReadError::Io(_) => ("error", true),
             };
-            tracing::warn!(error = %message, "Game Lobby sync failed");
+            tracing::warn!(error = %message, "GameLobbies sync failed");
             update(shared, |s| {
                 s.last_error = Some(message.clone());
                 if matches!(e, ReadError::Schema(_)) {
@@ -1247,7 +1247,7 @@ fn sync_once(
             let msg = message.clone();
             let _ = writer.exec(move |conn| {
                 if let Err(e) = record_failure(conn, status, &msg, now) {
-                    tracing::error!(error = %e, "could not record the Game Lobby sync state");
+                    tracing::error!(error = %e, "could not record the GameLobbies sync state");
                 }
             });
             return if retry { Attempt::Retry } else { Attempt::Done };
@@ -1282,7 +1282,7 @@ fn sync_once(
                 guarded = outcome.guarded.is_some(),
                 read_ms,
                 total_ms = started.elapsed().as_millis() as u64,
-                "Game Lobby sync finished"
+                "GameLobbies sync finished"
             );
             update(shared, |s| {
                 s.schema_ok = Some(true);
@@ -1295,7 +1295,7 @@ fn sync_once(
             Attempt::Done
         }
         Ok(Err(e)) => {
-            tracing::error!(error = %e, "could not apply the Game Lobby sync");
+            tracing::error!(error = %e, "could not apply the GameLobbies sync");
             update(shared, |s| {
                 s.last_error = Some("the sync could not be saved; see the engine log".into());
             });
@@ -1316,7 +1316,7 @@ fn sync_once(
 
 // ---------------------------------------------------------------- folder watch
 
-/// Overlapped `ReadDirectoryChangesW` on Game Lobby's folder (not its
+/// Overlapped `ReadDirectoryChangesW` on GameLobbies' folder (not its
 /// sub-folders): file name, size and last-write changes.
 struct DirWatch {
     dir: HANDLE,

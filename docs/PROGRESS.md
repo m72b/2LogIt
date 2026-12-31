@@ -112,6 +112,21 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### New design (2026-12-31, 1.11.0)
+
+Step 1 of 3 of the redesign the owner approved from a preview. Layout and feel follow Loomkeep; no code, logo or artwork was copied (it is AGPL).
+
+* **Menu.** Home, History, Library (Shows and movies, Games, Music), Insights (Calendar, Reports), Import and Settings. The card at the bottom says whether 2LogIt records, what is playing, and pauses. Categories and Devices are tabs of Settings; Media by day and Totals are tabs of Reports.
+* **Pages.** Home starts with the last shows watched. Walls of covers replace the media and games tables, and every show, movie, artist, song and game has its own page (seasons and episodes, sessions, merge). The month calendar shows covers per day.
+* **Covers.** `covers.js` loads only what is on screen, three at a time. The new choice starts off and Home asks once; the old one was given for less and is not carried over. `find_artwork` now also finds titles without a year: shows and movies in Cinemeta, games by exact name on Steam (upright covers).
+* **Banners and song covers.** Home and the pages of shows and movies use MetaHub's wide banner behind the title, or the blurred cover. Songs are looked up at Deezer before Apple, which allows few requests. A miss is tried again after 20 seconds. Because more is sent to Deezer, the choice is `2logit.covers.online.2` and Home asks once more.
+* **Saved pictures** (`pictures.rs`): covers, banners and program icons are kept in `<data dir>\pictures` under hashed names (300 MB at most, the oldest go first). They show at start without asking online; ones older than 60 days are shown and looked up again behind the scenes. Turning online covers off, or uninstalling, removes them.
+* **Import** is a page of its own (`views/import-page.js`): a card per source with its state. Files are imported there; accounts open their settings.
+* **GameLobbies** is now the name shown everywhere; the ids (`gamelobby`) and the folder it reads stay the same.
+* **Unchanged.** Tracking, database and IPC. The `--heat-*` colours stay, because the picture exports read them.
+* **Checks.** 654 workspace tests passed, 13 ignored; formatting and Clippy clean; hidden browser tests of every page in three window sizes; the Calendar export draws the same pictures as before. Independently reviewed; its findings were fixed and tested, but not reviewed again. Banners, the Import page and saved pictures came after that review. A real poster was looked up, saved, read back and removed.
+* **Not in this step.** Statuses, ratings, books and next episodes (step 2); imports from TV Time, Letterboxd, IMDb, MyAnimeList, Steam, Goodreads and others (step 3). Both wait for the owner. The README has new pictures (Home, a show, Calendar) made from invented data.
+
 ### Signing key set, updates turned on (2026-12-30, 1.10.3-rc.1)
 
 * The owner created the signing key and set up the `release` environment (approval by the owner, only `v*` tags), its two secrets and a ruleset for version tags. The public key is in `tauri.conf.json`, which turns on **Settings > General > Updates**.

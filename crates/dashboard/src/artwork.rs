@@ -7,6 +7,8 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 
+use crate::pictures;
+
 #[derive(PartialEq, Eq)]
 enum ArtworkKey {
     Icon(String),
@@ -66,15 +68,25 @@ pub async fn running_app_icon(exe: String) -> Option<String> {
     if let Some(data) = cached_artwork(&key) {
         return Some(data);
     }
-    tauri::async_runtime::spawn_blocking(move || {
-        let path = running_executable_path(&exe)?;
-        let png = executable_icon(&path)?;
-        let data = format!("data:image/png;base64,{}", STANDARD.encode(png));
-        Some(cache_artwork(key, data))
+    let saved = pictures::load(pictures::Kind::Icon, &[&exe]).await;
+    if let Some(saved) = saved.as_ref().filter(|saved| !saved.old) {
+        return Some(cache_artwork(key, saved.data.clone()));
+    }
+    let program = exe.clone();
+    let found = tauri::async_runtime::spawn_blocking(move || {
+        let png = executable_icon(&running_executable_path(&program)?)?;
+        Some(format!("data:image/png;base64,{}", STANDARD.encode(png)))
     })
     .await
     .ok()
-    .flatten()
+    .flatten();
+    if let Some(data) = &found {
+        pictures::save(pictures::Kind::Icon, &[&exe], data, 0).await;
+    }
+    // A program that is not running keeps the icon it had.
+    found
+        .or(saved.map(|saved| saved.data))
+        .map(|data| cache_artwork(key, data))
 }
 
 fn running_executable_path(exe: &str) -> Option<std::path::PathBuf> {
@@ -752,6 +764,39 @@ async fn deezer_artist_photo(client: &reqwest::Client, name: &str) -> Option<Opt
     }
 }
 
+/// The album cover of the best matching song: exact titles before others.
+fn deezer_song_image(response: &Value, title: &str, artist: &str) -> Option<String> {
+    response["data"]
+        .as_array()?
+        .iter()
+        .filter_map(|song| {
+            let name = song["artist"]["name"].as_str()?;
+            if !artist_matches(name, artist) {
+                return None;
+            }
+            let rank = title_rank(
+                song["title"].as_str()?,
+                title,
+                &credited_names(&[name, artist]),
+            )?;
+            Some((rank, deezer_picture(&song["album"]["cover_big"])?))
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, url)| url)
+}
+
+async fn deezer_song_cover(client: &reqwest::Client, title: &str, artist: &str) -> Option<String> {
+    let quoted = |text: &str| text.replace('"', " ");
+    let query = format!("artist:\"{}\" track:\"{}\"", quoted(artist), quoted(title));
+    let response = artwork_json(
+        client
+            .get("https://api.deezer.com/search/track")
+            .query(&[("q", query.as_str()), ("limit", "10")]),
+    )
+    .await?;
+    fetch_online_image(client, &deezer_song_image(&response, title, artist)?).await
+}
+
 /// Images offered for one artist: photos first, then album covers.
 const MAX_ARTIST_PHOTOS: usize = 3;
 const MAX_ARTIST_ALBUMS: usize = 8;
@@ -879,7 +924,13 @@ fn cinemeta_id(response: &Value, title: &str, year: Option<&str>) -> Option<Stri
         .map(str::to_owned)
 }
 
-async fn cinemeta_poster(client: &reqwest::Client, kind: &str, name: &str) -> Option<String> {
+/// A film's or show's picture from MetaHub: `poster/small` or `background/medium`.
+async fn cinemeta_picture(
+    client: &reqwest::Client,
+    kind: &str,
+    name: &str,
+    picture: &str,
+) -> Option<String> {
     let (title, year) = match title_and_year(name) {
         Some((title, year)) => (title.trim(), Some(year)),
         None => (name, None),
@@ -893,7 +944,7 @@ async fn cinemeta_poster(client: &reqwest::Client, kind: &str, name: &str) -> Op
     let id = cinemeta_id(&artwork_json(client.get(url)).await?, title, year)?;
     fetch_online_image(
         client,
-        &format!("https://images.metahub.space/poster/small/{id}/img"),
+        &format!("https://images.metahub.space/{picture}/{id}/img"),
     )
     .await
 }
@@ -1089,18 +1140,38 @@ async fn wikidata_artwork(
     None
 }
 
+/// Online covers were turned off: drop the pictures that came from there.
+#[tauri::command]
+pub async fn forget_pictures() {
+    if let Ok(mut cache) = ARTWORK_CACHE.lock() {
+        cache.retain(|(key, _)| matches!(key, ArtworkKey::Icon(_)));
+    }
+    pictures::forget_online().await;
+}
+
+/// A cover: from memory, then from this PC, then online. `saved_only` stops
+/// before the last step.
 #[tauri::command]
 pub async fn find_artwork(
     kind: String,
     name: String,
     artist: Option<String>,
     steam_id: Option<String>,
+    saved_only: Option<bool>,
 ) -> Option<String> {
     let name = name.trim();
     if !valid_artwork_name(name)
         || !matches!(
             kind.as_str(),
-            "music" | "game" | "movie" | "show" | "app" | "website" | "artist"
+            "music"
+                | "game"
+                | "movie"
+                | "show"
+                | "movie_banner"
+                | "show_banner"
+                | "app"
+                | "website"
+                | "artist"
         )
     {
         return None;
@@ -1119,26 +1190,73 @@ pub async fn find_artwork(
     if let Some(data) = cached_artwork(&key) {
         return Some(data);
     }
+    let file = [
+        kind.as_str(),
+        name,
+        artist.unwrap_or_default(),
+        steam_id.unwrap_or_default(),
+    ];
+    if let Some(saved) = pictures::load(pictures::Kind::Online, &file).await {
+        if saved.old {
+            let file = file.map(str::to_owned);
+            tauri::async_runtime::spawn(async move {
+                // One at a time: nobody is waiting for these.
+                static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+                let _one = ONE.lock().await;
+                fetch_artwork([&file[0], &file[1], &file[2], &file[3]]).await;
+            });
+        }
+        return Some(cache_artwork(key, saved.data));
+    }
+    if saved_only == Some(true) {
+        return None;
+    }
+    Some(cache_artwork(key, fetch_artwork(file).await?))
+}
+
+/// Look a cover up online and keep it on this PC. An empty artist or Steam id
+/// means there is none.
+async fn fetch_artwork(file: [&str; 4]) -> Option<String> {
+    let [kind, name, artist, steam_id] = file;
+    let artist = Some(artist).filter(|value| !value.is_empty());
+    let steam_id = Some(steam_id).filter(|value| !value.is_empty());
+    let since = pictures::forgotten();
     let client = artwork_client()?;
     let deadline = Instant::now() + Duration::from_secs(10);
     let data = tokio::time::timeout(Duration::from_secs(10), async {
-        match kind.as_str() {
+        match kind {
+            "movie_banner" => cinemeta_picture(client, "movie", name, "background/medium").await,
+            "show_banner" => cinemeta_picture(client, "show", name, "background/medium").await,
             "music" => {
+                if let Some(data) = deezer_song_cover(client, name, artist?).await {
+                    return Some(data);
+                }
                 let url =
                     apple_artwork(client, "song", name, Some(artist?), None, deadline).await?;
                 fetch_online_image(client, &url).await
             }
-            "game" if steam_id.is_some() => {
-                fetch_online_image(client, &steam_header_url(steam_id?)).await
-            }
+            "game" if steam_id.is_some() => steam_cover(client, steam_id?).await,
             "game" | "movie" | "show" => {
+                // Most recorded names have no year, so the catalogues that
+                // find a title by its exact name come first.
+                if kind == "game" {
+                    if let Some(id) = steam_game_id(client, name).await
+                        && let Some(data) = steam_cover(client, &id).await
+                    {
+                        return Some(data);
+                    }
+                } else if let Some(data) =
+                    cinemeta_picture(client, kind, name, "poster/small").await
+                {
+                    return Some(data);
+                }
                 let (title, year) = title_and_year(name)?;
-                if let Some(url) = wikidata_artwork(client, &kind, title, Some(year)).await
+                if let Some(url) = wikidata_artwork(client, kind, title, Some(year)).await
                     && let Some(data) = fetch_online_image(client, &url).await
                 {
                     return Some(data);
                 }
-                let entity = match kind.as_str() {
+                let entity = match kind {
                     "movie" => "movie",
                     "show" => "tvSeason",
                     _ => return None,
@@ -1162,7 +1280,7 @@ pub async fn find_artwork(
                 {
                     return Some(data);
                 }
-                let url = wikidata_artwork(client, &kind, name, None).await?;
+                let url = wikidata_artwork(client, kind, name, None).await?;
                 fetch_online_image(client, &url).await
             }
             _ => None,
@@ -1170,7 +1288,8 @@ pub async fn find_artwork(
     })
     .await
     .ok()??;
-    Some(cache_artwork(key, data))
+    pictures::save(pictures::Kind::Online, &file, &data, since).await;
+    Some(data)
 }
 
 fn valid_artwork_name(name: &str) -> bool {
@@ -1450,7 +1569,8 @@ async fn fetch_online_image(client: &reqwest::Client, url: &str) -> Option<Strin
     export_image_data(client, url.as_str()).await
 }
 
-async fn steam_game_cover(client: &reqwest::Client, query: &str) -> Option<String> {
+/// The Steam id of the only game with exactly this name.
+async fn steam_game_id(client: &reqwest::Client, query: &str) -> Option<String> {
     let response = artwork_json(
         client
             .get("https://store.steampowered.com/api/storesearch/")
@@ -1463,10 +1583,18 @@ async fn steam_game_cover(client: &reqwest::Client, query: &str) -> Option<Strin
             .is_some_and(|name| same_artwork_name(name, query))
     });
     let id = items.next()?["id"].as_u64()?;
-    items
-        .next()
-        .is_none()
-        .then(|| steam_header_url(&id.to_string()))
+    items.next().is_none().then(|| id.to_string())
+}
+
+/// Steam's upright cover, or the wide header of games without one.
+async fn steam_cover(client: &reqwest::Client, id: &str) -> Option<String> {
+    let upright = format!(
+        "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{id}/library_600x900.jpg"
+    );
+    if let Some(data) = fetch_online_image(client, &upright).await {
+        return Some(data);
+    }
+    fetch_online_image(client, &steam_header_url(id)).await
 }
 
 fn steam_header_url(id: &str) -> String {
@@ -1894,11 +2022,11 @@ pub async fn calendar_highlight_art(kind: String, name: String) -> Option<String
     let client = artwork_client()?;
     tokio::time::timeout(Duration::from_secs(10), async {
         if matches!(kind.as_str(), "movie" | "show") {
-            return cinemeta_poster(client, &kind, name).await;
+            return cinemeta_picture(client, &kind, name, "poster/small").await;
         }
         if kind == "game"
-            && let Some(url) = steam_game_cover(client, name).await
-            && let Some(image) = fetch_online_image(client, &url).await
+            && let Some(id) = steam_game_id(client, name).await
+            && let Some(image) = fetch_online_image(client, &steam_header_url(&id)).await
         {
             return Some(image);
         }
@@ -1930,16 +2058,7 @@ async fn artwork_response_bytes(mut response: reqwest::Response) -> Option<Vec<u
 
 async fn export_image_data(client: &reqwest::Client, url: &str) -> Option<String> {
     let bytes = artwork_response_bytes(client.get(url).send().await.ok()?).await?;
-    let mime = if bytes.starts_with(b"\xff\xd8\xff") {
-        "image/jpeg"
-    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "image/png"
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        "image/webp"
-    } else {
-        return None;
-    };
-    Some(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+    pictures::data_uri(&bytes)
 }
 
 #[cfg(test)]
@@ -1989,6 +2108,29 @@ mod artwork_tests {
         assert_eq!(id("The Office", Some("1999")), None);
         assert_eq!(id("Office", None), None);
         assert_eq!(id("Bad", None), None);
+    }
+
+    #[test]
+    fn deezer_song_cover_needs_the_right_artist_and_title() {
+        let url = |id: &str| format!("https://cdn-images.dzcdn.net/images/cover/{id}/500x500.jpg");
+        let song = |title: &str, artist: &str, cover: String| serde_json::json!({ "title": title, "artist": { "name": artist }, "album": { "cover_big": cover } });
+        let response = serde_json::json!({ "data": [
+            song("505", "Another Band", url("other")),
+            song("505 (Remastered)", "Arctic Monkeys", url("remaster")),
+            song("505", "Arctic Monkeys", url("exact")),
+            song("Elsewhere", "Arctic Monkeys", "https://example.com/a.jpg".into()),
+        ]});
+        let find = |title: &str, artist: &str| deezer_song_image(&response, title, artist);
+        assert_eq!(find("505", "Arctic Monkeys"), Some(url("exact")));
+        for (title, artist) in [
+            ("506", "Arctic Monkeys"),
+            ("505", "Nobody"),
+            ("Elsewhere", "Arctic Monkeys"),
+        ] {
+            assert_eq!(find(title, artist), None, "{title} / {artist}");
+        }
+        let limit = serde_json::json!({ "error": { "code": 4 } });
+        assert_eq!(deezer_song_image(&limit, "505", "Arctic Monkeys"), None);
     }
 
     #[test]
@@ -2203,6 +2345,30 @@ mod artwork_tests {
 mod cover_lookup_tests {
     use super::*;
     use serde_json::json;
+
+    /// Goes online. Run manually with `TWOLOGIT_HOME` pointing at a temp dir
+    /// that has a `data` folder.
+    #[test]
+    #[ignore]
+    fn a_found_cover_is_kept_on_this_pc_until_it_is_forgotten() {
+        assert!(std::env::var_os("TWOLOGIT_HOME").is_some());
+        let find = |saved_only: bool| {
+            tauri::async_runtime::block_on(find_artwork(
+                "movie".into(),
+                "Dune (2021)".into(),
+                None,
+                None,
+                Some(saved_only),
+            ))
+        };
+        tauri::async_runtime::block_on(forget_pictures());
+        assert_eq!(find(true), None);
+        let found = find(false).expect("a poster");
+        ARTWORK_CACHE.lock().unwrap().clear(); // as after a restart
+        assert_eq!(find(true), Some(found));
+        tauri::async_runtime::block_on(forget_pictures());
+        assert_eq!(find(true), None);
+    }
 
     fn rank(candidate: &str, wanted: &str) -> Option<u8> {
         title_rank(candidate, wanted, &[])
@@ -2549,8 +2715,13 @@ mod cover_lookup_tests {
 
     #[test]
     fn unknown_kinds_are_rejected_before_any_cache_lookup() {
-        let result =
-            tauri::async_runtime::block_on(find_artwork("bogus".into(), "Name".into(), None, None));
+        let result = tauri::async_runtime::block_on(find_artwork(
+            "bogus".into(),
+            "Name".into(),
+            None,
+            None,
+            None,
+        ));
         assert_eq!(result, None);
     }
 }

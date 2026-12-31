@@ -19,7 +19,7 @@
 //!   games [limit] [search]  per-game summary
 //!   games-daily [days] [game subject id]   one row per game per local day
 //!   games-settings | set-game-source engine|gamelobby
-//!   gl-status | gl-sync | gl-accept        Game Lobby import
+//!   gl-status | gl-sync | gl-accept        GameLobbies import
 //!   media-status | media-settings          media tracking
 //!   set-media controls|players|mpc-web on|off | set-media-port <port>
 //!   media-daily [days] [show|movie|video|music ...]   one row per group per day

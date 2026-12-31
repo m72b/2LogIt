@@ -142,10 +142,22 @@ export function groupedActivity(spans, from, to, { separateAlbums = false } = {}
     group.intervals.push([start, end]);
   }
   for (const group of groups.values()) {
+    group.plays = playCount(group.intervals);
     group.intervals = mergeIntervals(group.intervals).reverse();
     group.duration = group.intervals.reduce((total, [start, end]) => total + end - start, 0);
   }
   return [...groups.values()].sort((a, b) => b.intervals[0][1] - a.intervals[0][1]);
+}
+
+/** How often something was played: back to back counts twice, one play seen by two sources once. */
+function playCount(intervals) {
+  let plays = 0;
+  let end = -Infinity;
+  for (const interval of [...intervals].sort((a, b) => a[0] - b[0])) {
+    if (interval[0] >= end) plays += 1;
+    end = Math.max(end, interval[1]);
+  }
+  return plays;
 }
 
 export function mergeIntervals(intervals) {

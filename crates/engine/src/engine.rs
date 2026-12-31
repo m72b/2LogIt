@@ -64,7 +64,7 @@ pub struct EngineSettings {
     pub tracking: TrackingConfig,
     /// `[games]` from `config.toml`.
     pub games: GamesConfig,
-    /// Which Game Lobby database the `gamelobby` import reads.
+    /// Which GameLobbies database the `gamelobby` import reads.
     pub gamelobby_db: GameLobbyDb,
     /// Show "new game detected" toasts (registers the per-user toast
     /// identity and the `2logit:` URI on the first one).
@@ -86,7 +86,7 @@ pub struct EngineSettings {
     pub import_limits: ImportLimits,
 }
 
-/// The Game Lobby database of the import.
+/// The GameLobbies database of the import.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GameLobbyDb {
     /// `%APPDATA%\app.gamelobby.desktop\library.sqlite`.
@@ -116,7 +116,7 @@ impl Default for EngineSettings {
 }
 
 impl EngineSettings {
-    /// No providers, no Game Lobby import, no toasts, no media (for
+    /// No providers, no GameLobbies import, no toasts, no media (for
     /// tests); default tracking settings.
     pub fn without_tracking() -> Self {
         Self {
@@ -948,7 +948,7 @@ impl SystemEvents {
 pub struct Engine {
     server: IpcServer,
     providers: ProviderRegistry,
-    /// The Game Lobby importer (stopped after the providers).
+    /// The GameLobbies importer (stopped after the providers).
     gamelobby: Option<GlImporter>,
     /// Media servers (stopped first: they feed the media provider).
     servers: Option<Servers>,
@@ -1426,7 +1426,7 @@ fn load_apps_init(
     Ok(init)
 }
 
-/// Start the Game Lobby importer (its thread blocks while the import is off).
+/// Start the GameLobbies importer (its thread blocks while the import is off).
 /// A failure is logged; the engine runs without the import.
 fn start_gamelobby(
     db: &GameLobbyDb,
@@ -1443,7 +1443,7 @@ fn start_gamelobby(
     let initial = writer
         .exec_blocking(|conn| store::load_sync_state(conn, gamelobby::SOURCE_ID))
         .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "could not read the Game Lobby sync state");
+            tracing::warn!(error = %e, "could not read the GameLobbies sync state");
             None
         });
     let config = GlConfig {
@@ -1460,7 +1460,7 @@ fn start_gamelobby(
     match GlImporter::start(config) {
         Ok(importer) => Some(importer),
         Err(e) => {
-            tracing::error!(error = %e, "could not start the Game Lobby importer");
+            tracing::error!(error = %e, "could not start the GameLobbies importer");
             None
         }
     }

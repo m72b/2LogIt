@@ -87,6 +87,7 @@
     "allow-music-service-sync-now",
     "allow-music-service-status",
     "allow-find-artwork",
+    "allow-forget-pictures",
     "allow-calendar-album-cover",
       "allow-calendar-musicbrainz-releases",
     "allow-calendar-highlight-art",

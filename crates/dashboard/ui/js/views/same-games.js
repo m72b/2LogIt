@@ -1,5 +1,5 @@
 // "The same game?": games of the list whose names match, for example one
-// 2LogIt found itself and one imported from Game Lobby. Only names already
+// 2LogIt found itself and one imported from GameLobbies. Only names already
 // on the page are compared; nothing is merged without a click.
 import { api, describeError } from "../api.js";
 import { el } from "../dom.js";
@@ -48,7 +48,7 @@ export function sameNamePairs(games, skip = dismissed()) {
     others.filter((other) => !skip.has(pairKey(first, other))).map((other) => [first, other]));
 }
 
-const SOURCES = { gamelobby: "Game Lobby", "windows.apps": "2LogIt" };
+const SOURCES = { gamelobby: "GameLobbies", "windows.apps": "2LogIt" };
 const describe = (game) =>
   el("span", {}, el("strong", { dir: "auto" }, game.name),
     ` ${formatDuration(game.total_ms)}, from ${game.sources.map((s) => SOURCES[s] || s).join(" and ")}`);

@@ -18,6 +18,22 @@ export function formatDuration(ms) {
   return `${h}:${pad(m)}:${pad(total % 60)}`;
 }
 
+/** Milliseconds -> "5h 45m", "47m", "<1m". */
+export function formatHours(ms) {
+  const minutes = Math.floor(Math.max(0, ms) / 60000);
+  if (!minutes) return ms > 0 ? "<1m" : "0m";
+  const h = Math.floor(minutes / 60);
+  return h ? `${h}h${minutes % 60 ? ` ${pad(minutes % 60)}m` : ""}` : `${minutes}m`;
+}
+
+/** "Today", "Yesterday", or the date. */
+export function dayText(ms) {
+  if (ms >= startOfTodayMs() && ms < startOfTodayMs(1)) return "Today";
+  if (ms >= startOfTodayMs(-1) && ms < startOfTodayMs()) return "Yesterday";
+  const date = new Date(ms);
+  return date.toLocaleDateString(undefined, { day: "numeric", month: "long", ...(date.getFullYear() === new Date().getFullYear() ? {} : { year: "numeric" }) });
+}
+
 export function formatBytes(n) {
   if (n < 1024) return `${n} B`;
   const units = ["KiB", "MiB", "GiB"];

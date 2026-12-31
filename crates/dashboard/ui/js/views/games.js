@@ -1,8 +1,10 @@
 import { api, describeError } from "../api.js";
+import { backdropOf, cover } from "../covers.js";
 import { badge, el, emptyState, labeled, pager, select, table } from "../dom.js";
-import { dateInputToMs, formatDuration, formatTime, startOfTodayMs } from "../format.js";
+import { dateInputToMs, dayText, formatDuration, formatHours, formatTime, startOfTodayMs } from "../format.js";
+import { icon } from "../icons.js";
 import { setGamesBadge } from "../nav-badge.js";
-import { mountView } from "../view.js";
+import { focusTitle, mountView } from "../view.js";
 import { mergeSection } from "./merge.js";
 import { sameGamesPanel } from "./same-games.js";
 
@@ -13,7 +15,7 @@ const state = { search: "", offset: 0, range: "7d", from: "", to: "", game: "", 
 // One-shot message shown after an answer (the view reloads after each one).
 let pendingNotice = null;
 
-const SOURCE_NAMES = { "windows.apps": "2LogIt", gamelobby: "Game Lobby" };
+const SOURCE_NAMES = { "windows.apps": "2LogIt", gamelobby: "GameLobbies" };
 const SIGNALS = {
   fullscreen: ["Full screen", "It ran in exclusive full screen while in front."],
   game_folder: ["Game folder", "Its program file lives in a typical game library folder (Steam, Epic, ...)."],
@@ -38,20 +40,23 @@ function resolveRange() {
   return { from, to };
 }
 
-export function games(container) {
+/** All games, or the page of one ({subject_id | id, name}). */
+export function games(container, target) {
+  state.game = target ? String(target.id) : "";
+  state.gameName = target ? target.name : "";
   const search = el("input", { type: "search", placeholder: "Search games", value: state.search, maxLength: 100 });
+  search.setAttribute("aria-label", "Search games");
   const range = select(
     [["today", "Today"], ["7d", "Last 7 days"], ["30d", "Last 30 days"], ["custom", "Custom"]],
     state.range,
   );
+  range.setAttribute("aria-label", "Days");
   const from = el("input", { type: "date", value: state.from });
   const to = el("input", { type: "date", value: state.to });
   const custom = el("span", { class: "inline" }, labeled("From", from), labeled("To", to));
   custom.hidden = state.range !== "custom";
-  const gameFilter = select([["", "All games"]], "");
 
   let view;
-  let scrollToDaily = false;
   const applySearch = () => {
     state.search = search.value.trim();
     state.offset = 0;
@@ -65,27 +70,18 @@ export function games(container) {
     state.range = range.value;
     state.from = from.value;
     state.to = to.value;
-    state.game = gameFilter.value;
-    state.gameName = state.game ? gameFilter.selectedOptions[0].textContent : "";
     custom.hidden = state.range !== "custom";
     view.reload();
   };
-  for (const c of [range, from, to, gameFilter]) c.addEventListener("change", applyDaily);
+  for (const c of [range, from, to]) c.addEventListener("change", applyDaily);
 
-  const showDays = (game) => {
-    state.game = String(game.subject_id);
-    state.gameName = game.name;
-    scrollToDaily = true;
+  const openGame = (game) => {
+    state.game = game ? String(game.subject_id) : "";
+    state.gameName = game ? game.name : "";
+    window.scrollTo(0, 0);
     view.reload();
+    focusTitle(container);
   };
-
-  function fillGameFilter(all) {
-    const options = [["", "All games"], ...all.map((g) => [String(g.subject_id), g.name])];
-    // A game picked from a later page of a long list is still offered.
-    if (state.game && !options.some(([v]) => v === state.game)) options.push([state.game, state.gameName || `Game #${state.game}`]);
-    gameFilter.replaceChildren(...options.map(([v, text]) => el("option", { value: v }, text)));
-    gameFilter.value = state.game;
-  }
 
   // ---- needs your answer ----
 
@@ -241,49 +237,39 @@ export function games(container) {
           ? emptyState("No games match", "Change the search or go back a page.")
           : emptyState(
               "No games yet",
-              "Games appear here once 2LogIt (or Game Lobby, see Settings) has recorded play. You can also mark an application as a game in Subjects.",
+              "Games appear here once 2LogIt (or GameLobbies, see Settings) has recorded play. You can also mark an application as a game in Subjects.",
             ),
       );
     } else {
       parts.push(
-        table(
-          [
-            {
-              label: "Game",
-              render: (g) => el("span", {}, g.name, g.playing_now ? [" ", badge("playing now", "ok")] : null),
-            },
-            { label: "Total play", class: "num", render: (g) => formatDuration(g.total_ms) },
-            { label: "Active play", class: "num", render: (g) => (g.active_ms > 0 ? formatDuration(g.active_ms) : "–") },
-            { label: "Sessions", class: "num", render: (g) => g.session_count },
-            { label: "Last played", class: "nowrap", render: (g) => (g.last_played_utc_ms === null ? "" : formatTime(g.last_played_utc_ms)) },
-            { label: "Sources", render: (g) => sourceBadges(g.sources) },
-          ],
-          page.items,
-          { onRowClick: showDays },
-        ),
-        el(
-          "p",
-          { class: "muted" },
-          "Click a game to list its days. Total play counts every session once, even if two sources saw it. " +
-            "Active play is time the game was the foreground window; it is only known for games 2LogIt detected itself.",
-        ),
+        el("div", { class: "wall" }, page.items.map((g) => el("button", { type: "button", class: "card", onclick: () => openGame(g) },
+          cover({ kind: "game", name: g.name, id: g.subject_id }, { title: true }),
+          el("strong", { dir: "auto", title: g.name }, g.name),
+          el("small", { class: "muted" }, g.playing_now ? "Playing now" : [formatHours(g.total_ms), g.last_played_utc_ms === null ? "" : dayText(g.last_played_utc_ms)].filter(Boolean).join(", "))))),
       );
     }
-    parts.push(pager({ offset: page.offset, limit: PAGE, total: page.total, onChange: go }));
+    if (page.total > PAGE || state.offset) parts.push(pager({ offset: page.offset, limit: PAGE, total: page.total, onChange: go }));
     return parts;
   }
 
+  /** The top of one game's page: cover, figures and where they come from. */
+  function gameHero(game) {
+    const item = { kind: "game", name: game.name, id: game.subject_id };
+    const picture = cover(item, { title: true });
+    const backdrop = backdropOf(item, picture);
+    const fact = (label, value) => el("div", {}, el("dt", {}, label), el("dd", {}, value));
+    return [backdrop, el("section", { class: "title-hero" }, picture, el("div", {},
+      el("span", { class: "badges" }, badge("Game", "info"), game.playing_now ? badge("Playing now", "ok") : null, ...game.sources.map((s) => badge(SOURCE_NAMES[s] || s))),
+      el("p", { class: "title-name", dir: "auto", "aria-hidden": "true" }, game.name),
+      el("dl", { class: "hero-stats", title: "Total play counts every session once, even if two sources saw it. Active play is time the game was in front; it is only known for games 2LogIt detected itself." },
+        fact("Total play", formatHours(game.total_ms)), game.active_ms > 0 ? fact("Active play", formatHours(game.active_ms)) : null,
+        fact("Sessions", game.session_count.toLocaleString()), fact("Last played", game.last_played_utc_ms === null ? "–" : dayText(game.last_played_utc_ms)))))];
+  }
+
   async function dailySection() {
-    const head = el("div", { class: "section-head" }, el("h2", {}, "Play by day"));
+    const head = el("div", { class: "section-head" }, el("h2", {}, "Play by day"), el("div", { class: "toolbar" }, range, custom));
     const parts = [head];
     if (state.game) {
-      const all = el("button", { type: "button" }, "Show all games");
-      all.addEventListener("click", () => {
-        state.game = "";
-        state.gameName = "";
-        view.reload();
-      });
-      head.append(el("span", { class: "muted" }, `Only ${state.gameName || `game #${state.game}`}`), all);
       const game = { id: Number(state.game), kind: "game", display_name: state.gameName || `game #${state.game}` };
       parts.push(el("details", { class: "howto" }, el("summary", {}, "Merge with another game"), mergeSection(game, {
         onChanged: (message, kept) => {
@@ -334,9 +320,11 @@ export function games(container) {
     return parts;
   }
 
+  const back = el("button", { type: "button", class: "back-button", hidden: true, onclick: () => openGame(null) }, icon("left"), "Games");
   view = mountView(container, {
     title: "Games",
-    toolbar: [labeled("Search games", search), labeled("Days", range), custom, labeled("Game", gameFilter)],
+    back,
+    toolbar: [search],
     async load(out) {
       const [candidates, page, everyGame] = await Promise.all([
         api.gameCandidates(),
@@ -344,10 +332,24 @@ export function games(container) {
         api.games({ limit: 500, offset: 0 }),
       ]);
       setGamesBadge(candidates.length);
-      fillGameFilter(everyGame.items);
+      if (!back.isConnected) return; // another page was opened meanwhile
+      const wanted = (list) => list.items.find((g) => String(g.subject_id) === state.game);
+      let game = state.game ? wanted(everyGame) : null;
+      // In a very long list the game may be further back.
+      if (state.game && !game) game = wanted(await api.games({ search: Array.from(state.gameName).slice(0, 100).join(""), limit: 500, offset: 0 }));
+      if (!back.isConnected) return;
+      container.querySelector("h1").textContent = game ? game.name : "Games";
+      back.hidden = !game;
+      search.hidden = Boolean(game);
+      container.classList.toggle("is-title", Boolean(game));
+      if (!game) state.game = state.gameName = "";
       if (pendingNotice) {
         out.append(el("p", { class: pendingNotice.kind === "ok" ? "notice ok" : "notice err", role: "status" }, pendingNotice.text));
         pendingNotice = null;
+      }
+      if (game) {
+        out.append(...gameHero(game), el("section", {}, ...(await dailySection())));
+        return;
       }
       if (candidates.length > 0) out.append(candidatesPanel(candidates, everyGame.items, { reload: () => view.reload() }));
       // Only a help: the page works without it.
@@ -358,10 +360,6 @@ export function games(container) {
       if (same) out.append(same);
       const daily = el("section", {}, ...(await dailySection()));
       out.append(...summarySection(page), daily);
-      if (scrollToDaily) {
-        scrollToDaily = false;
-        requestAnimationFrame(() => daily.scrollIntoView({ block: "start" }));
-      }
     },
   });
   function go(offset) {

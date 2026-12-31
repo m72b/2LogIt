@@ -1,5 +1,5 @@
 //! Game tracking through a real engine and the real client: game source
-//! switched live, the Game Lobby import (against a temporary Game Lobby
+//! switched live, the GameLobbies import (against a temporary GameLobbies
 //! database), candidates answered over IPC, the games list and daily rows.
 
 use std::path::Path;

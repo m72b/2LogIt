@@ -17,4 +17,8 @@ export function windowBar() {
   };
   window.addEventListener("resize", () => sync().catch(() => {}));
   sync().catch(() => {});
+  // See-through over the top of a page, solid once the page is scrolled.
+  const scrolled = () => bar.classList.toggle("is-solid", window.scrollY > 4);
+  window.addEventListener("scroll", scrolled, { passive: true });
+  scrolled();
 }

@@ -6,6 +6,7 @@ mod autostart;
 mod browser;
 mod engine_proc;
 mod file_dialog;
+mod pictures;
 mod single_instance;
 mod updates;
 
@@ -245,7 +246,7 @@ async fn gamelobby_sync_now() -> CmdResult<GameLobbyStatus> {
     Ok(client.gamelobby_sync_now().await?)
 }
 
-/// Apply a Game Lobby sync that the mass-change guard held back.
+/// Apply a GameLobbies sync that the mass-change guard held back.
 #[tauri::command]
 async fn gamelobby_accept_changes() -> CmdResult<GameLobbyStatus> {
     let mut client = Client::connect_current_user().await?;
@@ -973,6 +974,7 @@ fn main() {
         .manage(updates::Updates::default())
         .invoke_handler(tauri::generate_handler![
             artwork::find_artwork,
+            artwork::forget_pictures,
             artwork::calendar_album_cover,
             artwork::calendar_musicbrainz_releases,
             artwork::calendar_highlight_art,
