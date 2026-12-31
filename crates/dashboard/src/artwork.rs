@@ -1559,6 +1559,7 @@ fn approved_image_url(url: &str) -> Option<reqwest::Url> {
             | "thumb.wikimedia.org"
             | "shared.akamai.steamstatic.com"
             | "images.metahub.space"
+            | "live.metahub.space"
     ) || host.starts_with("is") && host.ends_with(".mzstatic.com")
         || host.ends_with(".dzcdn.net"))
     .then_some(url)
@@ -1566,7 +1567,18 @@ fn approved_image_url(url: &str) -> Option<reqwest::Url> {
 
 async fn fetch_online_image(client: &reqwest::Client, url: &str) -> Option<String> {
     let url = approved_image_url(url)?;
-    export_image_data(client, url.as_str()).await
+    let mut response = client.get(url.clone()).send().await.ok()?;
+    // The client follows no redirects. MetaHub sends some pictures on to its
+    // second server: one step, and only to an approved address.
+    if response.status().is_redirection() {
+        let next = redirect_target(&url, response.headers().get("location")?.to_str().ok()?)?;
+        response = client.get(next).send().await.ok()?;
+    }
+    pictures::data_uri(&artwork_response_bytes(response).await?)
+}
+
+fn redirect_target(from: &reqwest::Url, location: &str) -> Option<reqwest::Url> {
+    approved_image_url(from.join(location).ok()?.as_str())
 }
 
 /// The Steam id of the only game with exactly this name.
@@ -2345,6 +2357,38 @@ mod artwork_tests {
 mod cover_lookup_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_picture_may_only_be_passed_on_to_an_approved_address() {
+        let from =
+            reqwest::Url::parse("https://images.metahub.space/poster/small/tt1/img").unwrap();
+        let to = |location: &str| redirect_target(&from, location).map(String::from);
+        let live = "https://live.metahub.space/poster/small/tt1/img";
+        assert_eq!(to(live).as_deref(), Some(live));
+        for bad in [
+            "http://live.metahub.space/a",
+            "https://live.metahub.space.example.com/a",
+            "https://example.com/a",
+            "https://127.0.0.1/a",
+            "https://live.metahub.space:8443/a",
+            "https://user@live.metahub.space/a",
+            "file:///C:/a",
+            "//example.com/a",
+        ] {
+            assert_eq!(to(bad), None, "{bad}");
+        }
+    }
+
+    /// Goes online: MetaHub passes this poster on to its second server.
+    #[test]
+    #[ignore]
+    fn a_poster_behind_a_redirect_is_found() {
+        let client = artwork_client().unwrap();
+        for name in ["A Minecraft Movie (2025)", "A Minecraft Movie"] {
+            let picture = cinemeta_picture(client, "movie", name, "poster/small");
+            assert!(tauri::async_runtime::block_on(picture).is_some(), "{name}");
+        }
+    }
 
     /// Goes online. Run manually with `TWOLOGIT_HOME` pointing at a temp dir
     /// that has a `data` folder.

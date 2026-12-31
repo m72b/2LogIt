@@ -266,7 +266,7 @@ export function titlePage(container, target) {
     if (row.last_played_utc_ms !== null && row.total_ms > 0) {
       const to = Math.max(row.last_played_utc_ms, Date.now()) + 1;
       const since = Math.max(0, row.last_played_utc_ms - (MAX_DAYS - 1) * DAY_MS);
-      const load = () => el("div", {}, sessionsList({ subject_id: row.subject_id, service: null, from_ms: since, to_ms: Math.min(to, row.last_played_utc_ms + DAY_MS) }, "No sessions with a watch time.", true),
+      const load = () => el("div", {}, sessionsList({ subject_id: row.subject_id, service: null, from_ms: since, to_ms: Math.min(to, row.last_played_utc_ms + DAY_MS) }, "No sessions with a watch time.", true, GROUPS.has(row.subject_kind)),
         row.first_played_utc_ms < since ? el("p", { class: "muted" }, `Sessions before ${dayText(since)} are counted, but not listed here. History has them.`) : null);
       if (GROUPS.has(row.subject_kind)) {
         const details = el("details", { class: "howto" }, el("summary", {}, "Sessions"));

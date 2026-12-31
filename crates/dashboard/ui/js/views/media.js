@@ -91,7 +91,7 @@ function sessionTitle(s) {
     if (s.chapter && s.chapter !== s.item_name) parts.push(" ", el("span", { class: "muted" }, `· ${s.chapter}`));
   } else {
     parts.push(s.item_name);
-    if (s.year) parts.push(" ", el("span", { class: "muted" }, `(${s.year})`));
+    if (s.year && !s.item_name.includes(`(${s.year})`)) parts.push(" ", el("span", { class: "muted" }, `(${s.year})`));
   }
   return el("span", {}, parts);
 }
@@ -214,9 +214,9 @@ function nowPlayingCard(first) {
   return card;
 }
 
-/** Sessions of `query` (media_sessions without paging), newest first, with "Show more"; `withDay` adds the date. */
-export function sessionsList(query, emptyText, withDay = false) {
-  const columns = withDay ? [{ label: "Day", class: "nowrap", render: (s) => dayText(s.start_utc_ms) }, ...SESSION_COLUMNS] : SESSION_COLUMNS;
+/** Sessions of `query` (media_sessions without paging), newest first, with "Show more"; `withDay` adds the date, `withTitle` says what was played. */
+export function sessionsList(query, emptyText, withDay = false, withTitle = true) {
+  const columns = [...(withDay ? [{ label: "Day", class: "nowrap", render: (s) => dayText(s.start_utc_ms) }] : []), ...SESSION_COLUMNS.slice(withTitle ? 0 : 1)];
   const holder = el("div", {}, el("p", { class: "muted" }, "Loading sessions…"));
   let offset = 0;
   let shown = [];

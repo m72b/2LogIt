@@ -140,7 +140,7 @@ function Get-WindowNames {
   $window = [Windows.Automation.AutomationElement]::FromHandle((Get-Dashboard).MainWindowHandle)
   @($window.FindAll('Descendants', [Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name } | Where-Object { $_ })
 }
-$loaded = Wait-Until { $names = Get-WindowNames; ($names -contains 'Overview') -and ($names -contains 'Settings') } 40
+$loaded = Wait-Until { $names = Get-WindowNames; ($names -contains 'Home') -and ($names -contains 'Settings') } 40
 Write-Host "in the window: $((Get-WindowNames | Select-Object -Unique -First 40) -join ' | ')"
 Check $loaded 'the page is loaded'
 Start-Sleep -Seconds 4
@@ -167,12 +167,15 @@ Check ((Invoke-Setup $Installer '/S') -eq 0) 'installs again'
 Start-Engine
 
 Write-Host '--- uninstalling'
+$null = New-Item -ItemType Directory -Force "$dir\pictures"
+Set-Content "$dir\pictures\o-test" 'a saved cover'
 Check ((Invoke-Setup "$dir\uninstall.exe" "/S _?=$dir") -eq 0) 'uninstalls a running copy'
 Check (-not (Get-Engine)) 'the engine is stopped'
 Check (-not (Test-Path $engine) -and -not (Test-Path "$dir\2logit-dashboard.exe") -and -not (Test-Path "$dir\LICENSE.txt")) 'the programs are gone'
 Check (-not (Get-Run) -and -not (Test-Path $appKey) -and -not (Test-Path $chromeKey)) 'the registrations are gone'
 Check (Test-Path $edgeKey) "somebody else's registration stays"
 Check (-not (Test-Path "$dir\browser")) 'the browser helper is gone'
+Check (-not (Test-Path "$dir\pictures")) 'the saved pictures are gone'
 Check ((Read-Database 'SELECT id FROM devices LIMIT 1') -eq $device) 'the history stays'
 Check ((Read-Database 'PRAGMA integrity_check') -eq 'ok') 'and is intact'
 

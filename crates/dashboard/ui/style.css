@@ -438,7 +438,10 @@ html:has(.year-review[open]) { overflow: hidden; }
 .merge-section h4 { margin: 0.4rem 0 0; font-size: 0.95rem; }
 
 /* ---- Frame ---- */
-body { overflow-x: clip; }
+body { overflow-x: clip; cursor: default; user-select: none; }
+/* Only what is typed or worth copying can be selected. */
+input, textarea, code, .error-box, .notice.err { user-select: text; }
+img { -webkit-user-drag: none; }
 input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
 .icon { flex: none; width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 nav {
@@ -539,10 +542,10 @@ h1:focus { outline: none; }
 
 /* ---- Home ---- */
 .home { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 32px; align-items: start; }
-.home-main { display: grid; gap: 40px; min-width: 0; }
+.home-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 40px; min-width: 0; }
 .home-heading { display: flex; align-items: center; gap: 10px; min-height: 28px; margin-bottom: 14px; }
 .home-heading h2 { flex: 1; margin: 0; font-size: 19px; }
-.pair .home-heading h2 { font-size: 17px; white-space: nowrap; }
+.pair .home-heading h2 { min-width: 0; overflow: hidden; font-size: 17px; text-overflow: ellipsis; white-space: nowrap; }
 .home-heading > .icon { color: var(--accent); }
 .covers-question { display: grid; gap: 16px; padding: 20px; border-radius: 16px; background: var(--panel); }
 .covers-question h2 { margin: 0 0 6px; font-size: 17px; }
@@ -565,6 +568,7 @@ h1:focus { outline: none; }
 .strip .cover-title { inset: auto 5px 6px; font-size: 11px; }
 .strip .cover .icon { width: 18px; height: 18px; }
 .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 36px; }
+.trio .card strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: break-word; white-space: normal; }
 .trio { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
 .small-list { margin: 0; padding: 0; list-style: none; }
 .small-list li { display: grid; grid-template-columns: 42px minmax(0, 1fr) auto; gap: 14px; align-items: center; min-height: 62px; border-top: 1px solid var(--line); }
@@ -610,9 +614,9 @@ h1:focus { outline: none; }
 .hero-stats { display: flex; flex-wrap: wrap; gap: 12px 36px; margin: 16px 0 0; }
 .hero-stats dd { font: 700 22px var(--display); letter-spacing: -0.02em; }
 .title-columns { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 36px; align-items: start; }
-.title-body { display: grid; gap: 28px; min-width: 0; }
+.title-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 28px; min-width: 0; }
 .title-body h2 { margin-top: 0; }
-.title-more { display: grid; gap: 8px; }
+.title-more { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .panel-card { padding: 20px 24px; border-radius: 20px; background: var(--panel); }
 .panel-card h2 { margin: 0 0 8px; }
 .fact-list { gap: 0; grid-template-columns: auto 1fr; margin: 0; }
@@ -673,8 +677,16 @@ h1:focus { outline: none; }
   .home { grid-template-columns: minmax(0, 1fr) 360px; gap: 40px; }
   .calendar-split { grid-template-columns: minmax(0, 1fr) 360px; }
 }
-@media (max-width: 1240px) { .calendar-split { grid-template-columns: minmax(0, 1fr); } }
-@media (max-width: 1020px) {
+@media (max-width: 1240px) {
+  .calendar-split, .title-columns { grid-template-columns: minmax(0, 1fr); }
+  .title-columns { gap: 28px; }
+  .title-columns > .panel-card { order: -1; }
+  .title-columns .fact-list { grid-template: auto auto / none; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2px 20px; }
+  .title-columns .fact-list dt, .title-columns .fact-list dd { padding: 0; border: 0; text-align: left; }
+}
+/* Two lists side by side only where their headings and names fit. */
+@media (min-width: 1081px) and (max-width: 1240px), (max-width: 900px) { .pair { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 1080px) {
   nav { flex-basis: 204px; }
   .home, .title-columns, .calendar-split { grid-template-columns: minmax(0, 1fr); }
   .side-panel { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 32px; }
@@ -698,6 +710,9 @@ h1:focus { outline: none; }
   .wall { grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 20px 14px; }
 }
 @media (max-width: 560px) {
+  .title-columns .fact-list { grid-template: none / auto 1fr; grid-auto-flow: row; }
+  .title-columns .fact-list dt, .title-columns .fact-list dd { padding: 6px 0; }
+  .title-columns .fact-list dd { text-align: right; }
   .side-panel { grid-template-columns: minmax(0, 1fr); }
   .side-panel section:nth-child(2) { border-top: 1px solid var(--line); }
   .hero { grid-template-columns: 108px minmax(0, 1fr); gap: 16px; }

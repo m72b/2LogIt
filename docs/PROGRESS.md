@@ -112,6 +112,14 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### Small windows, text selection (2026-12-31, 1.11.1)
+
+* **Overlaps.** A wide sessions table stretched its column under the "Your time" card. The columns no longer grow with their content; below 1240 px the card becomes a row above the sessions, and Home stacks below 1080 px. The page tests now look for covered text on every page at nine widths.
+* **Selection.** Text in the app can no longer be selected, except in fields, codes and error messages.
+* **Posters.** MetaHub passes some pictures on to `live.metahub.space`. `fetch_online_image` follows one such step, only to an approved address.
+* The year of a movie is no longer shown twice in the sessions.
+* The installer check on GitHub failed for 1.11.0: it waited for the menu entry "Overview", now "Home". Fixed, and it also checks that uninstalling removes the saved pictures.
+
 ### New design (2026-12-31, 1.11.0)
 
 Step 1 of 3 of the redesign the owner approved from a preview. Layout and feel follow Loomkeep; no code, logo or artwork was copied (it is AGPL).
