@@ -324,6 +324,17 @@ fn answer(
         DataQuery::MediaLibrary(q) => {
             media_queries::list_media(conn, &q, clock.now_ms()).map(Response::MediaLibrary)
         }
+        DataQuery::Books(q) => twologit_storage::books::list_books(conn, &q).map(Response::Books),
+        DataQuery::Book { id } => twologit_storage::books::get_book(conn, id).and_then(|book| {
+            book.map(Response::Book)
+                .ok_or_else(|| StorageError::NotFound(format!("book {id} does not exist")))
+        }),
+        DataQuery::NextEpisodes(q) => twologit_storage::calendar::list_next_episodes(
+            conn,
+            &q,
+            crate::servers::stremio::show_name_key,
+        )
+        .map(Response::NextEpisodes),
         DataQuery::SongCovers(q) => {
             crate::media::covers::answer(conn, &q, covers).map(Response::SongCovers)
         }

@@ -131,6 +131,31 @@ pub fn release_of(item: &MediaItem) -> twologit_core::cover::CoverRelease {
     }
 }
 
+/// The Stremio app (`stremio.exe`, `stremio-shell-ng.exe`, ...).
+pub fn is_stremio(app_key: &str) -> bool {
+    app_key.starts_with("stremio")
+}
+
+/// Two videos have the same title; a year at the end is ignored (only some
+/// sources know it). Never true for music.
+pub fn same_title(a: &MediaItem, b: &MediaItem) -> bool {
+    fn title(item: &MediaItem) -> Option<&str> {
+        let key = item.subject.canonical_key.as_str();
+        let key = match item.subject.kind {
+            SubjectKind::Movie => key.rsplit_once('|').map_or(key, |(title, _)| title),
+            SubjectKind::Video | SubjectKind::TvEpisode => key,
+            _ => return None,
+        };
+        let bare = key
+            .strip_suffix(')')
+            .and_then(|k| k.rsplit_once(" ("))
+            .filter(|(_, year)| year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(key, |(title, _)| title);
+        Some(bare)
+    }
+    title(a).is_some_and(|t| title(b) == Some(t))
+}
+
 fn is_music_app(app_key: &str) -> bool {
     MUSIC_APPS.iter().any(|m| app_key.starts_with(m))
 }
@@ -477,6 +502,8 @@ pub fn classify_session(media: &SessionMedia, app: Option<&str>) -> Option<Media
     };
     let music = match media.reported {
         _ if app.is_some_and(is_music_app) => true,
+        // Only plays videos, but Windows is sometimes told otherwise.
+        _ if app.is_some_and(is_stremio) => false,
         ReportedType::Music if !browser && !local_player => true,
         ReportedType::Video => false,
         // Browsers (and players / apps that do not say): music only with an

@@ -100,6 +100,11 @@ pub struct StremioConfig {
     /// Look titles up through Stremio's Cinemeta service (sends only the
     /// IMDb id). Off until the user turns it on.
     pub cinemeta: bool,
+    /// "Next episodes" (ADR 0012): keep the shows of the user's Stremio
+    /// calendar that Stremio sends to the addon, and ask Cinemeta for their
+    /// episode dates (sends only the IMDb ids). Off until the user turns it
+    /// on; turning it off deletes the kept shows and dates.
+    pub calendar: bool,
 }
 
 impl Default for StremioConfig {
@@ -108,6 +113,7 @@ impl Default for StremioConfig {
             enabled: false,
             port: DEFAULT_STREMIO_PORT,
             cinemeta: false,
+            calendar: false,
         }
     }
 }

@@ -1265,7 +1265,20 @@ fn sync_once(
     };
     let (tx, rx) = mpsc::channel();
     let queued = writer.exec(move |conn| {
-        let _ = tx.send(apply_sync(conn, &request, now));
+        let outcome = apply_sync(conn, &request, now);
+        if outcome.as_ref().is_ok_and(|o| o.guarded.is_none()) {
+            // The game itself must not count as an application too (ADR 0013).
+            match twologit_storage::duplicates::hide_game_applications(
+                conn,
+                now,
+                crate::apps::games::may_ask,
+            ) {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(spans = n, "hid applications that are GameLobbies games"),
+                Err(e) => tracing::warn!(error = %e, "could not look for games recorded twice"),
+            }
+        }
+        let _ = tx.send(outcome);
     });
     if queued.is_err() {
         return Attempt::Done; // the engine is stopping

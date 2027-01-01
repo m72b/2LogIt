@@ -52,17 +52,17 @@ function summary(name, count, duration, item) {
     el("small", { class: "muted" }, count), el("span", { class: "mono" }, formatDuration(duration)));
 }
 
-function sessionDetails({ span, intervals, duration }, label) {
+function sessionDetails({ span, sessions, duration }, label) {
   const list = el("ul", { class: "interval-list" });
   let name = span.effective_subject_name || "Unknown activity";
   if (span.effective_subject_kind === "application") {
     name = applicationNames.get(name) || name.replace(/\.exe$/i, "");
   }
   const details = el("details", {}, summary(label || name,
-    intervals.length === 1 ? "1 session" : intervals.length + " sessions", duration, label ? null : coverOf(span)), list);
+    sessions.length === 1 ? "1 session" : sessions.length + " sessions", duration, label ? null : coverOf(span)), list);
   details.addEventListener("toggle", () => {
     if (!details.open || list.childElementCount) return;
-    for (const [start, end] of intervals) {
+    for (const [start, end] of sessions) {
       const first = formatTime(start);
       const last = formatTime(end);
       list.append(el("li", {}, first + " – " + (first.slice(0, 10) === last.slice(0, 10) ? last.slice(11) : last)));

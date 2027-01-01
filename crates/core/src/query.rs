@@ -756,6 +756,10 @@ pub struct GameQuery {
     /// Case-insensitive substring of the game's name or key.
     #[serde(default)]
     pub search: Option<String>,
+    /// Only games with this status (protocol 16); `total` counts the
+    /// matches.
+    #[serde(default)]
+    pub status: Option<MarkStatus>,
     #[serde(default = "default_limit")]
     pub limit: u32,
     #[serde(default)]
@@ -766,6 +770,7 @@ impl Default for GameQuery {
     fn default() -> Self {
         Self {
             search: None,
+            status: None,
             limit: DEFAULT_PAGE_LIMIT,
             offset: 0,
         }
@@ -798,6 +803,12 @@ pub struct GameSummary {
     pub sources: Vec<String>,
     /// Executable file names linked to this game (lowercase).
     pub executables: Vec<String>,
+    /// The user's status and rating of the game (protocol 16, see
+    /// [`Mark`]).
+    #[serde(default)]
+    pub status: Option<MarkStatus>,
+    #[serde(default)]
+    pub rating: Option<u8>,
 }
 
 /// Parameters of `games_daily`: rows for local days overlapping
@@ -1100,6 +1111,10 @@ pub struct MediaLibraryQuery {
     pub search: Option<String>,
     #[serde(default)]
     pub sort: MediaSort,
+    /// Only movies and shows with this status (protocol 16); `total` counts
+    /// the matches.
+    #[serde(default)]
+    pub status: Option<MarkStatus>,
     #[serde(default = "default_limit")]
     pub limit: u32,
     #[serde(default)]
@@ -1114,6 +1129,7 @@ impl Default for MediaLibraryQuery {
             group_subject_id: None,
             search: None,
             sort: MediaSort::Time,
+            status: None,
             limit: DEFAULT_PAGE_LIMIT,
             offset: 0,
         }
@@ -1153,6 +1169,12 @@ pub struct MediaLibraryRow {
     pub services: Vec<String>,
     /// Entries merged into this one (see `SubjectQuery::merged_into`).
     pub merged_count: u64,
+    /// The user's status and rating (protocol 16, see [`Mark`]): only for
+    /// movies and shows, `None` for every other kind.
+    #[serde(default)]
+    pub status: Option<MarkStatus>,
+    #[serde(default)]
+    pub rating: Option<u8>,
 }
 
 /// `get_media_settings` / `set_media_settings` (`[media]` in
@@ -1551,6 +1573,11 @@ pub struct StremioSettings {
     /// Look titles up on Stremio's Cinemeta service (only the IMDb id is
     /// sent). Without it items are named by their IMDb id.
     pub cinemeta: bool,
+    /// "Next episodes" from the user's Stremio calendar (protocol 16, ADR
+    /// 0012): keep the shows Stremio sends and ask Cinemeta for their
+    /// episode dates. Missing = off.
+    #[serde(default)]
+    pub calendar: bool,
 }
 
 impl StremioSettings {
@@ -1559,6 +1586,7 @@ impl StremioSettings {
             enabled: c.enabled,
             port: c.port,
             cinemeta: c.cinemeta,
+            calendar: c.calendar,
         }
     }
 
@@ -1567,6 +1595,7 @@ impl StremioSettings {
             enabled: self.enabled,
             port: self.port,
             cinemeta: self.cinemeta,
+            calendar: self.calendar,
         }
     }
 }
@@ -1587,6 +1616,19 @@ pub struct StremioStatus {
     pub events_received: u64,
     pub events_rejected: u64,
     pub last_event_utc_ms: Option<UtcMillis>,
+    /// `[stremio] calendar` (protocol 16).
+    #[serde(default)]
+    pub calendar: bool,
+    /// When Stremio last sent the shows of its calendar (kept across
+    /// restarts; `None` while the calendar is off or before the first one).
+    #[serde(default)]
+    pub calendar_received_utc_ms: Option<UtcMillis>,
+    /// Shows of the calendar kept now.
+    #[serde(default)]
+    pub calendar_shows: u64,
+    /// When Stremio last read the manifest since the engine started.
+    #[serde(default)]
+    pub manifest_read_utc_ms: Option<UtcMillis>,
 }
 
 // ---------------------------------------------------------------- file imports (protocol 7)
@@ -1996,9 +2038,472 @@ pub struct MusicServiceTest {
     pub error: Option<String>,
 }
 
+// ---------------------------------------------------------------- statuses, books, next episodes (protocol 16)
+
+/// The user's status of a movie, show, game or book (ADR 0012). Never
+/// guessed: only what the user set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkStatus {
+    Planned,
+    InProgress,
+    Finished,
+    OnHold,
+    Dropped,
+}
+
+impl MarkStatus {
+    pub const ALL: &'static [MarkStatus] = &[
+        MarkStatus::Planned,
+        MarkStatus::InProgress,
+        MarkStatus::Finished,
+        MarkStatus::OnHold,
+        MarkStatus::Dropped,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MarkStatus::Planned => "planned",
+            MarkStatus::InProgress => "in_progress",
+            MarkStatus::Finished => "finished",
+            MarkStatus::OnHold => "on_hold",
+            MarkStatus::Dropped => "dropped",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<MarkStatus> {
+        MarkStatus::ALL.iter().copied().find(|m| m.as_str() == s)
+    }
+}
+
+/// Ratings are 1 to 10 (shown as five stars with halves).
+pub const RATING_RANGE: std::ops::RangeInclusive<u8> = 1..=10;
+
+/// Check an optional rating.
+pub fn check_rating(rating: Option<u8>) -> Result<(), ValidationError> {
+    match rating {
+        Some(r) if !RATING_RANGE.contains(&r) => Err(ValidationError::new(
+            "rating",
+            format!(
+                "must be between {} and {}",
+                RATING_RANGE.start(),
+                RATING_RANGE.end()
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The subject kinds that can have a [`Mark`].
+pub const MARKABLE_KINDS: &[SubjectKind] =
+    &[SubjectKind::Movie, SubjectKind::TvShow, SubjectKind::Game];
+
+/// Answer to `set_mark`: the mark of `subject_id` (the subject the entry
+/// counts under when it is merged, ADR 0011) after the change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mark {
+    pub subject_id: i64,
+    pub status: Option<MarkStatus>,
+    pub rating: Option<u8>,
+    pub updated_utc_ms: UtcMillis,
+}
+
+/// At most this many books are kept.
+pub const MAX_BOOKS: u64 = 20_000;
+/// Longest title and author (characters).
+pub const MAX_BOOK_TEXT: usize = 200;
+/// Largest page count.
+pub const MAX_BOOK_PAGES: u32 = 100_000;
+
+/// A book the user entered (ADR 0012). Books are not subjects and have no
+/// time, so they never count in a total.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Book {
+    pub id: i64,
+    pub title: String,
+    /// May be empty.
+    pub author: String,
+    pub status: Option<MarkStatus>,
+    pub rating: Option<u8>,
+    pub pages: Option<u32>,
+    /// The page the user is on.
+    pub page: Option<u32>,
+    /// `YYYY-MM-DD`.
+    pub started_date: Option<String>,
+    pub finished_date: Option<String>,
+    /// Open Library work (`/works/OL123W`), when the book was found there.
+    pub open_library_key: Option<String>,
+    /// Open Library cover id.
+    pub cover_id: Option<i64>,
+    pub created_utc_ms: UtcMillis,
+    pub updated_utc_ms: UtcMillis,
+}
+
+/// `save_book`'s `book`: what the user entered. See [`BookInput::validated`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookInput {
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub status: Option<MarkStatus>,
+    #[serde(default)]
+    pub rating: Option<u8>,
+    #[serde(default)]
+    pub pages: Option<u32>,
+    #[serde(default)]
+    pub page: Option<u32>,
+    #[serde(default)]
+    pub started_date: Option<String>,
+    #[serde(default)]
+    pub finished_date: Option<String>,
+    #[serde(default)]
+    pub open_library_key: Option<String>,
+    #[serde(default)]
+    pub cover_id: Option<i64>,
+}
+
+/// `YYYY-MM-DD` of a real date (years 1000 to 9999).
+pub fn is_valid_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<u32> {
+        let part = &s[r];
+        part.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| part.parse().ok())
+            .flatten()
+    };
+    let (Some(y), Some(m), Some(d)) = (num(0..4), num(5..7), num(8..10)) else {
+        return false;
+    };
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1000..=9999).contains(&y) && (1..=days).contains(&d)
+}
+
+/// `/works/OL<digits>W`.
+pub fn is_open_library_work(s: &str) -> bool {
+    s.strip_prefix("/works/OL")
+        .and_then(|r| r.strip_suffix('W'))
+        .is_some_and(|digits| {
+            (1..=12).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+impl BookInput {
+    /// The input trimmed and checked: title 1 to 200 characters, author up
+    /// to 200 (may be empty), no control characters, rating 1 to 10, pages
+    /// and page 0 to 100,000 with `page <= pages` when both are known, real
+    /// `YYYY-MM-DD` dates with the finish not before the start, an Open
+    /// Library work key and a positive cover id. Empty optional texts count
+    /// as missing.
+    pub fn validated(&self) -> Result<BookInput, ValidationError> {
+        fn text(what: &'static str, s: &str, min: usize) -> Result<String, ValidationError> {
+            let t = s.trim();
+            let n = t.chars().count();
+            if n < min || n > MAX_BOOK_TEXT {
+                return Err(ValidationError::new(
+                    what,
+                    format!("must be {min} to {MAX_BOOK_TEXT} characters"),
+                ));
+            }
+            if t.chars().any(char::is_control) {
+                return Err(ValidationError::new(
+                    what,
+                    "must not contain control characters",
+                ));
+            }
+            Ok(t.to_owned())
+        }
+        let optional = |s: &Option<String>| {
+            s.as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+        };
+        let title = text("title", &self.title, 1)?;
+        let author = text("author", &self.author, 0)?;
+        check_rating(self.rating)?;
+        for (what, n) in [("pages", self.pages), ("page", self.page)] {
+            if n.is_some_and(|n| n > MAX_BOOK_PAGES) {
+                return Err(ValidationError::new(
+                    what,
+                    format!("must be between 0 and {MAX_BOOK_PAGES}"),
+                ));
+            }
+        }
+        if let (Some(page), Some(pages)) = (self.page, self.pages) {
+            if page > pages {
+                return Err(ValidationError::new("page", "is past the last page"));
+            }
+        }
+        let started = optional(&self.started_date);
+        let finished = optional(&self.finished_date);
+        for (what, d) in [("started_date", &started), ("finished_date", &finished)] {
+            if d.as_deref().is_some_and(|d| !is_valid_date(d)) {
+                return Err(ValidationError::new(what, "must be a date as YYYY-MM-DD"));
+            }
+        }
+        if let (Some(s), Some(f)) = (&started, &finished) {
+            if f < s {
+                return Err(ValidationError::new("finished_date", "is before the start"));
+            }
+        }
+        let key = optional(&self.open_library_key);
+        if key.as_deref().is_some_and(|k| !is_open_library_work(k)) {
+            return Err(ValidationError::new(
+                "open_library_key",
+                "must be an Open Library work such as /works/OL123W",
+            ));
+        }
+        if self.cover_id.is_some_and(|c| c <= 0) {
+            return Err(ValidationError::new(
+                "cover_id",
+                "must be a positive number",
+            ));
+        }
+        Ok(BookInput {
+            title,
+            author,
+            status: self.status,
+            rating: self.rating,
+            pages: self.pages,
+            page: self.page,
+            started_date: started,
+            finished_date: finished,
+            open_library_key: key,
+            cover_id: self.cover_id,
+        })
+    }
+}
+
+/// Order of `list_books`. Ties go by title, then id.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BookSort {
+    /// Most recently changed first.
+    #[default]
+    Updated,
+    /// By title, A to Z.
+    Title,
+    /// By author, A to Z.
+    Author,
+    /// Highest rating first, unrated last.
+    Rating,
+}
+
+/// Parameters of `list_books`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookQuery {
+    #[serde(default)]
+    pub status: Option<MarkStatus>,
+    /// Case-insensitive part of the title or author.
+    #[serde(default)]
+    pub search: Option<String>,
+    #[serde(default)]
+    pub sort: BookSort,
+    #[serde(default = "default_limit")]
+    pub limit: u32,
+    #[serde(default)]
+    pub offset: u64,
+}
+
+impl Default for BookQuery {
+    fn default() -> Self {
+        Self {
+            status: None,
+            search: None,
+            sort: BookSort::Updated,
+            limit: DEFAULT_PAGE_LIMIT,
+            offset: 0,
+        }
+    }
+}
+
+/// Longest range of `list_next_episodes` (days).
+pub const MAX_NEXT_EPISODES_DAYS: i64 = 400;
+
+/// Parameters of `list_next_episodes`: episodes released in
+/// `[from_ms, to_ms)` (at most 400 days), oldest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextEpisodesQuery {
+    pub from_ms: UtcMillis,
+    pub to_ms: UtcMillis,
+    /// Only the first episode of each show in the range, so that shows with
+    /// many episodes do not use up `limit`.
+    #[serde(default)]
+    pub first_per_show: bool,
+    #[serde(default = "default_limit")]
+    pub limit: u32,
+}
+
+/// One episode of a show of the user's Stremio calendar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextEpisode {
+    pub imdb_id: String,
+    /// Cinemeta's name of the show (the IMDb id until it is known).
+    pub show_name: String,
+    /// The recorded show with the same `imdb:` key or the same name, as
+    /// the entry it counts under (ADR 0011); `None` if there is none.
+    pub show_subject_id: Option<i64>,
+    pub season: u32,
+    pub episode: u32,
+    pub title: Option<String>,
+    pub released_utc_ms: UtcMillis,
+}
+
+/// Answer to `list_next_episodes`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextEpisodes {
+    pub items: Vec<NextEpisode>,
+    /// Shows of the calendar kept now.
+    pub show_count: u64,
+    /// When Stremio last sent its calendar.
+    pub received_utc_ms: Option<UtcMillis>,
+    /// When Cinemeta's dates were last fetched.
+    pub fetched_utc_ms: Option<UtcMillis>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mark_and_book_wire_forms() {
+        for s in MarkStatus::ALL {
+            assert_eq!(
+                serde_json::to_string(s).unwrap(),
+                format!("\"{}\"", s.as_str())
+            );
+            assert_eq!(MarkStatus::parse(s.as_str()), Some(*s));
+        }
+        assert_eq!(MarkStatus::parse("watching"), None);
+        assert!(check_rating(None).is_ok() && check_rating(Some(10)).is_ok());
+        assert!(check_rating(Some(0)).is_err() && check_rating(Some(11)).is_err());
+        let q: BookQuery = serde_json::from_str("{}").unwrap();
+        assert_eq!(q, BookQuery::default());
+        let q: BookQuery =
+            serde_json::from_str(r#"{"status":"on_hold","sort":"rating","limit":50}"#).unwrap();
+        assert_eq!(
+            (q.status, q.sort, q.limit),
+            (Some(MarkStatus::OnHold), BookSort::Rating, 50)
+        );
+        let q: GameQuery = serde_json::from_str(r#"{"status":"planned"}"#).unwrap();
+        assert_eq!(q.status, Some(MarkStatus::Planned));
+        let q: MediaLibraryQuery = serde_json::from_str(r#"{"status":"dropped"}"#).unwrap();
+        assert_eq!(q.status, Some(MarkStatus::Dropped));
+        // Older pages send no `calendar`.
+        let s: StremioSettings =
+            serde_json::from_str(r#"{"enabled":true,"port":47710,"cinemeta":false}"#).unwrap();
+        assert!(!s.calendar);
+        let b: BookInput = serde_json::from_str(r#"{"title":"Dune"}"#).unwrap();
+        assert_eq!(b.validated().unwrap().author, "");
+    }
+
+    #[test]
+    fn book_input_rules() {
+        let ok = BookInput {
+            title: "  Dune ".into(),
+            author: " Frank Herbert ".into(),
+            rating: Some(9),
+            pages: Some(412),
+            page: Some(412),
+            started_date: Some("2024-02-29".into()),
+            finished_date: Some("2024-02-29".into()),
+            open_library_key: Some("/works/OL893415W".into()),
+            cover_id: Some(1),
+            ..BookInput::default()
+        };
+        let v = ok.validated().unwrap();
+        assert_eq!(
+            (v.title.as_str(), v.author.as_str()),
+            ("Dune", "Frank Herbert")
+        );
+        let blank = BookInput {
+            started_date: Some("  ".into()),
+            open_library_key: Some(String::new()),
+            ..ok.clone()
+        };
+        let v = blank.validated().unwrap();
+        assert_eq!((v.started_date, v.open_library_key), (None, None));
+        let bad: Vec<BookInput> = vec![
+            BookInput {
+                title: "  ".into(),
+                ..ok.clone()
+            },
+            BookInput {
+                title: "x".repeat(201),
+                ..ok.clone()
+            },
+            BookInput {
+                title: "a\u{7}b".into(),
+                ..ok.clone()
+            },
+            BookInput {
+                author: "y".repeat(201),
+                ..ok.clone()
+            },
+            BookInput {
+                rating: Some(0),
+                ..ok.clone()
+            },
+            BookInput {
+                rating: Some(11),
+                ..ok.clone()
+            },
+            BookInput {
+                pages: Some(100_001),
+                page: None,
+                ..ok.clone()
+            },
+            BookInput {
+                page: Some(413),
+                ..ok.clone()
+            },
+            BookInput {
+                started_date: Some("2023-02-29".into()),
+                ..ok.clone()
+            },
+            BookInput {
+                started_date: Some("2024-2-1".into()),
+                ..ok.clone()
+            },
+            BookInput {
+                finished_date: Some("2024-02-28".into()),
+                ..ok.clone()
+            },
+            BookInput {
+                open_library_key: Some("/books/OL1M".into()),
+                ..ok.clone()
+            },
+            BookInput {
+                open_library_key: Some("/works/OLW".into()),
+                ..ok.clone()
+            },
+            BookInput {
+                open_library_key: Some("/works/OL1W/x".into()),
+                ..ok.clone()
+            },
+            BookInput {
+                cover_id: Some(0),
+                ..ok.clone()
+            },
+        ];
+        for b in bad {
+            assert!(b.validated().is_err(), "{b:?}");
+        }
+        assert!(is_valid_date("2000-02-29") && !is_valid_date("1900-02-29"));
+        assert!(!is_valid_date("2024-13-01") && !is_valid_date("2024-04-31"));
+    }
 
     #[test]
     fn music_wire_forms() {

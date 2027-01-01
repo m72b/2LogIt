@@ -163,6 +163,24 @@ export const api = {
   traktSignInPoll: (signInId) => invoke("trakt_sign_in_poll", { signInId }),
   traktSyncNow: () => invoke("trakt_sync_now"),
   traktDisconnect: () => invoke("trakt_disconnect"),
+  // statuses and ratings (protocol 16). status: "planned" | "in_progress" |
+  // "finished" | "on_hold" | "dropped" | null; rating: 1 to 10 | null. Both are
+  // replaced. Resolves to {subject_id, status, rating, updated_utc_ms}.
+  setMark: (subjectId, status, rating) => invoke("set_mark", { subjectId, status, rating }),
+  // books: BookQuery {status, search, sort, limit, offset} -> {items, total, offset}.
+  listBooks: (query) => invoke("list_books", { query }),
+  getBook: (id) => invoke("get_book", { id }),
+  // id null adds a book, otherwise replaces that one. Resolves to the Book.
+  saveBook: (id, book) => invoke("save_book", { id, book }),
+  deleteBook: (id) => invoke("delete_book", { id }),
+  // Next episodes of the Stremio calendar: {items, show_count, received_utc_ms, fetched_utc_ms}.
+  nextEpisodes: (query) => invoke("list_next_episodes", { query }),
+  // Opens Stremio's own install window for the local add-on. Takes nothing from the page.
+  addToStremio: () => invoke("add_to_stremio"),
+  // Goes to openlibrary.org with the text, so call it only when the user presses Search.
+  searchBooks: (query) => invoke("search_books", { query }),
+  // The saved cover, or (when picked: the user just chose it; online: covers are turned on) a fresh one. null: none.
+  bookCover: (coverId, picked, online) => invoke("book_cover", { coverId, picked, online }),
 };
 
 /** Human-readable explanation for a command error `{code, message}`. */
@@ -212,6 +230,10 @@ export function describeError(err) {
       return { title: "Not accepted", text: message };
     case "timeout":
       return { title: "Engine did not answer", text: message };
+    case "stremio_error":
+      return { title: "Stremio", text: message };
+    case "books_error":
+      return { title: "Book search", text: message };
     case "update_error":
       return { title: "Update", text: message };
     case "browser_error":

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-next-episodes"
+description = "Enables the list_next_episodes command without any pre-configured scope."
+commands.allow = ["list_next_episodes"]
+
+[[permission]]
+identifier = "deny-list-next-episodes"
+description = "Denies the list_next_episodes command without any pre-configured scope."
+commands.deny = ["list_next_episodes"]

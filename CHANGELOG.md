@@ -1,8 +1,10 @@
 # Changelog
 
-Changes that people who use 2LogIt will notice. Nothing has been released yet; the [development log](docs/PROGRESS.md) has the details of every version.
+Changes that people who use 2LogIt will notice. The [development log](docs/PROGRESS.md) has the details of every version.
 
-## Unreleased
+## 1.12.1 (2027-01-01)
+
+The first stable release.
 
 - Records games, music, movies, shows, apps and, if you turn it on, websites, all stored on your PC.
 - Connects to Spotify, Last.fm, Trakt, Jellyfin and Plex if you want.
@@ -11,4 +13,9 @@ Changes that people who use 2LogIt will notice. Nothing has been released yet; t
 - Browser extension from the Chrome Web Store and for Firefox, added with one button.
 - Pause recording from the tray icon.
 - Your shows, movies, games and music as walls of covers, with a page for each title. Online covers are off until you turn them on.
+- Statuses and star ratings for shows, movies and games, and a list of your books. Nothing is set unless you set it.
+- Next episodes of the shows in your Stremio calendar, without signing in to Stremio. Off until you turn it on.
+- The Stremio add-on is added with one button.
+- What you watch in Stremio counts once, and a game from GameLobbies is no longer listed as an application too. Older doubles are hidden, not deleted.
+- A break under five minutes no longer starts a new session.
 - Installs updates from within the app, after checking their signature and saving a copy of your history.

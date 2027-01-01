@@ -1312,7 +1312,7 @@ fn title_and_year(name: &str) -> Option<(&str, &str)> {
         })
 }
 
-fn artwork_client() -> Option<&'static reqwest::Client> {
+pub(crate) fn artwork_client() -> Option<&'static reqwest::Client> {
     static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
@@ -2049,7 +2049,7 @@ pub async fn calendar_highlight_art(kind: String, name: String) -> Option<String
     .ok()?
 }
 
-async fn artwork_response_bytes(mut response: reqwest::Response) -> Option<Vec<u8>> {
+pub(crate) async fn artwork_response_bytes(mut response: reqwest::Response) -> Option<Vec<u8>> {
     const MAX_BYTES: usize = 1024 * 1024;
     if !response.status().is_success()
         || response

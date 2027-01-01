@@ -18,6 +18,9 @@
 //! * **Local days** use each span's stored start offset; spans crossing
 //!   local midnight are split.
 //!
+//! * **Breaks.** Stretches of one item less than [`PLAY_GAP_MS`] apart are one
+//!   play (ADR 0013); the break itself is never added to the time.
+//!
 //! Excluded spans, excluded items and items whose group is excluded are left
 //! out; merged spans are ignored; open spans run until `now`. Entries the
 //! user merged (ADR 0011) count under the entry they are merged into.
@@ -41,6 +44,58 @@ use crate::game_queries::{MAX_DAILY_RANGE_DAYS, MAX_TIME_MS, civil_date, split_b
 use crate::queries::{length, offset_param, snapshot, union};
 
 const DAY_MS: i64 = 86_400_000;
+
+/// A break shorter than this does not end a play.
+pub const PLAY_GAP_MS: i64 = 300_000;
+/// Two recordings of one song overlap by more than this; songs played back
+/// to back may overlap a little through rounding.
+const SONG_OVERLAP_MS: i64 = 2_000;
+
+/// The end of a play so far, and whether it ended with a pause.
+#[derive(Clone, Copy)]
+struct PlayEnd {
+    end: i64,
+    paused: bool,
+}
+
+impl PlayEnd {
+    fn of(span: &MediaSpan) -> Self {
+        Self {
+            end: span.end,
+            paused: span.end_reason.as_deref() == Some("paused"),
+        }
+    }
+
+    /// Whether `span` (of the same item, starting no earlier) goes on with
+    /// this play. A song that starts again is a new play, unless it was only
+    /// paused.
+    fn continued_by(&self, span: &MediaSpan) -> bool {
+        if span.item_kind == SubjectKind::MusicTrack {
+            return span.start + SONG_OVERLAP_MS < self.end
+                || (self.paused && span.start >= self.end && span.start - self.end < PLAY_GAP_MS);
+        }
+        span.start - self.end < PLAY_GAP_MS
+    }
+
+    fn extend(&mut self, span: &MediaSpan) {
+        if span.end >= self.end {
+            *self = Self::of(span);
+        }
+    }
+}
+
+/// Sessions in merged, sorted intervals: short breaks do not end one, except
+/// for music.
+fn sessions_in(merged: &[(i64, i64)], kind: SubjectKind) -> u64 {
+    if media_type_of(kind) == MediaType::Music {
+        return merged.len() as u64;
+    }
+    let breaks = merged
+        .windows(2)
+        .filter(|w| w[1].0 - w[0].1 >= PLAY_GAP_MS)
+        .count();
+    breaks as u64 + u64::from(!merged.is_empty())
+}
 
 /// Effective end used for open spans.
 const END: &str = "coalesce(e.end_utc_ms, max(?1, e.last_seen_utc_ms))";
@@ -339,7 +394,7 @@ fn media_daily_in(conn: &Connection, q: &MediaDailyQuery, now: UtcMillis) -> Res
             subject_kind: kind,
             name,
             total_ms: length(&merged),
-            session_count: merged.len() as u64,
+            session_count: sessions_in(&merged, kind),
             item_count: cell.items.len() as u64,
             services: cell
                 .sources
@@ -369,14 +424,56 @@ fn media_daily_in(conn: &Connection, q: &MediaDailyQuery, now: UtcMillis) -> Res
     })
 }
 
-/// The playback spans of one group or item overlapping `[from, to)`,
-/// newest first.
+/// The plays of one group or item overlapping `[from, to)`, newest first.
+/// Stretches with short breaks are one play; its duration is the time
+/// played, without the breaks.
 pub fn media_sessions(
     conn: &Connection,
     q: &MediaSessionsQuery,
     now: UtcMillis,
 ) -> Result<Page<MediaSessionRecord>> {
     snapshot(conn, |c| media_sessions_in(c, q, now))
+}
+
+/// Spans joined into plays (see [`PlayEnd`]), newest first, each with the
+/// time played. A play is the first span with the last one's end; a server
+/// or add-on names the source if one recorded it.
+fn join_plays(mut spans: Vec<MediaSpan>) -> Vec<(MediaSpan, i64)> {
+    spans.sort_by_key(|s| (s.start, s.span_id));
+    type Play = (MediaSpan, PlayEnd, Vec<(i64, i64)>);
+    let mut plays: Vec<Play> = Vec::new();
+    let mut last: HashMap<i64, usize> = HashMap::new();
+    for span in spans {
+        let piece = (span.start, span.end);
+        if let Some((play, end, pieces)) = last.get(&span.item_id).map(|i| &mut plays[*i]) {
+            if end.continued_by(&span) {
+                end.extend(&span);
+                pieces.push(piece);
+                play.open |= span.open;
+                if span.end >= play.end {
+                    play.end = span.end;
+                    play.end_reason = span.end_reason;
+                }
+                if span.confidence == "estimated" {
+                    play.confidence = span.confidence;
+                }
+                if service_of(&play.source) == "windows" && service_of(&span.source) != "windows" {
+                    play.source = span.source;
+                    play.app = span.app;
+                    play.device = span.device;
+                }
+                continue;
+            }
+        }
+        last.insert(span.item_id, plays.len());
+        let end = PlayEnd::of(&span);
+        plays.push((span, end, vec![piece]));
+    }
+    plays.sort_by(|(a, ..), (b, ..)| b.start.cmp(&a.start).then(b.span_id.cmp(&a.span_id)));
+    plays
+        .into_iter()
+        .map(|(play, _, pieces)| (play, length(&union(pieces))))
+        .collect()
 }
 
 fn media_sessions_in(
@@ -391,13 +488,13 @@ fn media_sessions_in(
     if let Some(service) = q.service.as_deref() {
         spans.retain(|span| service_of(&span.source) == service);
     }
-    spans.sort_by(|a, b| b.start.cmp(&a.start).then(b.span_id.cmp(&a.span_id)));
-    let total = spans.len() as u64;
-    let items = spans
+    let plays = join_plays(spans);
+    let total = plays.len() as u64;
+    let items = plays
         .into_iter()
         .skip(offset)
         .take(q.limit as usize)
-        .map(|s| {
+        .map(|(s, duration_ms)| {
             let meta: Option<serde_json::Value> =
                 s.meta.as_deref().and_then(|m| serde_json::from_str(m).ok());
             let num = |key: &str| meta.as_ref().and_then(|m| m.get(key)?.as_u64());
@@ -432,7 +529,7 @@ fn media_sessions_in(
                         value: s.tz_min.to_string(),
                     }
                 })?,
-                duration_ms: s.end.saturating_sub(s.start),
+                duration_ms,
                 open: s.open,
                 confidence: s.confidence.parse::<Confidence>().map_err(|_| {
                     Error::BadStoredValue {
@@ -580,6 +677,8 @@ struct LibraryAcc {
     row: MediaLibraryRow,
     /// The current run of overlapping playback (spans arrive by start).
     run: Option<(i64, i64)>,
+    /// The latest play of each item.
+    plays: HashMap<i64, PlayEnd>,
     items: BTreeSet<i64>,
     services: BTreeSet<String>,
 }
@@ -614,8 +713,11 @@ impl LibraryAcc {
                 playing_now: false,
                 services: Vec::new(),
                 merged_count: 0,
+                status: None,
+                rating: None,
             },
             run: None,
+            plays: HashMap::new(),
             items: BTreeSet::new(),
             services: BTreeSet::new(),
         }
@@ -623,7 +725,13 @@ impl LibraryAcc {
 
     fn add_span(&mut self, span: &MediaSpan) {
         let r = &mut self.row;
-        r.play_count += 1;
+        match self.plays.get_mut(&span.item_id) {
+            Some(play) if play.continued_by(span) => play.extend(span),
+            _ => {
+                r.play_count += 1;
+                self.plays.insert(span.item_id, PlayEnd::of(span));
+            }
+        }
         r.playing_now |= span.open;
         r.first_played_utc_ms = Some(
             r.first_played_utc_ms
@@ -637,7 +745,9 @@ impl LibraryAcc {
             Some((s, e)) if span.start <= e => Some((s, e.max(span.end))),
             Some((s, e)) => {
                 r.total_ms += e - s;
-                r.session_count += 1;
+                if r.media_type == MediaType::Music || span.start - e >= PLAY_GAP_MS {
+                    r.session_count += 1;
+                }
                 Some((span.start, span.end))
             }
             None => Some((span.start, span.end)),
@@ -724,6 +834,25 @@ fn list_media_in(
     let by_item = q.level == MediaLevel::Item || q.group_subject_id.is_some();
     // Item level keys by the item, group level by the group.
     let key_of = |item: i64, group: Option<i64>| if by_item { item } else { group.unwrap_or(item) };
+    // Statuses and ratings (protocol 16). With a status filter only marked
+    // entries can match, so everything else is skipped while streaming.
+    let marks = crate::marks::effective_marks(conn)?;
+    let wanted: Option<BTreeSet<i64>> = q.status.map(|status| {
+        marks
+            .iter()
+            .filter(|(_, m)| m.status == Some(status))
+            .map(|(id, _)| *id)
+            .collect()
+    });
+    if wanted.as_ref().is_some_and(BTreeSet::is_empty) {
+        return Ok(Page {
+            items: Vec::new(),
+            total: 0,
+            limit: q.limit,
+            offset: q.offset,
+        });
+    }
+    let skip = |key: i64| wanted.as_ref().is_some_and(|w| !w.contains(&key));
 
     let mut views: HashMap<i64, ViewAcc> = HashMap::new();
     {
@@ -752,6 +881,9 @@ fn list_media_in(
                 _ => None,
             };
             let key = key_of(item, group.as_ref().map(|g| g.0));
+            if skip(key) {
+                continue;
+            }
             let acc = views.entry(key).or_insert_with(|| {
                 let (kind, name, group) = match (&group, by_item) {
                     // Group level: the row is the group itself.
@@ -794,6 +926,9 @@ fn list_media_in(
         |span| {
             let has_group = span.group_id != span.item_id;
             let key = key_of(span.item_id, has_group.then_some(span.group_id));
+            if skip(key) {
+                return Ok(());
+            }
             if current.as_ref().is_none_or(|(k, _)| *k != key) {
                 if let Some((k, acc)) = current.take() {
                     rows.push(finish_with_views(acc, views.remove(&k)));
@@ -828,8 +963,17 @@ fn list_media_in(
         rows.push(acc.finish());
     }
 
+    for row in &mut rows {
+        if matches!(row.subject_kind, SubjectKind::Movie | SubjectKind::TvShow) {
+            if let Some(m) = marks.get(&row.subject_id) {
+                row.status = m.status;
+                row.rating = m.rating;
+            }
+        }
+    }
     rows.retain(|r| {
         (types.is_empty() || types.contains(&r.media_type))
+            && q.status.is_none_or(|s| r.status == Some(s))
             && search.as_deref().is_none_or(|needle| {
                 r.name.to_lowercase().contains(needle)
                     || r.group_name

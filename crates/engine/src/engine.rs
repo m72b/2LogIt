@@ -318,6 +318,30 @@ impl EngineApi for EngineService {
                 }),
             },
             Command::CleanupRun => self.cleanup.run(),
+            Command::SetMark {
+                subject_id,
+                status,
+                rating,
+            } => self.write(
+                move |conn, now| {
+                    twologit_storage::marks::set_mark(conn, subject_id, status, rating, now)
+                        .map(Response::Mark)
+                },
+                "could not save a mark",
+            ),
+            Command::SaveBook { id, book } => self.write(
+                move |conn, now| {
+                    twologit_storage::books::save_book(conn, id, &book, now).map(Response::Book)
+                },
+                "could not save a book",
+            ),
+            Command::DeleteBook { id } => self.write(
+                move |conn, _| {
+                    twologit_storage::books::delete_book(conn, id)
+                        .map(|()| Response::BookDeleted { id })
+                },
+                "could not delete a book",
+            ),
         }
     }
 }
@@ -520,6 +544,40 @@ impl EngineService {
         })
     }
 
+    /// Run a plain edit (marks, books) on the writer connection; storage
+    /// errors map to their IPC codes.
+    fn write(
+        &self,
+        f: impl FnOnce(&mut rusqlite::Connection, i64) -> twologit_storage::Result<Response>
+        + Send
+        + 'static,
+        what: &'static str,
+    ) -> QueryFuture {
+        let (tx, rx) = oneshot::channel();
+        let now = self.clock.now_ms();
+        let queued = self.writer.exec(move |conn| {
+            let _ = tx.send(f(conn, now));
+        });
+        Box::pin(async move {
+            if queued.is_err() {
+                return unavailable();
+            }
+            match rx.await {
+                Ok(Ok(response)) => response,
+                Ok(Err(StorageError::NotFound(m))) => Response::error(ErrorCode::NotFound, m),
+                Ok(Err(StorageError::Conflict(m))) => Response::error(ErrorCode::Conflict, m),
+                Ok(Err(StorageError::Invalid(v))) => {
+                    Response::error(ErrorCode::BadRequest, v.to_string())
+                }
+                Ok(Err(e)) => {
+                    tracing::error!(error = %e, "{what}");
+                    Response::error(ErrorCode::Internal, "the change failed; see the engine log")
+                }
+                Err(_) => unavailable(),
+            }
+        })
+    }
+
     /// Validate, then hand the change to the settings writer (persist to
     /// config.toml atomically, then apply live).
     fn set_settings(&self, change: SettingsChange) -> QueryFuture {
@@ -664,6 +722,7 @@ fn apply_settings(live: &LiveSettings, change: SettingsChange) -> Response {
                     enabled = config.stremio.enabled,
                     port = config.stremio.port,
                     cinemeta = config.stremio.cinemeta,
+                    calendar = config.stremio.calendar,
                     "Stremio settings changed"
                 );
                 Response::StremioSettings(StremioSettings::from_config(&config.stremio))
@@ -1027,6 +1086,15 @@ impl Engine {
             Ok(0) => {}
             Ok(n) => tracing::info!(spans = n, "updated sessions of answered game candidates"),
             Err(e) => tracing::warn!(error = %e, "could not update answered game candidates"),
+        }
+
+        // What Windows recorded of Stremio while its add-on did too (ADR 0013).
+        match writer.exec_blocking(move |conn| {
+            twologit_storage::duplicates::hide_stremio_doubles(conn, now)
+        }) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(spans = n, "hid plays recorded twice"),
+            Err(e) => tracing::warn!(error = %e, "could not look for plays recorded twice"),
         }
 
         // A pause that was on when the engine stopped goes on.

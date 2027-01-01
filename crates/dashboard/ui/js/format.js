@@ -34,6 +34,38 @@ export function dayText(ms) {
   return date.toLocaleDateString(undefined, { day: "numeric", month: "long", ...(date.getFullYear() === new Date().getFullYear() ? {} : { year: "numeric" }) });
 }
 
+/**
+ * When something is coming up, in local time: "Tonight at 21:00" (earlier in
+ * the day "Today at 09:30"), "Tomorrow", "Saturday, January 2" within the next
+ * week, otherwise "January 9" (with the year from half a year ahead).
+ */
+export function upcomingText(ms, now = Date.now()) {
+  const today = new Date(now);
+  const midnight = (days) => new Date(today.getFullYear(), today.getMonth(), today.getDate() + days).getTime();
+  const date = new Date(ms);
+  if (ms < midnight(1)) {
+    const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+    return `${date.getHours() >= 18 ? "Tonight" : "Today"} at ${time}`;
+  }
+  if (ms < midnight(2)) return "Tomorrow";
+  if (ms < midnight(7)) return date.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
+  return date.toLocaleDateString(undefined, { month: "long", day: "numeric", ...(ms < midnight(183) ? {} : { year: "numeric" }) });
+}
+
+/** "YYYY-MM-DD" (a book's date, no time zone) -> "December 12", with the year when it is not this one. */
+export function plainDateText(value) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value || "");
+  if (!m) return "";
+  const date = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return date.toLocaleDateString(undefined, { month: "long", day: "numeric", ...(date.getFullYear() === new Date().getFullYear() ? {} : { year: "numeric" }) });
+}
+
+/** Today as "YYYY-MM-DD" in local time, for a date field. */
+export function todayInput() {
+  const d = new Date();
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 export function formatBytes(n) {
   if (n < 1024) return `${n} B`;
   const units = ["KiB", "MiB", "GiB"];

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-add-to-stremio"
+description = "Enables the add_to_stremio command without any pre-configured scope."
+commands.allow = ["add_to_stremio"]
+
+[[permission]]
+identifier = "deny-add-to-stremio"
+description = "Denies the add_to_stremio command without any pre-configured scope."
+commands.deny = ["add_to_stremio"]

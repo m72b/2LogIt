@@ -139,23 +139,40 @@ export function groupedActivity(spans, from, to, { separateAlbums = false } = {}
       group.span = { ...group.span, track_album_artist: span.track_album_artist };
     }
     group.fromGameLobby ||= span.source_id === "gamelobby";
-    group.intervals.push([start, end]);
+    group.intervals.push([start, end, span.end_reason === "paused"]);
   }
   for (const group of groups.values()) {
-    group.plays = playCount(group.intervals);
-    group.intervals = mergeIntervals(group.intervals).reverse();
+    const plays = group.span.kind === "media_playback" ? joinPlays(group.intervals, group.span.effective_subject_kind === "music_track") : null;
+    group.intervals = mergeIntervals(group.intervals.map(([start, end]) => [start, end])).reverse();
+    group.sessions = plays ? plays.reverse() : group.intervals; // what the lists show; intervals stay exact
+    group.plays = group.sessions.length;
     group.duration = group.intervals.reduce((total, [start, end]) => total + end - start, 0);
   }
   return [...groups.values()].sort((a, b) => b.intervals[0][1] - a.intervals[0][1]);
 }
 
-/** How often something was played: back to back counts twice, one play seen by two sources once. */
-function playCount(intervals) {
-  let plays = 0;
-  let end = -Infinity;
-  for (const interval of [...intervals].sort((a, b) => a[0] - b[0])) {
-    if (interval[0] >= end) plays += 1;
-    end = Math.max(end, interval[1]);
+const PLAY_GAP = 300_000; // ms: a shorter break does not end a play (as in the engine, ADR 0013)
+
+/**
+ * The plays [start, end] in the stretches [start, end, paused] of one item. One play seen by
+ * two sources counts once; a song that starts again is a new play, unless it was only paused.
+ */
+function joinPlays(stretches, song) {
+  const plays = [];
+  let paused = false;
+  for (const [start, end, pause] of [...stretches].sort((a, b) => a[0] - b[0])) {
+    const last = plays.at(-1);
+    const gap = last ? start - last[1] : Infinity;
+    // Songs played back to back may overlap a little through rounding.
+    if (gap < (song ? -2000 : 0) || (gap >= 0 && gap < PLAY_GAP && (!song || paused))) {
+      if (end >= last[1]) {
+        last[1] = end;
+        paused = pause;
+      }
+    } else {
+      plays.push([start, end]);
+      paused = pause;
+    }
   }
   return plays;
 }

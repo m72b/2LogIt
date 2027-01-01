@@ -105,6 +105,13 @@ pub const MIGRATIONS: &[Migration] = &[
         // Creates a table where it is missing.
         disable_foreign_keys: false,
     },
+    Migration {
+        version: 11,
+        name: "marks_books_calendar",
+        sql: include_str!("../migrations/0011_marks_books_calendar.sql"),
+        // Only creates tables.
+        disable_foreign_keys: false,
+    },
 ];
 
 /// Highest schema version this build understands.

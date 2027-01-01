@@ -436,6 +436,9 @@ mod tests {
             [
                 "activity_spans",
                 "app_meta",
+                "books",
+                "calendar_episodes",
+                "calendar_shows",
                 "categories",
                 "correction_history",
                 "devices",
@@ -461,6 +464,7 @@ mod tests {
                 "span_tags",
                 "sqlite_sequence",
                 "subject_links",
+                "subject_marks",
                 "subject_merges",
                 "subject_tags",
                 "subjects",

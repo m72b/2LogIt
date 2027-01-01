@@ -112,6 +112,25 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### Doubles and short breaks (2027-01-01, 1.12.1)
+
+Found by the owner in daily use. Decisions: [adr/0013](adr/0013-doubles-and-breaks.md). No migration, no protocol change.
+
+* **Stremio counted up to three times:** by its add-on, and by Windows' media controls as a video or a song. Only the add-on counts now.
+* **A GameLobbies game was also listed as an application.** The program that ran along with the session is hidden for that run.
+* **Every pause started a new session.** Breaks under five minutes are now one play in the lists and counts, also for older history.
+* Older doubles are hidden through corrections. History shows them, and "Show again" brings them back.
+
+### Statuses, ratings, books and next episodes (2026-12-31, 1.12.0)
+
+Step 2 of 3 of the redesign. Decisions: [adr/0012](adr/0012-statuses-books-next-episodes.md). IPC protocol 16, migration 0011 (four new tables; nothing existing changes).
+
+* **Statuses and ratings** on shows, movies and games: set only by the user, kept with merged entries, and as a filter on the walls.
+* **Books** page: entered by hand, Open Library only when "Search" is pressed. Books add no time.
+* **Next episodes** on Home, only for shows of the user's Stremio calendar, which Stremio sends to the local add-on. No Stremio sign-in. Off by default.
+* **Add to Stremio** in Settings > Media connections opens Stremio's own install window. Pressing it again updates an older add-on.
+* **Not confirmed:** that the real Stremio sends the calendar and accepts the link. Both were read from its source code; the owner's test is pending.
+
 ### Small windows, text selection (2026-12-31, 1.11.1)
 
 * **Overlaps.** A wide sessions table stretched its column under the "Your time" card. The columns no longer grow with their content; below 1240 px the card becomes a row above the sessions, and Home stacks below 1080 px. The page tests now look for covered text on every page at nine widths.

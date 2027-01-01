@@ -273,7 +273,10 @@ fn list_games_in(conn: &Connection, q: &GameQuery, now: UtcMillis) -> Result<Pag
         Some("") | None => None,
         Some(s) => Some(like_pattern(s)),
     };
-    let games: Vec<(i64, String, String)> = conn
+    // Statuses and ratings (protocol 16); with a status filter, the other
+    // games are dropped before any span is read.
+    let marks = crate::marks::effective_marks(conn)?;
+    let mut games: Vec<(i64, String, String)> = conn
         .prepare(&format!(
             "SELECT g.id, coalesce(g.user_name, g.detected_name), g.canonical_key
              FROM subjects AS g
@@ -284,8 +287,24 @@ fn list_games_in(conn: &Connection, q: &GameQuery, now: UtcMillis) -> Result<Pag
         ))?
         .query_map([search], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
+    if let Some(status) = q.status {
+        games.retain(|(id, _, _)| marks.get(id).is_some_and(|m| m.status == Some(status)));
+    }
+    let only = match games.as_slice() {
+        [] => {
+            return Ok(Page {
+                items: Vec::new(),
+                total: 0,
+                limit: q.limit,
+                offset: q.offset,
+            });
+        }
+        // One game: read only its sessions.
+        [(id, _, _)] => Some(*id),
+        _ => None,
+    };
     let mut spans: HashMap<i64, Vec<GameSpan>> = HashMap::new();
-    for span in game_spans(conn, None, None, now)? {
+    for span in game_spans(conn, None, only, now)? {
         spans.entry(span.subject_id).or_default().push(span);
     }
     let active = active_intervals(conn, None, now)?;
@@ -312,7 +331,10 @@ fn list_games_in(conn: &Connection, q: &GameQuery, now: UtcMillis) -> Result<Pag
             let active_ms = active
                 .get(&id)
                 .map_or(0, |fg| intersection_length(&merged, fg));
+            let mark = marks.get(&id).copied().unwrap_or_default();
             GameSummary {
+                status: mark.status,
+                rating: mark.rating,
                 subject_id: id,
                 name,
                 canonical_key: key,

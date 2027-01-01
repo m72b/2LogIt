@@ -341,10 +341,45 @@
 //!     batches, tracking goes on in between; `backup_path` is null when
 //!     nothing was found. `conflict` while a clean-up runs. A run that
 //!     outlasts the timeout finishes anyway (ask for a preview again).
+//! * 16: statuses, ratings, books and next episodes (ADR 0012; records
+//!   `MarkStatus`, `Mark`, `Book`, `BookInput`, `BookQuery`, `BookSort`,
+//!   `NextEpisodesQuery`, `NextEpisodes`, `NextEpisode` in
+//!   `twologit_core::query`). Only what the user chose is shown.
+//!   - `{"type":"set_mark","subject_id":12,"status":"finished"|null,
+//!     "rating":9|null}` (engine) -> `{"type":"mark","subject_id":12,
+//!     "status":..,"rating":..,"updated_utc_ms":..}`: replaces both values
+//!     of a movie, show or game (`status` one of `planned`, `in_progress`,
+//!     `finished`, `on_hold`, `dropped`; `rating` 1 to 10). A merged entry's
+//!     mark is written to the entry it is merged into, which `subject_id`
+//!     in the answer names. `not_found`; `bad_request` for other kinds or
+//!     values.
+//!   - `MediaLibraryRow` (`list_media`) and `GameSummary` (`list_games`)
+//!     gained `status` and `rating` (null for other kinds);
+//!     `MediaLibraryQuery` and `GameQuery` gained `status` (a filter; `total`
+//!     counts the matches).
+//!   - Books (entered by the user; no time): `{"type":"list_books",
+//!     "status":null,"search":null,"sort":"updated"|"title"|"author"|
+//!     "rating","limit":50,"offset":0}` (reader) -> `{"type":"books",
+//!     ...Page<Book>}`; `{"type":"get_book","id":3}` (reader) ->
+//!     `{"type":"book", ...Book}` or `not_found`; `{"type":"save_book",
+//!     "id":null|3,"book":{...BookInput}}` (engine) adds or replaces ->
+//!     `book` (`bad_request` for invalid fields or past 20,000 books,
+//!     `not_found`); `{"type":"delete_book","id":3}` (engine) ->
+//!     `{"type":"book_deleted","id":3}` or `not_found`.
+//!   - `{"type":"list_next_episodes","from_ms":..,"to_ms":..,"first_per_show":false,"limit":50}`
+//!     (reader) -> `{"type":"next_episodes","items":[{"imdb_id",
+//!     "show_name","show_subject_id","season","episode","title",
+//!     "released_utc_ms"}],"show_count":..,"received_utc_ms":..,
+//!     "fetched_utc_ms":..}`: episodes of the shows of the user's Stremio
+//!     calendar, oldest first; at most 400 days (`bad_request`).
+//!   - `StremioSettings` gained `calendar` (missing = false);
+//!     `StremioStatus` gained `calendar`, `calendar_received_utc_ms`,
+//!     `calendar_shows` and `manifest_read_utc_ms`.
 
 use serde::{Deserialize, Serialize};
 use twologit_core::GameSource;
 use twologit_core::query::{ActivityDailyQuery, ReportTotals};
+use twologit_core::query::{Book, BookInput, BookQuery, Mark, MarkStatus};
 use twologit_core::query::{
     CandidateAnswer, CategoryRecord, DbInfo, DeviceRecord, GameCandidateRecord, GameLobbyStatus,
     GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, ImportHint, ImportRecord,
@@ -359,13 +394,14 @@ use twologit_core::query::{HistoryEdit, SongCovers, SongCoversQuery};
 use twologit_core::query::{
     MusicServiceKind, MusicServiceRecord, MusicServiceTest, SpotifySignIn, SpotifySignInStatus,
 };
+use twologit_core::query::{NextEpisodes, NextEpisodesQuery};
 use twologit_core::query::{TraktSignIn, TraktSignInStatus, TraktStatus};
 use twologit_core::query::{WebSettings, WebStatus};
 use twologit_core::secret::SecretString;
 
 /// Bump on any incompatible change to the messages below or to the records
 /// in `twologit_core::query`.
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 
 /// Longest pause of tracking (`set_pause`).
 pub const MAX_PAUSE_MINUTES: u32 = 24 * 60;
@@ -666,6 +702,35 @@ pub enum Request {
     CleanupPreview,
     /// -> [`Response::CleanupDone`]
     CleanupRun,
+
+    // ---- statuses, books, next episodes (protocol 16) ----
+    /// Replace the status and rating of a movie, show or game.
+    /// -> [`Response::Mark`]
+    SetMark {
+        subject_id: i64,
+        #[serde(default)]
+        status: Option<MarkStatus>,
+        #[serde(default)]
+        rating: Option<u8>,
+    },
+    /// -> [`Response::Books`]. Fields of [`BookQuery`] are inline.
+    ListBooks(BookQuery),
+    /// -> [`Response::Book`]
+    GetBook {
+        id: i64,
+    },
+    /// Add (`id: None`) or replace a book. -> [`Response::Book`]
+    SaveBook {
+        #[serde(default)]
+        id: Option<i64>,
+        book: BookInput,
+    },
+    /// -> [`Response::BookDeleted`]
+    DeleteBook {
+        id: i64,
+    },
+    /// -> [`Response::NextEpisodes`]. Fields of [`NextEpisodesQuery`] are inline.
+    ListNextEpisodes(NextEpisodesQuery),
 }
 
 impl Request {
@@ -875,6 +940,19 @@ pub enum Command {
     Music(MusicServiceCommand),
     /// Delete the entries `cleanup_preview` counts (protocol 15).
     CleanupRun,
+    /// Protocol 16.
+    SetMark {
+        subject_id: i64,
+        status: Option<MarkStatus>,
+        rating: Option<u8>,
+    },
+    SaveBook {
+        id: Option<i64>,
+        book: BookInput,
+    },
+    DeleteBook {
+        id: i64,
+    },
 }
 
 impl Command {
@@ -1090,6 +1168,20 @@ impl Command {
                 })
             }
             Request::CleanupRun => Command::CleanupRun,
+            Request::SetMark {
+                subject_id,
+                status,
+                rating,
+            } => Command::SetMark {
+                subject_id: *subject_id,
+                status: *status,
+                rating: *rating,
+            },
+            Request::SaveBook { id, book } => Command::SaveBook {
+                id: *id,
+                book: book.clone(),
+            },
+            Request::DeleteBook { id } => Command::DeleteBook { id: *id },
             _ => return None,
         })
     }
@@ -1120,6 +1212,12 @@ pub enum DataQuery {
     SongCovers(SongCoversQuery),
     /// What a clean-up would delete (protocol 15).
     CleanupPreview,
+    /// Protocol 16.
+    Books(BookQuery),
+    Book {
+        id: i64,
+    },
+    NextEpisodes(NextEpisodesQuery),
 }
 
 impl DataQuery {
@@ -1145,6 +1243,9 @@ impl DataQuery {
             Request::ListMedia(q) => DataQuery::MediaLibrary(q.clone()),
             Request::GetSongCovers(q) => DataQuery::SongCovers(q.clone()),
             Request::CleanupPreview => DataQuery::CleanupPreview,
+            Request::ListBooks(q) => DataQuery::Books(q.clone()),
+            Request::GetBook { id } => DataQuery::Book { id: *id },
+            Request::ListNextEpisodes(q) => DataQuery::NextEpisodes(*q),
             Request::Hello { .. }
             | Request::Ping
             | Request::GetStatus
@@ -1206,7 +1307,10 @@ impl DataQuery {
             | Request::TestMusicService { .. }
             | Request::MusicServiceSyncNow { .. }
             | Request::MusicServiceStatus { .. }
-            | Request::CleanupRun => {
+            | Request::CleanupRun
+            | Request::SetMark { .. }
+            | Request::SaveBook { .. }
+            | Request::DeleteBook { .. } => {
                 return None;
             }
         })
@@ -1304,6 +1408,18 @@ pub enum Response {
     CleanupPreview(CleanupPreview),
     /// Answer to `cleanup_run` (protocol 15).
     CleanupDone(CleanupResult),
+    /// Answer to `set_mark` (protocol 16).
+    Mark(Mark),
+    /// Answer to `list_books` (protocol 16).
+    Books(Page<Book>),
+    /// Answer to `get_book` / `save_book` (protocol 16).
+    Book(Book),
+    /// Answer to `delete_book` (protocol 16).
+    BookDeleted {
+        id: i64,
+    },
+    /// Answer to `list_next_episodes` (protocol 16).
+    NextEpisodes(NextEpisodes),
     Error {
         code: ErrorCode,
         message: String,
@@ -1630,12 +1746,93 @@ mod tests {
             Some(Command::SetStremioSettings(StremioSettings {
                 enabled: true,
                 port: 47710,
-                cinemeta: false
+                cinemeta: false,
+                calendar: false,
             }))
         );
         let status = Response::StremioStatus(StremioStatus::default());
         let json = serde_json::to_string(&status).unwrap();
         assert!(json.starts_with(r#"{"type":"stremio_status""#), "{json}");
+    }
+
+    #[test]
+    fn protocol_16_wire_format() {
+        use twologit_core::query::BookSort;
+        let r: Request = serde_json::from_str(
+            r#"{"type":"set_mark","subject_id":12,"status":"finished","rating":9}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Command::from_request(&r),
+            Some(Command::SetMark {
+                subject_id: 12,
+                status: Some(MarkStatus::Finished),
+                rating: Some(9)
+            })
+        );
+        let r: Request = serde_json::from_str(
+            r#"{"type":"set_mark","subject_id":12,"status":null,"rating":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            r,
+            Request::SetMark {
+                status: None,
+                rating: None,
+                ..
+            }
+        ));
+        let r: Request = serde_json::from_str(
+            r#"{"type":"list_books","status":null,"search":null,"sort":"author","limit":50,"offset":0}"#,
+        )
+        .unwrap();
+        match DataQuery::from_request(&r) {
+            Some(DataQuery::Books(q)) => assert_eq!((q.sort, q.limit), (BookSort::Author, 50)),
+            other => panic!("{other:?}"),
+        }
+        let r: Request = serde_json::from_str(r#"{"type":"get_book","id":3}"#).unwrap();
+        assert_eq!(DataQuery::from_request(&r), Some(DataQuery::Book { id: 3 }));
+        let r: Request =
+            serde_json::from_str(r#"{"type":"save_book","id":null,"book":{"title":"Dune"}}"#)
+                .unwrap();
+        assert!(matches!(
+            Command::from_request(&r),
+            Some(Command::SaveBook { id: None, .. })
+        ));
+        let r: Request = serde_json::from_str(r#"{"type":"delete_book","id":3}"#).unwrap();
+        assert_eq!(
+            Command::from_request(&r),
+            Some(Command::DeleteBook { id: 3 })
+        );
+        let r: Request = serde_json::from_str(
+            r#"{"type":"list_next_episodes","from_ms":1,"to_ms":2,"first_per_show":true,"limit":50}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            DataQuery::from_request(&r),
+            Some(DataQuery::NextEpisodes(_))
+        ));
+        for (response, start) in [
+            (
+                Response::BookDeleted { id: 3 },
+                r#"{"type":"book_deleted","id":3}"#,
+            ),
+            (
+                Response::Mark(Mark {
+                    subject_id: 12,
+                    status: None,
+                    rating: Some(9),
+                    updated_utc_ms: 5,
+                }),
+                r#"{"type":"mark","subject_id":12,"status":null,"rating":9,"updated_utc_ms":5}"#,
+            ),
+            (
+                Response::NextEpisodes(NextEpisodes::default()),
+                r#"{"type":"next_episodes","items":[],"show_count":0,"received_utc_ms":null,"fetched_utc_ms":null}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&response).unwrap(), start);
+        }
     }
 
     #[test]
@@ -1833,7 +2030,7 @@ mod tests {
                 .unwrap()
                 .starts_with(r#"{"type":"music_service_test""#)
         );
-        assert_eq!(PROTOCOL_VERSION, 15);
+        assert_eq!(PROTOCOL_VERSION, 16);
         let pause = serde_json::to_string(&Request::SetPause { minutes: Some(60) }).unwrap();
         assert_eq!(pause, r#"{"type":"set_pause","minutes":60}"#);
     }

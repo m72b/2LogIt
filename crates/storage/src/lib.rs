@@ -5,9 +5,12 @@
 //! writer thread ([`WriterHandle`]) owns the read-write connection; queries
 //! use a separate [`ReadOnlyDatabase`].
 
+pub mod books;
+pub mod calendar;
 pub mod cleanup;
 pub mod clock;
 mod db;
+pub mod duplicates;
 pub mod edits;
 mod error;
 pub mod file_imports;
@@ -15,6 +18,7 @@ pub mod game_queries;
 pub mod games;
 pub mod history;
 pub mod imports;
+pub mod marks;
 pub mod media_queries;
 pub mod media_servers;
 pub mod merges;

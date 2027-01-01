@@ -1,5 +1,6 @@
 import { api } from "./api.js";
 import { overview } from "./views/overview.js";
+import { books } from "./views/books.js";
 import { games } from "./views/games.js";
 import { media } from "./views/media.js";
 import { library, titlePage } from "./views/library.js";
@@ -24,7 +25,7 @@ import { focusTitle } from "./view.js";
 import { windowBar } from "./window-bar.js";
 
 const views = {
-  overview, history, calendar, reports, games, media, totals,
+  overview, history, calendar, reports, games, books, media, totals,
   video: (target) => library(target, "video"), music: (target) => library(target, "music"), title: titlePage, import: importPage,
   spans, subjects, devices, sources, categories, settings,
 };

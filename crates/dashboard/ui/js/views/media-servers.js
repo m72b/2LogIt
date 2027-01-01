@@ -30,6 +30,7 @@ export const errText = (err) => {
 };
 // The commands return a plain array of records (older notes say {items}).
 export const asList = (res) => (Array.isArray(res) ? res : (res && res.items) || []);
+const count = (n, one) => `${n} ${n === 1 ? one : one + "s"}`;
 export const when = (ms) => (ms === null || ms === undefined ? "never" : formatTime(ms));
 
 /** Runs `tick` every STATUS_REFRESH_MS while `node` is on the page and visible. */
@@ -648,6 +649,34 @@ export function stremioBlock(first, firstStatus, error) {
     cinemeta.disabled = false;
   });
 
+  const calendar = el("input", { type: "checkbox", id: "stremio-calendar", checked: Boolean(current.calendar) });
+  calendar.addEventListener("change", async () => {
+    calendar.disabled = true;
+    await save({ ...current, calendar: calendar.checked }, calendar.checked ? "Next episodes from your Stremio calendar are on." : "Next episodes are off. What was received is deleted.", () => {
+      calendar.checked = !calendar.checked;
+    });
+    calendar.disabled = false;
+  });
+
+  // One button, like the browser extension's: turns the add-on on when needed, then
+  // Stremio opens and asks whether to install it. The address is the engine's own.
+  const add = el("button", { type: "button", class: "primary", id: "stremio-add" }, "Add to Stremio");
+  add.addEventListener("click", async () => {
+    add.disabled = true;
+    try {
+      if (!current.enabled) {
+        current = await api.setStremioSettings({ ...current, enabled: true });
+        enable.checked = current.enabled;
+        await refreshStatus();
+      }
+      await api.addToStremio();
+      show("ok", "Stremio is opening. Confirm with “Install” in Stremio.");
+    } catch (err) {
+      show("err", errText(err));
+    }
+    add.disabled = false;
+  });
+
   const port = el("input", {
     type: "number",
     id: "stremio-port",
@@ -690,10 +719,31 @@ export function stremioBlock(first, firstStatus, error) {
     button.focus();
   }
 
+  // The address and its copy button stay in place while the status is repainted.
+  const addonUrl = el("code", { class: "mono", id: "stremio-addon-url" });
+  const copyBtn = el("button", { type: "button" }, "Copy");
+  copyBtn.addEventListener("click", () => copy(addonUrl.textContent, copyBtn));
+  const byHand = el("details", { class: "howto", hidden: true }, el("summary", {}, "Add it by hand instead"),
+    el("div", { class: "toolbar addon-url" }, addonUrl, copyBtn),
+    el("ol", { class: "steps" },
+      el("li", {}, "Open Stremio and go to Add-ons."),
+      el("li", {}, "Paste the address above into the search / add-on URL box at the top."),
+      el("li", {}, "Press Install and confirm.")),
+    el("p", { class: "muted" }, "2LogIt only listens on this PC (127.0.0.1), so the addon works with Stremio on this PC."));
+  const calendarBox = el("p", { class: "muted", id: "stremio-calendar-status", role: "status" });
+
   function paintStatus(s) {
     const parts = [];
+    byHand.hidden = !(current.enabled && s.addon_url);
+    if (s.addon_url) addonUrl.textContent = s.addon_url;
+    if (current.calendar) {
+      calendarBox.textContent = !current.enabled ? "The addon is off, so no calendar is received."
+        : s.calendar_received_utc_ms ? `${count(s.calendar_shows, "show")} received from your Stremio calendar, last on ${when(s.calendar_received_utc_ms)}.`
+        : "Nothing received yet. Open the calendar in Stremio.";
+    }
+    calendarBox.hidden = !current.calendar;
     if (!current.enabled) {
-      parts.push(el("p", { class: "muted" }, "The addon is off. Turn it on to get an address to install in Stremio."));
+      parts.push(el("p", { class: "muted" }, "The addon is off. Press Add to Stremio to turn it on and install it."));
     } else {
       const bits = [
         ["Listener", badge(s.listening ? "Listening" : "Not listening", s.listening ? "ok" : "warn")],
@@ -701,21 +751,6 @@ export function stremioBlock(first, firstStatus, error) {
         ["Events rejected", s.events_rejected],
         ["Last event", when(s.last_event_utc_ms)],
       ];
-      if (s.addon_url) {
-        const copyBtn = el("button", { type: "button" }, "Copy");
-        copyBtn.addEventListener("click", () => copy(s.addon_url, copyBtn));
-        parts.push(
-          el("div", { class: "toolbar addon-url" }, el("code", { class: "mono", id: "stremio-addon-url" }, s.addon_url), copyBtn),
-          el(
-            "ol",
-            { class: "steps" },
-            el("li", {}, "Open Stremio and go to Add-ons."),
-            el("li", {}, "Paste the address above into the search / add-on URL box at the top."),
-            el("li", {}, "Press Install and confirm."),
-          ),
-          el("p", { class: "muted" }, "2LogIt only listens on this PC (127.0.0.1), so the addon works with Stremio on this PC."),
-        );
-      }
       parts.push(keyValues(bits));
       if (s.error) parts.push(el("p", { class: "warn-text", role: "alert" }, `The addon could not start: ${s.error}`));
     }
@@ -734,15 +769,29 @@ export function stremioBlock(first, firstStatus, error) {
     el(
       "p",
       { class: "muted" },
-      "Stremio can report what you watch to 2LogIt through a small local addon that you install once in Stremio.",
+      "Stremio can report what you watch to 2LogIt through a small local addon. Press the button and Stremio asks whether to install it.",
     ),
+    el("div", { class: "toolbar" }, add),
+    msg,
     el("div", { class: "settings-block" }, el("label", { class: "field check switch", for: "stremio-enable" }, enable, el("span", {}, "Record what I watch in Stremio"))),
+    statusBox,
+    byHand,
     el("details", { class: "howto" }, el("summary", {}, "Addon port"),
       el("div", { class: "toolbar" },
         el("label", { class: "field", for: "stremio-port" }, el("span", { class: "muted" }, "Port (1024–65535)"), port),
         savePort),
       portError),
-    statusBox,
+    el(
+      "div",
+      { class: "settings-block" },
+      el("label", { class: "field check switch", for: "stremio-calendar" }, calendar, el("span", {}, "Show next episodes from my Stremio calendar")),
+      el(
+        "p",
+        { class: "muted" },
+        "The ids of these shows go to Stremio's catalog (Cinemeta) to get their dates. If you added the addon before this version, press Add to Stremio once more. The list refreshes when the calendar is opened in Stremio.",
+      ),
+      calendarBox,
+    ),
     el(
       "div",
       { class: "settings-block" },
@@ -753,7 +802,6 @@ export function stremioBlock(first, firstStatus, error) {
         "Look up names through Stremio's Cinemeta service. Only the IMDb id is sent. Without it, items show their id until you rename them.",
       ),
     ),
-    msg,
   );
   if (firstStatus) paintStatus(firstStatus);
   else refreshStatus();

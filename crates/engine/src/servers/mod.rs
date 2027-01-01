@@ -43,6 +43,7 @@ use twologit_core::query::{
 use twologit_core::secret::SecretString;
 use twologit_core::{TzOffsetMin, UtcMillis};
 use twologit_ipc::{ErrorCode, MediaServerCommand, QueryFuture, Response};
+use twologit_storage::calendar as calendar_store;
 use twologit_storage::media_servers::{self as store, HistorySync, ServerRow};
 use twologit_storage::{Clock, Error as StorageError, WriterClient};
 
@@ -229,6 +230,13 @@ impl stremio::Counters for State {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .events_rejected = self.stremio_rejected.load(Ordering::Relaxed);
+    }
+
+    fn manifest_read(&self) {
+        self.stremio
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .manifest_read_utc_ms = Some(twologit_storage::clock::system_now_ms());
     }
 }
 
@@ -446,6 +454,8 @@ fn net_error(e: &NetError) -> Response {
 struct StremioTasks {
     listener: tokio::task::JoinHandle<()>,
     player: tokio::task::JoinHandle<()>,
+    /// Keeps the calendar's shows and dates (while `calendar` is on).
+    calendar: Option<tokio::task::JoinHandle<()>>,
     /// Makes the player task send its current state again (after a resume:
     /// the media tracker drops server sessions when the PC sleeps).
     resend: Arc<tokio::sync::Notify>,
@@ -522,9 +532,15 @@ async fn main_loop(ctx: Arc<Ctx>, mut rx: mpsc::UnboundedReceiver<Msg>, stremio:
                     if let Some(t) = stremio_tasks.take() {
                         t.listener.abort();
                         t.player.abort();
+                        if let Some(c) = &t.calendar {
+                            c.abort();
+                        }
                         // Wait until the listener is closed, so its port can be bound again.
                         let _ = t.listener.await;
                         let _ = t.player.await;
+                        if let Some(c) = t.calendar {
+                            let _ = c.await;
+                        }
                         ctx.send_sessions(STREMIO_SOURCE, STREMIO_NAME, "stremio", Vec::new());
                     }
                     stremio_tasks = start_stremio(&ctx, config).await;
@@ -546,6 +562,9 @@ async fn main_loop(ctx: Arc<Ctx>, mut rx: mpsc::UnboundedReceiver<Msg>, stremio:
     if let Some(t) = stremio_tasks {
         t.listener.abort();
         t.player.abort();
+        if let Some(c) = t.calendar {
+            c.abort();
+        }
     }
     ctx.trakt.finish_refresh().await;
 }
@@ -1328,12 +1347,33 @@ async fn start_stremio(ctx: &Arc<Ctx>, config: StremioConfig) -> Option<StremioT
     set(&|s| {
         s.enabled = config.enabled;
         s.cinemeta = config.cinemeta;
+        s.calendar = config.calendar;
         s.listening = false;
         s.error = None;
         s.addon_url = config
             .enabled
             .then(|| format!("http://127.0.0.1:{}/manifest.json", config.port));
     });
+    // Next episodes off: nothing of the calendar is kept (also when the
+    // config file was changed by hand).
+    let kept = if config.calendar {
+        db(&ctx.writer, |c| {
+            Ok((calendar_store::show_count(c)?, calendar_store::received(c)?))
+        })
+        .await
+    } else {
+        db(&ctx.writer, |c| {
+            calendar_store::clear(c).map(|()| (0, None))
+        })
+        .await
+    };
+    match kept {
+        Ok((shows, received)) => set(&|s| {
+            s.calendar_shows = shows;
+            s.calendar_received_utc_ms = received;
+        }),
+        Err(e) => tracing::warn!(error = %e, "could not read the Stremio calendar"),
+    }
     if !config.enabled {
         return None;
     }
@@ -1354,16 +1394,173 @@ async fn start_stremio(ctx: &Arc<Ctx>, config: StremioConfig) -> Option<StremioT
     let (tx, rx) = mpsc::channel(64);
     let counters: Arc<dyn stremio::Counters> = ctx.state.clone();
     let resend = Arc::new(tokio::sync::Notify::new());
+    let (calendar_tx, calendar) = if config.calendar {
+        let (tx, rx) = mpsc::channel(8);
+        (
+            Some(tx),
+            Some(tokio::spawn(stremio_calendar(ctx.clone(), rx))),
+        )
+    } else {
+        (None, None)
+    };
     Some(StremioTasks {
-        listener: tokio::spawn(stremio::serve(listener, config.port, tx, counters)),
+        listener: tokio::spawn(stremio::serve(
+            listener,
+            config.port,
+            tx,
+            calendar_tx,
+            counters,
+        )),
         player: tokio::spawn(stremio_player(
             ctx.clone(),
             rx,
             config.cinemeta,
             resend.clone(),
         )),
+        calendar,
         resend,
     })
+}
+
+// ---------------------------------------------------------------- Stremio calendar (ADR 0012)
+
+/// Cinemeta's dates of a show are asked again after this long.
+const CALENDAR_EVERY_MS: i64 = 86_400_000;
+/// After a failed fetch: wait this long, doubling up to the maximum.
+const CALENDAR_BACKOFF_MIN: Duration = Duration::from_secs(60);
+const CALENDAR_BACKOFF_MAX: Duration = Duration::from_secs(6 * 3600);
+/// Shows per Cinemeta request (keeps each answer small).
+const CALENDAR_BATCH: usize = 20;
+
+/// Keeps the shows Stremio sends and their episode dates. Waits on the
+/// listener's channel and, only while there are shows, on one timer: the
+/// next daily refresh or the backoff after a failure. Failures keep the
+/// old dates.
+async fn stremio_calendar(ctx: Arc<Ctx>, mut rx: mpsc::Receiver<stremio::CalendarIds>) {
+    let mut backoff: Option<Duration> = None;
+    let mut retry_at: Option<tokio::time::Instant> = None;
+    loop {
+        let next = match retry_at {
+            Some(at) => Some(at),
+            None => match db(&ctx.writer, |c| {
+                calendar_store::next_due(c, CALENDAR_EVERY_MS)
+            })
+            .await
+            {
+                Ok(due) => due.map(|due| {
+                    let wait = u64::try_from(due.saturating_sub(ctx.now())).unwrap_or(0);
+                    tokio::time::Instant::now() + Duration::from_millis(wait)
+                }),
+                Err(StorageError::WriterStopped) => return,
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not read the Stremio calendar");
+                    Some(tokio::time::Instant::now() + CALENDAR_BACKOFF_MAX)
+                }
+            },
+        };
+        let received = tokio::select! {
+            msg = rx.recv() => match msg {
+                Some(ids) => Some(ids),
+                None => return,
+            },
+            () = async {
+                match next {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => None,
+        };
+        if let Some(ids) = received {
+            let now = ctx.now();
+            let count = ids.ids.len();
+            let stored = db(&ctx.writer, move |c| {
+                let changed = if ids.replace {
+                    calendar_store::replace_shows(c, &ids.ids, now)?
+                } else {
+                    calendar_store::add_shows(c, &ids.ids, now)?
+                };
+                Ok((changed, calendar_store::show_count(c)?))
+            })
+            .await;
+            let changed = match stored {
+                Ok((changed, shows)) => {
+                    let mut s = ctx
+                        .state
+                        .stremio
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    s.calendar_shows = shows;
+                    s.calendar_received_utc_ms = Some(now);
+                    changed
+                }
+                Err(StorageError::WriterStopped) => return,
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not keep the Stremio calendar");
+                    false
+                }
+            };
+            tracing::debug!(count, changed, "Stremio sent its calendar");
+            // Only a changed set is fetched at once (and not while backing
+            // off); otherwise the timer decides.
+            if !changed || retry_at.is_some() {
+                continue;
+            }
+        }
+        match refresh_calendar(&ctx).await {
+            Ok(shows) => {
+                tracing::debug!(shows, "Stremio calendar dates fetched");
+                backoff = None;
+                retry_at = None;
+            }
+            Err(e) => {
+                let wait =
+                    backoff.map_or(CALENDAR_BACKOFF_MIN, |b| (b * 2).min(CALENDAR_BACKOFF_MAX));
+                tracing::info!(error = %e, retry_in_s = wait.as_secs(), "could not fetch the Stremio calendar dates");
+                backoff = Some(wait);
+                retry_at = Some(tokio::time::Instant::now() + jitter(wait));
+            }
+        }
+    }
+}
+
+/// Ask Cinemeta for the shows that are due; returns how many were asked.
+async fn refresh_calendar(ctx: &Ctx) -> Result<usize, String> {
+    let now = ctx.now();
+    let due = db(&ctx.writer, move |c| {
+        calendar_store::shows_due(c, now - CALENDAR_EVERY_MS)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if due.is_empty() {
+        return Ok(0);
+    }
+    let base = ctx.cinemeta.as_ref().map_err(ToString::to_string)?;
+    for chunk in due.chunks(CALENDAR_BATCH) {
+        let shows = stremio::cinemeta_calendar(base, chunk, now)
+            .await
+            .map_err(|e| e.to_string())?;
+        let chunk = chunk.to_vec();
+        db(&ctx.writer, move |c| {
+            let mut unknown = Vec::new();
+            for id in chunk {
+                match shows.iter().find(|s| s.imdb == id) {
+                    Some(show) => calendar_store::store_episodes(
+                        c,
+                        &show.imdb,
+                        show.name.as_deref(),
+                        &show.episodes,
+                        now,
+                    )?,
+                    None => unknown.push(id),
+                }
+            }
+            // Cinemeta does not know them: asked again a day later.
+            calendar_store::mark_fetched(c, &unknown, now)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(due.len())
 }
 
 struct StremioWatch {

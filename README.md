@@ -33,6 +33,8 @@
 | **Music** | What plays on your PC, plus your history from Spotify or Last.fm. |
 | **Movies and shows** | What you watch in local players and browsers, or with Stremio, Trakt, Plex and Jellyfin. |
 | **Apps and websites** | How long you used them. Websites are off until you turn them on. |
+| **Statuses, ratings and books** | Mark what you want to watch or play, finished or dropped, rate it, and keep a list of your books. |
+| **Next episodes** | What airs next for the shows in your Stremio calendar, if you turn it on. |
 | **History you control** | Search, correct, merge or hide any entry, or add your own activities. |
 | **Imports** | Your past listening and watching, from the files Spotify and Google give you. |
 

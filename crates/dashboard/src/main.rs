@@ -3,11 +3,13 @@
 
 mod artwork;
 mod autostart;
+mod books;
 mod browser;
 mod engine_proc;
 mod file_dialog;
 mod pictures;
 mod single_instance;
+mod stremio;
 mod updates;
 
 use std::path::PathBuf;
@@ -17,6 +19,9 @@ use engine_proc::{ProcError, StartResult};
 use serde::Serialize;
 use twologit_ipc::model::SongCover;
 use twologit_ipc::model::{ActivityDailyQuery, HistoryEdit, HistoryResult, ReportTotals};
+use twologit_ipc::model::{
+    Book, BookInput, BookQuery, Mark, MarkStatus, NextEpisodes, NextEpisodesQuery,
+};
 use twologit_ipc::model::{
     CandidateAnswer, CategoryRecord, DbInfo, DeviceRecord, GameCandidateRecord, GameLobbyStatus,
     GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, MediaDaily,
@@ -838,6 +843,51 @@ async fn list_media(query: MediaLibraryQuery) -> CmdResult<Page<MediaLibraryRow>
     Ok(client.list_media(&query).await?)
 }
 
+// ---- statuses, books, next episodes (protocol 16) ----
+
+/// Replace the status and rating of a movie, show or game.
+#[tauri::command]
+async fn set_mark(
+    subject_id: i64,
+    status: Option<MarkStatus>,
+    rating: Option<u8>,
+) -> CmdResult<Mark> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.set_mark(subject_id, status, rating).await?)
+}
+
+#[tauri::command]
+async fn list_books(query: BookQuery) -> CmdResult<Page<Book>> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.list_books(query).await?)
+}
+
+#[tauri::command]
+async fn get_book(id: i64) -> CmdResult<Book> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.get_book(id).await?)
+}
+
+/// Adds a book (`id` null) or replaces one; the engine checks every field.
+#[tauri::command]
+async fn save_book(id: Option<i64>, book: BookInput) -> CmdResult<Book> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.save_book(id, book).await?)
+}
+
+#[tauri::command]
+async fn delete_book(id: i64) -> CmdResult<i64> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.delete_book(id).await?)
+}
+
+/// The next episodes of the shows in the user's Stremio calendar.
+#[tauri::command]
+async fn list_next_episodes(query: NextEpisodesQuery) -> CmdResult<NextEpisodes> {
+    let mut client = Client::connect_current_user().await?;
+    Ok(client.list_next_episodes(query).await?)
+}
+
 impl From<AutostartError> for CommandError {
     fn from(e: AutostartError) -> Self {
         Self {
@@ -1052,6 +1102,15 @@ fn main() {
             import_accept_changes,
             media_views_daily,
             list_media,
+            set_mark,
+            list_books,
+            get_book,
+            save_book,
+            delete_book,
+            list_next_episodes,
+            stremio::add_to_stremio,
+            books::search_books,
+            books::book_cover,
             list_music_services,
             add_music_service,
             remove_music_service,

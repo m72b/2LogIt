@@ -3,11 +3,11 @@
 import { api, describeError } from "../api.js";
 import { backdropOf, cover, withCredit } from "../covers.js";
 import { badge, el, emptyState, labeled, select } from "../dom.js";
-import { dayText, formatHours } from "../format.js";
+import { dayText, formatHours, startOfTodayMs, upcomingText } from "../format.js";
 import { icon } from "../icons.js";
+import { markControl, smallStars, statusFilter } from "../marks.js";
 import { markNav, navigate } from "../navigate.js";
 import { mountView } from "../view.js";
-import { mergeIntervals } from "./activity-data.js";
 import { MAX_DAYS, serviceName, sessionsList } from "./media.js";
 import { mergeSection } from "./merge.js";
 
@@ -22,7 +22,7 @@ const LIBRARIES = {
     empty: "Artists and songs appear here once you play music on this PC, or connect Spotify or Last.fm under Settings." },
 };
 const state = {
-  video: { tab: "show", sort: "last_played", search: "" },
+  video: { tab: "show", sort: "last_played", search: "", status: null },
   music: { tab: "artist", sort: "time", search: "" },
 };
 const GROUPS = new Set(["tv_show", "artist", "music_album", "podcast"]);
@@ -30,6 +30,7 @@ const ITEMS = { show: "episode", podcast: "episode", music: "song", audiobook: "
 let notice = null; // shown once, after a merge
 
 const count = (n, one) => `${n.toLocaleString()} ${n === 1 ? one : one + "s"}`;
+const MARKED = new Set(["show", "movie"]); // the tabs whose entries can have a status and a rating
 const shapeOf = (row) => (["movie", "show"].includes(row.media_type) ? "poster" : "square");
 const itemOf = (row) => ({ kind: row.subject_kind, name: row.name, id: row.subject_id, artist: row.media_type === "music" ? row.group_name : null });
 
@@ -51,7 +52,8 @@ function card(row, from) {
   return el("button", { type: "button", class: "card", onclick: () => navigate("title", { row, from }) },
     cover(itemOf(row), { shape: shapeOf(row), title: true }),
     el("strong", { dir: "auto", title: row.name }, row.subject_kind === "music_track" ? songName(row) : row.name),
-    el("small", { class: "muted", dir: "auto" }, row.playing_now ? "Playing now" : facts(row)));
+    el("small", { class: "muted", dir: "auto" }, row.playing_now ? "Playing now" : facts(row)),
+    smallStars(row.rating));
 }
 
 /** Rows of list_media, page by page, drawn by `draw(rows)` with "Load more". */
@@ -110,14 +112,22 @@ export function library(container, kind) {
     fill();
   } }, label));
   const wall = el("div", {});
+  const marked = () => kind === "video" && MARKED.has(filter.tab);
+  const status = statusFilter("tv_show", filter.status, (value) => {
+    filter.status = value;
+    fill();
+  });
+  const statusField = labeled("Status", status);
 
   function fill() {
+    statusField.hidden = !marked();
     const song = filter.tab === "song";
     const query = {
       media_types: [kind === "music" ? "music" : filter.tab],
       level: song ? "item" : "group",
       search: filter.search || null,
       sort: filter.sort,
+      status: marked() ? filter.status : null,
     };
     wall.replaceChildren(pages(query,
       (rows) => withCredit(el("div", {}, el("div", { class: `wall ${shapeOf(rows[0]) === "square" ? "is-square" : ""}` }, rows.map((row) => card(row, kind)))), true),
@@ -143,7 +153,7 @@ export function library(container, kind) {
       out.append(el("p", { class: "notice ok", role: "status" }, notice));
       notice = null;
     }
-    out.append(el("div", { class: "wall-tools" }, el("div", { class: "tabs", role: "group", "aria-label": "Show" }, buttons), el("div", { class: "toolbar" }, search, labeled("Sort", sort))), wall);
+    out.append(el("div", { class: "wall-tools" }, el("div", { class: "tabs", role: "group", "aria-label": "Show" }, buttons), el("div", { class: "toolbar" }, search, kind === "video" ? statusField : null, labeled("Sort", sort))), wall);
     fill();
   } });
 }
@@ -179,7 +189,23 @@ async function allSessions(row) {
   return sessions;
 }
 
-const playedIn = (sessions) => mergeIntervals(sessions.map((s) => [s.start_utc_ms, s.end_utc_ms ?? Date.now()])).reduce((sum, [start, end]) => sum + end - start, 0);
+/** Time played, without the breaks inside a session; sessions at the same time (the same episode under two names) count once. */
+function playedIn(sessions) {
+  let total = 0;
+  let end = -Infinity;
+  let items = new Map();
+  const close = () => { total += Math.max(0, ...items.values()); };
+  for (const s of [...sessions].sort((a, b) => a.start_utc_ms - b.start_utc_ms)) {
+    if (s.start_utc_ms >= end) {
+      close();
+      items = new Map();
+    }
+    items.set(s.item_subject_id, (items.get(s.item_subject_id) || 0) + s.duration_ms);
+    end = Math.max(end, s.end_utc_ms ?? Date.now());
+  }
+  close();
+  return total;
+}
 
 function episodeName(session) {
   let name = session.item_name || "";
@@ -219,6 +245,16 @@ function seasons(sessions) {
   return el("section", {}, el("div", { class: "seasons", role: "group", "aria-label": "Seasons" }, buttons), list);
 }
 
+/** The next episode of a show in the user's Stremio calendar; null when there is none or it cannot be read. */
+async function nextEpisode(subjectId) {
+  try {
+    const { items } = await api.nextEpisodes({ from_ms: startOfTodayMs(), to_ms: startOfTodayMs() + 399 * DAY_MS, first_per_show: true, limit: 500 });
+    return items.find((item) => item.show_subject_id === subjectId) || null;
+  } catch {
+    return null;
+  }
+}
+
 /** One show, movie, artist, song, podcast or video: {row, from}. */
 export function titlePage(container, target) {
   if (!target) {
@@ -240,18 +276,20 @@ export function titlePage(container, target) {
     }
     const isShow = row.subject_kind === "tv_show";
     const sessions = isShow && row.last_played_utc_ms !== null ? await allSessions(row) : null;
+    const next = isShow ? await nextEpisode(row.subject_id) : null;
     const picture = cover(itemOf(row), { shape: shapeOf(row), title: true });
     const backdrop = backdropOf(itemOf(row), picture);
     const kindName = { show: "Series", movie: "Movie", video: "Video", music: row.subject_kind === "artist" ? "Artist" : "Song", podcast: "Podcast", audiobook: "Audiobook" }[row.media_type];
     const head = withCredit(el("section", { class: "title-hero" }, picture, el("div", {},
       el("span", { class: "badges" }, badge(kindName, "info"), row.playing_now ? badge("Playing now", "ok") : null),
       el("p", { class: "title-name", dir: "auto", "aria-hidden": "true" }, row.subject_kind === "music_track" ? songName(row) : row.name),
-      el("p", { class: "muted" }, facts(row)))));
+      el("p", { class: "muted" }, facts(row)),
+      isShow || row.subject_kind === "movie" ? markControl({ kind: row.subject_kind, mark: row, save: (status, rating) => api.setMark(row.subject_id, status, rating) }) : null)));
     const pair = (label, value) => (value ? [el("dt", {}, label), el("dd", {}, value)] : []);
     const about = el("aside", { class: "panel-card" }, el("h2", {}, "Your time"), el("dl", { class: "fact-list" },
       pair("Played", row.total_ms > 0 ? formatHours(row.total_ms) : ""), pair("Plays", row.play_count ? row.play_count.toLocaleString() : ""), pair("Views", row.view_count ? row.view_count.toLocaleString() : ""),
       pair("First", row.first_played_utc_ms === null ? "" : dayText(row.first_played_utc_ms)), pair("Last", row.last_played_utc_ms === null ? "" : dayText(row.last_played_utc_ms)),
-      pair("From", (row.services || []).map(serviceName).join(", "))));
+      pair("From", (row.services || []).map(serviceName).join(", ")), pair("Next", next ? upcomingText(next.released_utc_ms) : "")));
 
     const body = el("div", { class: "title-body" });
     if (isShow && sessions?.length) body.append(seasons(sessions), sessions.length >= MAX_SESSIONS ? el("p", { class: "muted" }, `Only the newest ${MAX_SESSIONS.toLocaleString()} sessions are listed.`) : "");

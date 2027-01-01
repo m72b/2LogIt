@@ -3,7 +3,7 @@
 import { api } from "../api.js";
 import { backdropOf, cover, coverOf, withCredit } from "../covers.js";
 import { el } from "../dom.js";
-import { dayText, formatDuration, formatHours, formatTime, startOfTodayMs } from "../format.js";
+import { dayText, formatDuration, formatHours, formatTime, startOfTodayMs, upcomingText } from "../format.js";
 import { icon } from "../icons.js";
 import { navigate } from "../navigate.js";
 import { mountView } from "../view.js";
@@ -13,6 +13,7 @@ import { episodeLabel, serviceName } from "./media.js";
 import { coversQuestion } from "./online-artwork.js";
 
 const SHOWS = 9;
+const NEXT = 6;
 const DAY_MS = 86_400_000;
 // The colours of Home and Reports: one per kind of activity.
 const TYPES = [["video", "Shows and movies"], ["games", "Games"], ["music", "Music"], ["apps", "Apps and sites"], ["other", "Everything else"]];
@@ -153,6 +154,34 @@ function episodeText(session) {
   return [place.charAt(0).toUpperCase() + place.slice(1) || episodeLabel(session), name ? `“${name}”` : ""].filter(Boolean).join(" ");
 }
 
+/** The next episode of up to six shows from the user's Stremio calendar; null (no section at all) when there are none. */
+function nextSection(items) {
+  const seen = new Set();
+  const entries = [];
+  for (const item of items) {
+    const key = item.show_subject_id ?? item.imdb_id;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    entries.push(item);
+    if (entries.length === NEXT) break;
+  }
+  if (!entries.length) return null;
+  const open = (item) => navigate("title", { from: "overview", row: {
+    subject_id: item.show_subject_id, subject_kind: "tv_show", media_type: "show", name: item.show_name, group_subject_id: null, group_name: null,
+    total_ms: 0, session_count: 0, play_count: 0, view_count: 0, item_count: 0, first_played_utc_ms: null, last_played_utc_ms: null,
+    playing_now: false, services: [], merged_count: 0 } });
+  return el("section", { class: "next-episodes" }, heading("calendar", "Next episodes"),
+    el("ul", { class: "next-list" }, entries.map((item) => {
+      const inside = [cover({ kind: "tv_show", name: item.show_name, id: item.show_subject_id }, { title: false }),
+        el("span", { class: "next-text" }, el("small", { class: "next-day" }, upcomingText(item.released_utc_ms)), el("strong", { dir: "auto" }, item.show_name),
+          el("small", { class: "muted" }, `Season ${item.season}, episode ${item.episode}`))];
+      return el("li", {}, item.show_subject_id === null || item.show_subject_id === undefined
+        ? el("div", { class: "next-entry" }, inside)
+        : el("button", { type: "button", class: "next-entry", onclick: () => open(item) }, inside));
+    })),
+    el("p", { class: "muted next-source" }, "From your Stremio calendar"));
+}
+
 function smallList(items, empty) {
   if (!items.length) return el("p", { class: "muted" }, empty);
   return el("ul", { class: "small-list" }, items.map(({ item, name, note, value }) => el("li", {}, cover(item, { shape: "square" }),
@@ -198,11 +227,13 @@ export function overview(container) {
     const weekDate = (offset) => new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6 + offset);
     const weekStart = +weekDate(0);
     const media = (type) => api.listMedia({ media_types: [type], level: "group", sort: "last_played", limit: SHOWS, offset: 0 }).then((page) => page.items).catch(() => []);
-    const [week, shows, movies, played] = await Promise.all([
+    const [week, shows, movies, played, next] = await Promise.all([
       spansBetween(weekStart, +now),
       media("show"),
       media("movie"),
       api.gamesDaily({ from_ms: startOfTodayMs(-29), to_ms: startOfTodayMs(1), subject_id: null }).then((daily) => daily.rows).catch(() => []),
+      // Only what the user's own Stremio calendar holds; a failure is just no section.
+      api.nextEpisodes({ from_ms: startOfTodayMs(), to_ms: startOfTodayMs() + 399 * DAY_MS, first_per_show: true, limit: 500 }).then((answer) => answer.items).catch(() => []),
     ]);
     const spans = calendarActivity(week).filter((span) => span.kind !== "app_running");
     const days = dailyActivity(spans, weekStart, +now);
@@ -215,6 +246,7 @@ export function overview(container) {
         coversQuestion(() => navigate("overview")),
         watched.length ? watchSection(watched, behind) : el("section", {}, heading("video", "Continue watching", () => navigate("video")),
           el("p", { class: "muted" }, "The shows and movies you watch appear here, with the episode you were at.")),
+        nextSection(next),
         el("div", { class: "pair" }, gamesSection(played), musicSection(groups)),
         el("div", { class: "pair" }, appsSection(groups),
           el("section", {}, heading("history", "Recent activity", () => navigate("history")), activityList(recent, "Your recent activity will appear here.")))),

@@ -917,7 +917,8 @@ async fn stremio_addon_events_validation_and_cinemeta() {
                 .set_stremio_settings(StremioSettings {
                     enabled: true,
                     port: 80,
-                    cinemeta: false
+                    cinemeta: false,
+                    calendar: false,
                 })
                 .await
         ),
@@ -928,6 +929,7 @@ async fn stremio_addon_events_validation_and_cinemeta() {
             enabled: true,
             port,
             cinemeta: false,
+            calendar: false,
         })
         .await
         .unwrap();
@@ -949,7 +951,8 @@ async fn stremio_addon_events_validation_and_cinemeta() {
     let manifest = http(port, &get("/manifest.json", "")).await;
     assert!(manifest.starts_with("HTTP/1.1 200"), "{manifest}");
     assert!(manifest.contains("Access-Control-Allow-Origin: *"));
-    assert!(manifest.contains(r#""resources":["player"]"#), "{manifest}");
+    assert!(manifest.contains(r#""resources":["player","#), "{manifest}");
+    assert!(manifest.contains(r#""version":"1.1.0""#), "{manifest}");
     let pre = http(port, "OPTIONS /player/movie/tt0111161/action=start.json HTTP/1.1\r\nHost: x\r\nAccess-Control-Request-Private-Network: true\r\n\r\n").await;
     assert!(
         pre.contains("Access-Control-Allow-Private-Network: true"),
@@ -1030,7 +1033,8 @@ async fn stremio_addon_events_validation_and_cinemeta() {
     assert!(rebound.starts_with("HTTP/1.1 421"), "{rebound}");
     let status = h.client.stremio_status().await.unwrap();
     assert_eq!(status.events_received, 1);
-    assert!(status.events_rejected >= 7, "{status:?}");
+    // Player events only: the refused catalog request is not one.
+    assert_eq!(status.events_rejected, 6, "{status:?}");
     let np = h.client.media_status().await.unwrap().now_playing;
     assert_eq!(np.len(), 1, "forged events changed nothing");
 
@@ -1061,6 +1065,7 @@ async fn stremio_addon_events_validation_and_cinemeta() {
             enabled: true,
             port,
             cinemeta: true,
+            calendar: false,
         })
         .await
         .unwrap();
@@ -1090,6 +1095,7 @@ async fn stremio_addon_events_validation_and_cinemeta() {
             enabled: false,
             port,
             cinemeta: true,
+            calendar: false,
         })
         .await
         .unwrap();
@@ -1100,6 +1106,291 @@ async fn stremio_addon_events_validation_and_cinemeta() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    h.finish().await;
+}
+
+// ---------------------------------------------------------------- Stremio calendar (ADR 0012)
+
+/// RFC 3339 of `days` from now (UTC midnight + 20:00).
+fn day_from_now(days: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    // Civil from days (Howard Hinnant).
+    let z = now / 86_400 + days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T20:00:00.000Z")
+}
+
+fn calendar_meta(id: &str, name: &str, first_day: i64) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "type": "series",
+        "name": name,
+        "videos": [
+            {"id": format!("{id}:1:1"), "season": 1, "episode": 1, "name": "Old", "released": day_from_now(-30)},
+            {"id": format!("{id}:0:1"), "season": 0, "episode": 1, "name": "Special", "released": day_from_now(first_day)},
+            {"id": format!("{id}:2:1"), "season": 2, "episode": 1, "name": "Next", "released": day_from_now(first_day)},
+            {"id": format!("{id}:2:2"), "season": 2, "number": 2, "name": "After", "released": day_from_now(first_day + 7)},
+            {"id": format!("{id}:9:9"), "season": 9, "episode": 9, "released": day_from_now(500)},
+        ]
+    })
+}
+
+async fn wait_status(
+    h: &mut Harness,
+    what: &str,
+    ok: impl Fn(&twologit_core::query::StremioStatus) -> bool,
+) -> twologit_core::query::StremioStatus {
+    for _ in 0..200 {
+        let s = h.client.stremio_status().await.unwrap();
+        if ok(&s) {
+            return s;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{what}: {:?}", h.client.stremio_status().await);
+}
+
+#[tokio::test]
+async fn stremio_calendar_keeps_shows_and_next_episodes() {
+    use twologit_core::query::NextEpisodesQuery;
+    let cinemeta = Fake::start().await;
+    {
+        let handler: Handler = Arc::new(|path: &str, _| {
+            let list = path
+                .strip_prefix("/catalog/series/calendar-videos/calendarVideosIds=")?
+                .strip_suffix(".json")?;
+            let metas: Vec<serde_json::Value> = list
+                .split(',')
+                .filter_map(|id| match id {
+                    "tt0944947" => Some(calendar_meta(id, "Game of Thrones", 3)),
+                    "tt0903747" => Some(calendar_meta(id, "Breaking Bad", 1)),
+                    _ => None,
+                })
+                .collect();
+            Some((
+                200,
+                serde_json::json!({ "metasDetailed": metas }).to_string(),
+            ))
+        });
+        cinemeta.state.lock().unwrap().handler = Some(handler);
+    }
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut h = start(
+        "servers-calendar",
+        ServersConfig {
+            cinemeta: cinemeta.url(),
+            ..ServersConfig::default()
+        },
+    )
+    .await;
+    let settings = |calendar| StremioSettings {
+        enabled: true,
+        port,
+        cinemeta: false,
+        calendar,
+    };
+    assert!(
+        !h.client.stremio_settings().await.unwrap().calendar,
+        "off by default"
+    );
+    h.client
+        .set_stremio_settings(settings(false))
+        .await
+        .unwrap();
+    wait_status(&mut h, "listening", |s| s.listening).await;
+    let stremio = "Origin: https://web.stremio.com\r\nSec-Fetch-Mode: cors\r\n";
+    let both = "/catalog/series/calendar-videos/calendarVideosIds=tt0944947%2Ctt0903747.json";
+    let query = NextEpisodesQuery {
+        from_ms: 0,
+        to_ms: 0,
+        first_per_show: false,
+        limit: 100,
+    };
+    let now_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    };
+    let window = || NextEpisodesQuery {
+        from_ms: now_ms() - 86_400_000,
+        to_ms: now_ms() + 399 * 86_400_000,
+        ..query
+    };
+
+    // Off: answered, nothing kept, nothing asked.
+    let answer = http(port, &get(both, stremio)).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.ends_with(r#"{"metasDetailed":[]}"#), "{answer}");
+    let manifest = http(port, &get("/manifest.json", "")).await;
+    assert!(manifest.contains("calendar-videos"), "{manifest}");
+    let s = h.client.stremio_status().await.unwrap();
+    assert!(!s.calendar && s.calendar_shows == 0 && s.calendar_received_utc_ms.is_none());
+    assert!(s.manifest_read_utc_ms.is_some(), "{s:?}");
+    assert!(cinemeta.seen("/catalog/").is_empty());
+
+    // On: the shows are kept and their dates fetched at once.
+    h.client.set_stremio_settings(settings(true)).await.unwrap();
+    wait_status(&mut h, "listening", |s| s.listening && s.calendar).await;
+    // A forged web page is refused.
+    let forged = http(
+        port,
+        &get(
+            both,
+            "Origin: https://evil.example\r\nSec-Fetch-Mode: cors\r\n",
+        ),
+    )
+    .await;
+    assert!(forged.starts_with("HTTP/1.1 403"), "{forged}");
+    let answer = http(port, &get(both, stremio)).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let s = wait_status(&mut h, "two shows", |s| s.calendar_shows == 2).await;
+    assert!(s.calendar_received_utc_ms.is_some());
+    let mut next = h.client.list_next_episodes(window()).await.unwrap();
+    for _ in 0..200 {
+        if next.items.len() == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        next = h.client.list_next_episodes(window()).await.unwrap();
+    }
+    let got: Vec<(&str, u32, u32)> = next
+        .items
+        .iter()
+        .map(|e| (e.show_name.as_str(), e.season, e.episode))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("Breaking Bad", 2, 1),
+            ("Game of Thrones", 2, 1),
+            ("Breaking Bad", 2, 2),
+            ("Game of Thrones", 2, 2),
+        ],
+        "oldest first, no specials, nothing outside the window"
+    );
+    assert_eq!(next.show_count, 2);
+    assert!(next.fetched_utc_ms.is_some());
+    assert!(next.items.iter().all(|e| e.show_subject_id.is_none()));
+    let asked = cinemeta.seen("/catalog/");
+    assert_eq!(asked.len(), 1, "one request for both shows");
+    assert!(
+        asked[0].path.contains("tt0903747") && asked[0].path.contains("tt0944947"),
+        "{}",
+        asked[0].path
+    );
+    // The same set again: nothing is fetched (daily refresh only).
+    http(port, &get(both, stremio)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(cinemeta.seen("/catalog/").len(), 1);
+
+    // last-videos only adds; an unknown show is asked once.
+    http(
+        port,
+        &get(
+            "/catalog/series/last-videos/lastVideosIds=tt0000003.json",
+            stremio,
+        ),
+    )
+    .await;
+    wait_status(&mut h, "three shows", |s| s.calendar_shows == 3).await;
+    // calendar-videos replaces.
+    http(
+        port,
+        &get(
+            "/catalog/series/calendar-videos/calendarVideosIds=tt0944947.json",
+            stremio,
+        ),
+    )
+    .await;
+    wait_status(&mut h, "one show", |s| s.calendar_shows == 1).await;
+    let next = h.client.list_next_episodes(window()).await.unwrap();
+    assert_eq!(next.show_count, 1);
+    assert!(next.items.iter().all(|e| e.imdb_id == "tt0944947"));
+    assert_eq!(next.items.len(), 2);
+    // Bad queries are refused.
+    for bad in [
+        query,
+        NextEpisodesQuery {
+            from_ms: 0,
+            to_ms: 401 * 86_400_000,
+            ..query
+        },
+    ] {
+        assert_eq!(
+            code_of(h.client.list_next_episodes(bad).await),
+            ErrorCode::BadRequest
+        );
+    }
+
+    // Off again: everything is deleted.
+    h.client
+        .set_stremio_settings(settings(false))
+        .await
+        .unwrap();
+    let s = wait_status(&mut h, "cleared", |s| !s.calendar && s.calendar_shows == 0).await;
+    assert!(s.calendar_received_utc_ms.is_none());
+    let next = h.client.list_next_episodes(window()).await.unwrap();
+    assert!(next.items.is_empty() && next.show_count == 0);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn marks_and_books_through_the_engine() {
+    use twologit_core::query::{BookInput, BookQuery, MarkStatus};
+    let mut h = start("marks-books", ServersConfig::default()).await;
+    let c = &mut h.client;
+    assert_eq!(
+        code_of(c.set_mark(999, Some(MarkStatus::Planned), None).await),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code_of(c.set_mark(999, None, Some(11)).await),
+        ErrorCode::BadRequest
+    );
+    let book = c
+        .save_book(
+            None,
+            BookInput {
+                title: "  Dune ".into(),
+                author: "Frank Herbert".into(),
+                pages: Some(600),
+                page: Some(10),
+                ..BookInput::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(book.title, "Dune");
+    assert_eq!(c.get_book(book.id).await.unwrap(), book);
+    let bad = BookInput {
+        title: "Dune".into(),
+        pages: Some(5),
+        page: Some(10),
+        ..BookInput::default()
+    };
+    assert_eq!(
+        code_of(c.save_book(Some(book.id), bad).await),
+        ErrorCode::BadRequest
+    );
+    let page = c.list_books(BookQuery::default()).await.unwrap();
+    assert_eq!((page.total, page.items.len()), (1, 1));
+    assert_eq!(c.delete_book(book.id).await.unwrap(), book.id);
+    assert_eq!(code_of(c.get_book(book.id).await), ErrorCode::NotFound);
+    assert_eq!(code_of(c.delete_book(book.id).await), ErrorCode::NotFound);
     h.finish().await;
 }
 

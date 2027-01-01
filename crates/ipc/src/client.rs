@@ -5,6 +5,7 @@ use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::time::{sleep, timeout};
 use twologit_core::GameSource;
 use twologit_core::query::{ActivityDailyQuery, ReportTotals};
+use twologit_core::query::{Book, BookInput, BookQuery, Mark, MarkStatus};
 use twologit_core::query::{
     CandidateAnswer, CategoryRecord, DbInfo, DeviceRecord, GameCandidateRecord, GameLobbyStatus,
     GameQuery, GameSummary, GamesDaily, GamesDailyQuery, GamesSettings, MediaDaily,
@@ -23,6 +24,7 @@ use twologit_core::query::{
 use twologit_core::query::{
     MusicServiceKind, MusicServiceRecord, MusicServiceTest, SpotifySignIn, SpotifySignInStatus,
 };
+use twologit_core::query::{NextEpisodes, NextEpisodesQuery};
 use twologit_core::query::{TraktSignIn, TraktSignInStatus, TraktStatus};
 use twologit_core::secret::SecretString;
 use windows::Win32::Foundation::HANDLE;
@@ -793,6 +795,65 @@ impl Client {
     pub async fn list_media(&mut self, query: &MediaLibraryQuery) -> Result<Page<MediaLibraryRow>> {
         match roundtrip(&mut self.pipe, &Request::ListMedia(query.clone())).await? {
             Response::MediaLibrary(p) => Ok(p),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    // ---- statuses, books, next episodes (protocol 16) ----
+
+    /// Replace the status and rating of a movie, show or game. The answer
+    /// names the subject the mark was written to (the entry a merged entry
+    /// counts under).
+    pub async fn set_mark(
+        &mut self,
+        subject_id: i64,
+        status: Option<MarkStatus>,
+        rating: Option<u8>,
+    ) -> Result<Mark> {
+        let request = Request::SetMark {
+            subject_id,
+            status,
+            rating,
+        };
+        match roundtrip(&mut self.pipe, &request).await? {
+            Response::Mark(m) => Ok(m),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn list_books(&mut self, query: BookQuery) -> Result<Page<Book>> {
+        match roundtrip(&mut self.pipe, &Request::ListBooks(query)).await? {
+            Response::Books(p) => Ok(p),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn get_book(&mut self, id: i64) -> Result<Book> {
+        match roundtrip(&mut self.pipe, &Request::GetBook { id }).await? {
+            Response::Book(b) => Ok(b),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Add (`id: None`) or replace a book.
+    pub async fn save_book(&mut self, id: Option<i64>, book: BookInput) -> Result<Book> {
+        match roundtrip(&mut self.pipe, &Request::SaveBook { id, book }).await? {
+            Response::Book(b) => Ok(b),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub async fn delete_book(&mut self, id: i64) -> Result<i64> {
+        match roundtrip(&mut self.pipe, &Request::DeleteBook { id }).await? {
+            Response::BookDeleted { id } => Ok(id),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Episodes of the shows of the user's Stremio calendar.
+    pub async fn list_next_episodes(&mut self, query: NextEpisodesQuery) -> Result<NextEpisodes> {
+        match roundtrip(&mut self.pipe, &Request::ListNextEpisodes(query)).await? {
+            Response::NextEpisodes(n) => Ok(n),
             other => Err(unexpected(other)),
         }
     }

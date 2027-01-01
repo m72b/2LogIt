@@ -20,6 +20,14 @@ The app stores site names and times in a database on your PC. The developer does
 
 The app has a setting called "Look up online covers". It is off unless you turn it on. When it is on, the app sends the names of what is on screen, including site names, to find a matching picture: shows and movies to Stremio's catalog, Wikidata and Apple; games to Steam and Wikidata; songs to Deezer and Apple; artists to Deezer, Wikipedia and Wikidata; apps and websites to Wikidata. Pictures are downloaded from these services, Wikimedia and MetaHub. These services also receive your IP address. They are never told when or for how long you used something. The pictures are kept on your PC so they need not be downloaded again; turning the setting off removes them.
 
+## Books
+
+When you press "Search" in the form for a book, the title you typed is sent to openlibrary.org. The cover of the book you choose is downloaded from Open Library and the Internet Archive. These services also receive your IP address. The rest of your list stays on your PC.
+
+## Next episodes
+
+The app has a setting called "Show next episodes from my Stremio calendar". It is off unless you turn it on. When it is on, the Stremio app on your PC tells 2LogIt which shows are in your Stremio library, and 2LogIt sends their IMDb numbers to Stremio's catalog (Cinemeta) to get the episode dates. Cinemeta also receives your IP address. Turning the setting off deletes the list.
+
 ## Updates
 
 If you agree to a daily check, or press "Check for updates", the app asks GitHub for the newest version. If you install an update, the app downloads it from GitHub. GitHub receives your IP address, as with any download. The app sends no history and no identifier.

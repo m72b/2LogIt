@@ -245,11 +245,62 @@ impl EngineApi for FakeData {
                     db_file_bytes: 4096,
                 })
             }
+            DataQuery::Books(q) => Response::Books(Page {
+                items: vec![book(4)],
+                total: 1,
+                limit: q.limit,
+                offset: q.offset,
+            }),
+            DataQuery::Book { id } => Response::Book(book(id)),
+            DataQuery::NextEpisodes(q) => {
+                Response::NextEpisodes(twologit_ipc::model::NextEpisodes {
+                    items: vec![twologit_ipc::model::NextEpisode {
+                        imdb_id: "tt0944947".into(),
+                        show_name: "Show".into(),
+                        show_subject_id: None,
+                        season: 1,
+                        episode: 2,
+                        title: None,
+                        released_utc_ms: q.from_ms,
+                    }],
+                    show_count: 1,
+                    received_utc_ms: Some(5),
+                    fetched_utc_ms: None,
+                })
+            }
         };
         Box::pin(async move { response })
     }
 
     fn command(&self, command: Command) -> QueryFuture {
+        match command {
+            Command::SetMark {
+                subject_id,
+                status,
+                rating,
+            } => {
+                return Box::pin(async move {
+                    Response::Mark(twologit_ipc::model::Mark {
+                        subject_id: subject_id + 1,
+                        status,
+                        rating,
+                        updated_utc_ms: 7,
+                    })
+                });
+            }
+            Command::SaveBook { id, book: input } => {
+                return Box::pin(async move {
+                    Response::Book(twologit_ipc::model::Book {
+                        title: input.title,
+                        ..book(id.unwrap_or(9))
+                    })
+                });
+            }
+            Command::DeleteBook { id } => {
+                return Box::pin(async move { Response::BookDeleted { id } });
+            }
+            _ => {}
+        }
         if command == Command::CleanupRun {
             return Box::pin(async {
                 Response::CleanupDone(twologit_ipc::model::CleanupResult {
@@ -269,6 +320,24 @@ impl EngineApi for FakeData {
                 files: vec!["cover.png".into()],
             }
         })
+    }
+}
+
+fn book(id: i64) -> twologit_ipc::model::Book {
+    twologit_ipc::model::Book {
+        id,
+        title: "Dune".into(),
+        author: "Frank Herbert".into(),
+        status: Some(twologit_ipc::model::MarkStatus::InProgress),
+        rating: Some(9),
+        pages: Some(412),
+        page: Some(100),
+        started_date: Some("2026-12-01".into()),
+        finished_date: None,
+        open_library_key: Some("/works/OL893415W".into()),
+        cover_id: Some(11),
+        created_utc_ms: 1,
+        updated_utc_ms: 2,
     }
 }
 
@@ -418,6 +487,38 @@ async fn every_data_request_roundtrips() {
     let done = c.cleanup_run().await.unwrap();
     assert_eq!(done.deleted.total, 15);
     assert!(done.backup_path.unwrap().ends_with("20261228-153045"));
+    // Statuses, books, next episodes (protocol 16).
+    use twologit_ipc::model::{BookInput, BookQuery, MarkStatus, NextEpisodesQuery};
+    let mark = c
+        .set_mark(12, Some(MarkStatus::Finished), Some(9))
+        .await
+        .unwrap();
+    assert_eq!(
+        (mark.subject_id, mark.status, mark.rating),
+        (13, Some(MarkStatus::Finished), Some(9))
+    );
+    let mark = c.set_mark(12, None, None).await.unwrap();
+    assert_eq!((mark.status, mark.rating), (None, None));
+    let books = c.list_books(BookQuery::default()).await.unwrap();
+    assert_eq!(books.items, vec![book(4)]);
+    assert_eq!(c.get_book(5).await.unwrap(), book(5));
+    let input = BookInput {
+        title: "Emma".into(),
+        ..BookInput::default()
+    };
+    assert_eq!(c.save_book(None, input.clone()).await.unwrap().id, 9);
+    assert_eq!(c.save_book(Some(3), input).await.unwrap().title, "Emma");
+    assert_eq!(c.delete_book(3).await.unwrap(), 3);
+    let next = c
+        .list_next_episodes(NextEpisodesQuery {
+            from_ms: 100,
+            to_ms: 200,
+            first_per_show: false,
+            limit: 50,
+        })
+        .await
+        .unwrap();
+    assert_eq!(next.items[0].released_utc_ms, 100);
 
     // The connection stays usable after an error.
     c.ping().await.unwrap();

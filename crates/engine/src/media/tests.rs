@@ -84,6 +84,7 @@ fn src(s: &str) -> &'static str {
         SOURCE_PLAYERS => "players",
         "jellyfin.1" => "jellyfin",
         "plex.2" => "plex",
+        "stremio" => "stremio",
         other => panic!("unknown source {other}"),
     }
 }
@@ -874,9 +875,60 @@ fn server_sessions_follow_the_30_second_rule_and_pause() {
         [
             closed("jellyfin", "show|s01e02", 0, 40, EndReason::Paused),
             closed("jellyfin", "show|s01e02", 50, 60, EndReason::Superseded),
+            closed("jellyfin", "show|s01e03", 60, 70, EndReason::Stopped),
         ],
-        "the next episode played only 10 s"
+        "an episode a server names counts although it played only 10 s"
     );
+}
+
+#[test]
+fn stremio_counts_once_although_windows_names_it_differently() {
+    let mut h = H::default();
+    let movie = |playing| {
+        let item = crate::media::classify::movie_item("Everything", Some(2022), None).unwrap();
+        let session = RemoteSession {
+            key: "player".into(),
+            item,
+            playing,
+            device: None,
+        };
+        vec![session]
+    };
+    let windows = |status, reported| {
+        let mut s = session(1, "stremio-shell-ng.exe", status, "Everything");
+        s.media.reported = reported;
+        s.media.artist = "Stremio".into();
+        vec![s]
+    };
+    h.sessions(windows(Playing, ReportedType::Music));
+    h.at(2);
+    let stremio = "stremio";
+    h.t.remote_changed(stremio, "Stremio", stremio, movie(true));
+    h.at(60);
+    assert_eq!(h.t.video_apps(), ["stremio-shell-ng.exe"], "never idle");
+    // Paused: Windows may still say it plays for a moment.
+    h.t.remote_changed(stremio, "Stremio", stremio, movie(false));
+    h.at(70);
+    h.sessions(windows(PlayStatus::Paused, ReportedType::Video));
+    assert!(h.t.video_apps().is_empty());
+    h.at(120);
+    h.sessions(windows(Playing, ReportedType::Video));
+    h.t.remote_changed(stremio, "Stremio", stremio, movie(true));
+    h.at(125);
+    h.t.remote_changed(stremio, "Stremio", stremio, vec![]);
+    h.sessions(vec![]);
+    let key = "everything|2022";
+    let once = [
+        closed(stremio, key, 2, 60, Paused),
+        closed(stremio, key, 120, 125, Stopped),
+    ];
+    assert_eq!(h.spans(), once);
+    // Without the add-on Windows' record is all there is: a video, no song.
+    h.at(200);
+    h.sessions(windows(Playing, ReportedType::Music));
+    h.at(240);
+    assert_eq!(h.spans()[2], open("controls", "everything", 200));
+    assert_eq!(h.starts[2].subject.kind, SubjectKind::Video);
 }
 
 #[test]
@@ -888,23 +940,17 @@ fn the_same_playback_seen_by_a_server_and_the_media_controls_is_one_span() {
     h.at(5);
     h.t.remote_changed("plex.2", "Plex", "plex", vec![remote("7", "Show", 2, true)]);
     h.at(45);
-    assert_eq!(h.spans(), [open("controls", "show|s01e02", 0)], "one span");
-    // The app closes; the server still says it plays: its span takes over.
+    assert_eq!(h.spans(), [open("plex", "show|s01e02", 5)], "the server's");
+    // The app closes; the server still says it plays.
     h.sessions(vec![]);
     h.at(60);
-    assert_eq!(
-        h.spans(),
-        [
-            closed("controls", "show|s01e02", 0, 45, EndReason::Stopped),
-            open("plex", "show|s01e02", 45),
-        ]
-    );
+    assert_eq!(h.spans(), [open("plex", "show|s01e02", 5)]);
     // Sleep ends server sessions too; they are re-sent after the resume.
     h.t.suspend(s(70));
     h.t.resume(s(80));
     h.at(200);
-    assert_eq!(h.spans().len(), 2);
-    assert!(h.spans()[1].3.is_some(), "ended at the suspend");
+    assert_eq!(h.spans().len(), 1);
+    assert!(h.spans()[0].3.is_some(), "ended at the suspend");
 }
 
 // ---------------------------------------------------------------- song covers

@@ -17,7 +17,7 @@ const GAMES_FRESH_MS = 60_000;
 const ICONS = {
   game: "games", movie: "video", tv_show: "video", tv_episode: "video", video: "video",
   artist: "music", music_track: "music", music_album: "music", podcast: "music", podcast_episode: "music", audiobook: "music",
-  custom: "clock",
+  custom: "clock", book: "book",
 };
 
 const LOCAL_ONLY = new Set(["video", "podcast", "podcast_episode", "audiobook", "custom"]); // never looked up online
@@ -65,7 +65,7 @@ const onThisPc = line(LOCAL_AT_ONCE);
 const online = line(AT_ONCE);
 
 /** The picture as far as this PC has it; {ask} is what to look up online otherwise. */
-async function lookUp({ kind, name, id, artist }) {
+async function lookUp({ kind, name, id, artist, coverId }) {
   const allowed = onlineArtworkEnabled();
   const fetched = async (type, title, by = null, steamId = null) => {
     if (!allowed || !title) return null;
@@ -91,6 +91,12 @@ async function lookUp({ kind, name, id, artist }) {
     case "artist": return fetched("artist", name);
     case "movie": return fetched("movie", name);
     case "tv_show": return fetched("show", name);
+    case "book": {
+      // The saved cover first, without the network; a new one only when covers are turned on.
+      if (!coverId) return null;
+      const url = await api.bookCover(coverId, false, false);
+      return url ? { url } : allowed ? { askBook: coverId } : null;
+    }
     case "movie_banner": return fetched("movie_banner", name);
     case "tv_show_banner": return fetched("show_banner", name);
     case "music_track": {
@@ -110,7 +116,13 @@ async function lookUp({ kind, name, id, artist }) {
 /** `wanted`: whether the picture is still needed when its turn online comes. */
 async function load(item, wanted) {
   let art = await onThisPc(() => lookUp(item));
-  if (art?.ask) {
+  if (art?.askBook) {
+    const { askBook } = art;
+    art = await online(async () => {
+      if (!wanted()) throw new Error("no longer on the page");
+      return { url: await api.bookCover(askBook, false, true) };
+    });
+  } else if (art?.ask) {
     const { ask } = art;
     art = await online(async () => {
       if (!wanted()) throw new Error("no longer on the page");
@@ -122,7 +134,7 @@ async function load(item, wanted) {
 
 function find(item, wanted = () => true) {
   // A miss counts only for the choice it was looked up with.
-  const key = JSON.stringify([onlineArtworkEnabled(), item.kind, item.id, item.name, item.artist]);
+  const key = JSON.stringify([onlineArtworkEnabled(), item.kind, item.id, item.name, item.artist, item.coverId]);
   let found = cache.get(key);
   if (!found) {
     found = load(item, wanted);

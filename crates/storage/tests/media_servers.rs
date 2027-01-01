@@ -412,12 +412,9 @@ fn media_views_show_services_and_devices() {
     assert_eq!(imported.device.as_deref(), Some("TV (Jellyfin Android TV)"));
     assert_eq!(imported.source_id, format!("jellyfin.{id}.history"));
     assert_eq!(imported.confidence, Confidence::Estimated);
-    let local = sessions
-        .items
-        .iter()
-        .find(|s| s.service == "windows")
-        .unwrap();
-    assert_eq!(local.device, None);
+    // Windows saw the same playback: one play, named after the server.
+    assert_eq!(sessions.total, 1);
+    assert_eq!(imported.duration_ms, 40 * M);
     let filtered = media_queries::media_sessions(
         db.connection(),
         &twologit_core::query::MediaSessionsQuery {

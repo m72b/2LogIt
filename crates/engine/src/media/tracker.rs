@@ -16,13 +16,15 @@
 //!   `sleep`, a setting switched off `user_edit`.
 //! * **Minimum 30 s**: nothing is stored until a watch has played 30 s in
 //!   total; its earlier stretches are then emitted with their real times.
-//!   Watches that end below 30 s leave no trace.
+//!   Watches that end below 30 s leave no trace, except movies and episodes
+//!   from a server or the Stremio add-on, which count from 1 s.
 //! * **One source per playback**: a player process is ignored while a
 //!   media-controls session of the same app reports an item (the session
 //!   knows play / pause and the current item). Without one, the MPC web
 //!   interface (if on and reachable) gives item and state; otherwise the
 //!   file from the command line is assumed to play while the process runs
-//!   (confidence `estimated`).
+//!   (confidence `estimated`). A media-controls session is ignored while a
+//!   server or the Stremio add-on reports the same playback (ADR 0013).
 //! * Video playing in an app (any track, also before 30 s) is reported to
 //!   the application tracker, which never applies idle to that app.
 
@@ -47,6 +49,8 @@ pub const SOURCE_PLAYERS: &str = "windows.media.players";
 pub const SOURCE_PLAYERS_NAME: &str = "Local video players";
 /// A watch counts once it has played this long.
 pub const MIN_PLAY_MS: i64 = 30_000;
+/// A movie or episode a server names exactly counts from here when it ends.
+const MIN_NAMED_PLAY_MS: i64 = 1_000;
 /// MPC web interface poll interval (only while it is on and MPC runs).
 pub const MPC_POLL_MS: i64 = 5_000;
 /// Stretches held per uncounted watch (rapid pause / play).
@@ -763,6 +767,19 @@ impl<O: MediaOs> MediaTracker<O> {
 
     // ------------------------------------------------------------ watches
 
+    /// A media server or the Stremio add-on reports what this media-controls
+    /// session plays: the Stremio app while its add-on has an item playing,
+    /// or the same title playing. (While the add-on's item is paused, the app
+    /// may play something the add-on is not told about, such as a trailer.)
+    fn reported_by_remote(&self, s: &SessionTrack, item: &MediaItem) -> bool {
+        self.remotes.values().any(|r| {
+            r.session.playing
+                && ((r.source.as_str() == crate::servers::STREMIO_SOURCE
+                    && s.app.as_deref().is_some_and(classify::is_stremio))
+                    || classify::same_title(&r.session.item, item))
+        })
+    }
+
     fn desired(&self) -> HashMap<TrackId, Desired> {
         let mut out = HashMap::new();
         if self.suspended {
@@ -771,7 +788,7 @@ impl<O: MediaOs> MediaTracker<O> {
         if self.settings.media_controls {
             for (id, s) in &self.sessions {
                 let Some(item) = &s.item else { continue };
-                if self.app_excluded(s.app.as_deref()) {
+                if self.app_excluded(s.app.as_deref()) || self.reported_by_remote(s, item) {
                     continue;
                 }
                 let track = TrackId::Session(*id);
@@ -939,7 +956,17 @@ impl<O: MediaOs> MediaTracker<O> {
         let Some(mut w) = self.watches.remove(&id) else {
             return;
         };
-        self.count_if_due(&mut w, at);
+        let named = matches!(id, TrackId::Remote(_))
+            && matches!(
+                w.item.subject.kind,
+                SubjectKind::Movie | SubjectKind::TvEpisode
+            );
+        let min = if named {
+            MIN_NAMED_PLAY_MS
+        } else {
+            MIN_PLAY_MS
+        };
+        self.count_from(&mut w, at, min);
         self.close_stretch(&mut w, at, reason);
     }
 
@@ -961,7 +988,11 @@ impl<O: MediaOs> MediaTracker<O> {
     /// Once a watch has played 30 s: store its held stretches with their
     /// real times and open the span of the stretch playing now.
     fn count_if_due(&mut self, w: &mut Watch, now: UtcMillis) {
-        if w.counted || w.played_until(now) < MIN_PLAY_MS {
+        self.count_from(w, now, MIN_PLAY_MS);
+    }
+
+    fn count_from(&mut self, w: &mut Watch, now: UtcMillis, min_ms: i64) {
+        if w.counted || w.played_until(now) < min_ms {
             return;
         }
         w.counted = true;
@@ -1063,6 +1094,21 @@ impl<O: MediaOs> MediaTracker<O> {
             })
             .filter_map(|w| w.app.clone())
             .collect();
+        // Apps whose playback a server reports instead still play video.
+        if self.settings.media_controls && !self.suspended {
+            video.extend(
+                self.sessions
+                    .values()
+                    .filter(|s| s.status == PlayStatus::Playing)
+                    .filter(|s| !self.app_excluded(s.app.as_deref()))
+                    .filter(|s| {
+                        s.item.as_ref().is_some_and(|i| {
+                            i.media_type != MediaType::Music && self.reported_by_remote(s, i)
+                        })
+                    })
+                    .filter_map(|s| s.app.clone()),
+            );
+        }
         video.sort();
         video.dedup();
         if video != self.video_apps {

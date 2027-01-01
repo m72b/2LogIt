@@ -592,7 +592,8 @@ fn library_matches_media_daily_and_pages() {
     let film = &groups[0];
     assert_eq!(
         (film.play_count, film.session_count, film.total_ms),
-        (2, 1, 3 * H)
+        (1, 1, 3 * H),
+        "overlapping: one play"
     );
     assert_eq!(groups[2].view_count, 2);
     assert_eq!(groups[2].services, ["youtube"]);

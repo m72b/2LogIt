@@ -3,6 +3,7 @@ import { backdropOf, cover } from "../covers.js";
 import { badge, el, emptyState, labeled, pager, select, table } from "../dom.js";
 import { dateInputToMs, dayText, formatDuration, formatHours, formatTime, startOfTodayMs } from "../format.js";
 import { icon } from "../icons.js";
+import { markControl, smallStars, statusFilter } from "../marks.js";
 import { setGamesBadge } from "../nav-badge.js";
 import { focusTitle, mountView } from "../view.js";
 import { mergeSection } from "./merge.js";
@@ -10,7 +11,7 @@ import { sameGamesPanel } from "./same-games.js";
 
 const PAGE = 50;
 const MAX_DAYS = 400; // the engine's limit for one games_daily request
-const state = { search: "", offset: 0, range: "7d", from: "", to: "", game: "", gameName: "" };
+const state = { search: "", status: null, offset: 0, range: "7d", from: "", to: "", game: "", gameName: "" };
 
 // One-shot message shown after an answer (the view reloads after each one).
 let pendingNotice = null;
@@ -46,6 +47,12 @@ export function games(container, target) {
   state.gameName = target ? target.name : "";
   const search = el("input", { type: "search", placeholder: "Search games", value: state.search, maxLength: 100 });
   search.setAttribute("aria-label", "Search games");
+  const status = statusFilter("game", state.status, (value) => {
+    state.status = value;
+    state.offset = 0;
+    view.reload();
+  });
+  const statusField = labeled("Status", status);
   const range = select(
     [["today", "Today"], ["7d", "Last 7 days"], ["30d", "Last 30 days"], ["custom", "Custom"]],
     state.range,
@@ -233,7 +240,7 @@ export function games(container, target) {
     const parts = [el("div", { class: "section-head" }, el("h2", {}, "Your games"), el("span", { class: "muted" }, plural(page.total, "game", "games")))];
     if (page.items.length === 0) {
       parts.push(
-        state.search || state.offset > 0
+        state.search || state.status || state.offset > 0
           ? emptyState("No games match", "Change the search or go back a page.")
           : emptyState(
               "No games yet",
@@ -245,7 +252,8 @@ export function games(container, target) {
         el("div", { class: "wall" }, page.items.map((g) => el("button", { type: "button", class: "card", onclick: () => openGame(g) },
           cover({ kind: "game", name: g.name, id: g.subject_id }, { title: true }),
           el("strong", { dir: "auto", title: g.name }, g.name),
-          el("small", { class: "muted" }, g.playing_now ? "Playing now" : [formatHours(g.total_ms), g.last_played_utc_ms === null ? "" : dayText(g.last_played_utc_ms)].filter(Boolean).join(", "))))),
+          el("small", { class: "muted" }, g.playing_now ? "Playing now" : [formatHours(g.total_ms), g.last_played_utc_ms === null ? "" : dayText(g.last_played_utc_ms)].filter(Boolean).join(", ")),
+          smallStars(g.rating)))),
       );
     }
     if (page.total > PAGE || state.offset) parts.push(pager({ offset: page.offset, limit: PAGE, total: page.total, onChange: go }));
@@ -263,7 +271,8 @@ export function games(container, target) {
       el("p", { class: "title-name", dir: "auto", "aria-hidden": "true" }, game.name),
       el("dl", { class: "hero-stats", title: "Total play counts every session once, even if two sources saw it. Active play is time the game was in front; it is only known for games 2LogIt detected itself." },
         fact("Total play", formatHours(game.total_ms)), game.active_ms > 0 ? fact("Active play", formatHours(game.active_ms)) : null,
-        fact("Sessions", game.session_count.toLocaleString()), fact("Last played", game.last_played_utc_ms === null ? "–" : dayText(game.last_played_utc_ms)))))];
+        fact("Sessions", game.session_count.toLocaleString()), fact("Last played", game.last_played_utc_ms === null ? "–" : dayText(game.last_played_utc_ms))),
+      markControl({ kind: "game", mark: game, save: (status, rating) => api.setMark(game.subject_id, status, rating) })))];
   }
 
   async function dailySection() {
@@ -324,11 +333,11 @@ export function games(container, target) {
   view = mountView(container, {
     title: "Games",
     back,
-    toolbar: [search],
+    toolbar: [search, statusField],
     async load(out) {
       const [candidates, page, everyGame] = await Promise.all([
         api.gameCandidates(),
-        api.games({ search: state.search || null, limit: PAGE, offset: state.offset }),
+        api.games({ search: state.search || null, status: state.status, limit: PAGE, offset: state.offset }),
         api.games({ limit: 500, offset: 0 }),
       ]);
       setGamesBadge(candidates.length);
@@ -341,6 +350,7 @@ export function games(container, target) {
       container.querySelector("h1").textContent = game ? game.name : "Games";
       back.hidden = !game;
       search.hidden = Boolean(game);
+      statusField.hidden = Boolean(game);
       container.classList.toggle("is-title", Boolean(game));
       if (!game) state.game = state.gameName = "";
       if (pendingNotice) {

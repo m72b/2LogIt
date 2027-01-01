@@ -233,7 +233,7 @@ fn episodes_group_by_show_and_sources_merge() {
         NOW,
     )
     .unwrap();
-    assert_eq!(page.total, 3);
+    assert_eq!(page.total, 2, "episode 1, seen by two sources, is one play");
     assert_eq!(page.items.len(), 2);
     assert_eq!(page.items[0].item_name, "Test Show S01E02");
     assert_eq!(page.items[0].episode, Some(2));
@@ -255,13 +255,10 @@ fn episodes_group_by_show_and_sources_merge() {
         NOW,
     )
     .unwrap();
-    assert_eq!(page.total, 2);
-    assert!(
-        page.items
-            .iter()
-            .all(|s| s.item_kind == SubjectKind::TvEpisode)
-    );
-    assert_eq!(page.items[1].season, Some(1));
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].item_kind, SubjectKind::TvEpisode);
+    assert_eq!(page.items[0].season, Some(1));
+    assert_eq!(page.items[0].duration_ms, 40 * M, "union of both");
 }
 
 #[test]
