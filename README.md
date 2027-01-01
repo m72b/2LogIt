@@ -67,8 +67,6 @@ Details are in the [privacy policy](PRIVACY.md).
 
 **Requirements:** Windows 10 or 11, 64-bit.
 
-The first stable release is not out yet. Until then, the releases page only has a test version (marked **Pre-release**).
-
 1. Download `2LogIt_<version>_x64-setup.exe` from the [latest release](https://github.com/m72b/2LogIt/releases/latest).
 2. Run it. It installs for your Windows user only and needs no administrator rights.
 3. Open 2LogIt. It keeps recording in the background, with an icon in the tray.
