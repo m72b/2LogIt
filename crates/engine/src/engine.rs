@@ -342,6 +342,32 @@ impl EngineApi for EngineService {
                 },
                 "could not delete a book",
             ),
+            Command::SetLetterboxdSent { subject_ids, sent } => self.write(
+                move |conn, now| {
+                    twologit_storage::letterboxd::set_sent(conn, &subject_ids, sent, now)
+                        .map(|count| Response::LetterboxdSent { count })
+                },
+                "could not save which movies are on Letterboxd",
+            ),
+            Command::ReadLetterboxdFile { path, offset } => Box::pin(async move {
+                let read = tokio::task::spawn_blocking(move || {
+                    crate::imports::letterboxd::read_page(path.expose(), offset)
+                });
+                match read.await {
+                    Ok(Ok(page)) => Response::LetterboxdFile(page),
+                    Ok(Err((code, message))) => Response::error(code, message),
+                    Err(_) => Response::error(ErrorCode::Internal, "the file could not be read"),
+                }
+            }),
+            Command::ImportLetterboxd { movies } => self.write(
+                move |conn, now| {
+                    let movies =
+                        crate::imports::letterboxd::to_import(movies, crate::clock::tz_offset_at)?;
+                    twologit_storage::letterboxd::import_movies(conn, &movies, now)
+                        .map(Response::LetterboxdImported)
+                },
+                "could not import movies from Letterboxd",
+            ),
         }
     }
 }

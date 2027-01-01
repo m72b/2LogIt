@@ -787,7 +787,7 @@ fn next_episodes_name_their_show_and_leave_out_hidden_ones() {
 // ---------------------------------------------------------------- migration
 
 #[test]
-fn a_version_10_database_upgrades_to_11() {
+fn a_version_10_database_upgrades() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("2logit.db");
     let tables = |conn: &Connection| -> Vec<String> {
@@ -817,7 +817,6 @@ fn a_version_10_database_upgrades_to_11() {
         (tables(&conn), subjects)
     };
     let upgraded = Database::open(&path).unwrap();
-    assert_eq!(upgraded.schema_version(), 11);
     assert_eq!(upgraded.schema_version(), migrations::latest_version());
     let after = tables(upgraded.connection());
     let mut added: Vec<&String> = after.iter().filter(|t| !before.contains(t)).collect();
@@ -828,6 +827,9 @@ fn a_version_10_database_upgrades_to_11() {
             "books",
             "calendar_episodes",
             "calendar_shows",
+            "letterboxd_sent",
+            "letterboxd_titles",
+            "letterboxd_watches",
             "subject_marks"
         ]
     );

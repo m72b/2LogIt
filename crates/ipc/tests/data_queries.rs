@@ -268,6 +268,22 @@ impl EngineApi for FakeData {
                     fetched_utc_ms: None,
                 })
             }
+            DataQuery::Letterboxd(q) => Response::Letterboxd(Page {
+                items: vec![twologit_ipc::model::LetterboxdMovie {
+                    subject_id: 8,
+                    duplicate_ids: vec![9],
+                    title: "Film".into(),
+                    year: Some(2019),
+                    imdb_id: None,
+                    rating: Some(9),
+                    last_watched_utc_ms: Some(5),
+                    watched_utc_ms: vec![5],
+                    sent_utc_ms: q.sent.then_some(6),
+                }],
+                total: 1,
+                limit: q.limit,
+                offset: q.offset,
+            }),
         };
         Box::pin(async move { response })
     }
@@ -293,6 +309,31 @@ impl EngineApi for FakeData {
                     Response::Book(twologit_ipc::model::Book {
                         title: input.title,
                         ..book(id.unwrap_or(9))
+                    })
+                });
+            }
+            Command::SetLetterboxdSent { subject_ids, .. } => {
+                return Box::pin(async move {
+                    Response::LetterboxdSent {
+                        count: subject_ids.len() as u64,
+                    }
+                });
+            }
+            Command::ReadLetterboxdFile { offset, .. } => {
+                return Box::pin(async move {
+                    Response::LetterboxdFile(Page {
+                        items: vec![],
+                        total: 9,
+                        limit: 200,
+                        offset,
+                    })
+                });
+            }
+            Command::ImportLetterboxd { movies } => {
+                return Box::pin(async move {
+                    Response::LetterboxdImported(twologit_ipc::model::LetterboxdImported {
+                        added: movies.len() as u64,
+                        ..Default::default()
                     })
                 });
             }
@@ -519,6 +560,24 @@ async fn every_data_request_roundtrips() {
         .await
         .unwrap();
     assert_eq!(next.items[0].released_utc_ms, 100);
+    let query = twologit_ipc::model::LetterboxdQuery {
+        sent: true,
+        ..Default::default()
+    };
+    let movies = c.list_letterboxd(query).await.unwrap();
+    assert_eq!(movies.items[0].sent_utc_ms, Some(6));
+    assert_eq!(c.set_letterboxd_sent(vec![1, 2], true).await.unwrap(), 2);
+    let path = twologit_ipc::model::SecretString::new("x".into());
+    let file = c.read_letterboxd_file(path, 200).await.unwrap();
+    assert_eq!((file.total, file.offset), (9, 200));
+    let film = twologit_ipc::model::LetterboxdFileMovie {
+        title: "Film".into(),
+        year: None,
+        rating: None,
+        dates: vec![],
+        watched: true,
+    };
+    assert_eq!(c.import_letterboxd(vec![film]).await.unwrap().added, 1);
 
     // The connection stays usable after an error.
     c.ping().await.unwrap();

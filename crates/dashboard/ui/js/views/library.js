@@ -118,9 +118,11 @@ export function library(container, kind) {
     fill();
   });
   const statusField = labeled("Status", status);
+  const toLetterboxd = el("button", { type: "button", onclick: () => navigate("letterboxd") }, "Letterboxd");
 
   function fill() {
     statusField.hidden = !marked();
+    toLetterboxd.hidden = kind !== "video" || filter.tab !== "movie";
     const song = filter.tab === "song";
     const query = {
       media_types: [kind === "music" ? "music" : filter.tab],
@@ -153,7 +155,7 @@ export function library(container, kind) {
       out.append(el("p", { class: "notice ok", role: "status" }, notice));
       notice = null;
     }
-    out.append(el("div", { class: "wall-tools" }, el("div", { class: "tabs", role: "group", "aria-label": "Show" }, buttons), el("div", { class: "toolbar" }, search, kind === "video" ? statusField : null, labeled("Sort", sort))), wall);
+    out.append(el("div", { class: "wall-tools" }, el("div", { class: "tabs", role: "group", "aria-label": "Show" }, buttons), el("div", { class: "toolbar" }, toLetterboxd, search, kind === "video" ? statusField : null, labeled("Sort", sort))), wall);
     fill();
   } });
 }
@@ -311,7 +313,7 @@ export function titlePage(container, target) {
         details.addEventListener("toggle", () => details.open && details.childElementCount === 1 && details.append(load()));
         more.append(details);
       } else body.append(el("section", {}, el("h2", {}, "Sessions"), load()));
-    } else if (!GROUPS.has(row.subject_kind)) body.append(el("p", { class: "muted" }, "Views only: there are no sessions with a watch time."));
+    } else if (!GROUPS.has(row.subject_kind)) body.append(el("p", { class: "muted" }, row.services?.includes("letterboxd") ? "Imported from Letterboxd, which has no watch time." : "Views only: there are no sessions with a watch time."));
     more.append(el("details", { class: "howto" }, el("summary", {}, "Merge with another entry"),
       mergeSection({ id: row.subject_id, kind: row.subject_kind, display_name: row.name, merged_count: row.merged_count }, { onChanged: (message) => {
         notice = message;

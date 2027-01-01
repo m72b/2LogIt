@@ -16,6 +16,9 @@ use twologit_core::query::{
 use twologit_core::query::{CleanupPreview, CleanupResult};
 use twologit_core::query::{HistoryEdit, HistoryResult, SongCovers, SongCoversQuery};
 use twologit_core::query::{ImportHint, ImportRecord, MediaViewsDaily, MediaViewsDailyQuery};
+use twologit_core::query::{
+    LetterboxdFileMovie, LetterboxdImported, LetterboxdMovie, LetterboxdQuery,
+};
 use twologit_core::query::{MediaLibraryQuery, MediaLibraryRow};
 use twologit_core::query::{
     MediaServerKind, MediaServerRecord, MediaServerTest, PlexPin, PlexPinStatus, StremioSettings,
@@ -854,6 +857,52 @@ impl Client {
     pub async fn list_next_episodes(&mut self, query: NextEpisodesQuery) -> Result<NextEpisodes> {
         match roundtrip(&mut self.pipe, &Request::ListNextEpisodes(query)).await? {
             Response::NextEpisodes(n) => Ok(n),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    // ---- Letterboxd file (protocol 17) ----
+
+    /// Finished movies that are, or are not, on Letterboxd already.
+    pub async fn list_letterboxd(
+        &mut self,
+        query: LetterboxdQuery,
+    ) -> Result<Page<LetterboxdMovie>> {
+        match roundtrip(&mut self.pipe, &Request::ListLetterboxd(query)).await? {
+            Response::Letterboxd(p) => Ok(p),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Say that 1 to 500 movies are on Letterboxd, or are to be offered again.
+    pub async fn set_letterboxd_sent(&mut self, subject_ids: Vec<i64>, sent: bool) -> Result<u64> {
+        let request = Request::SetLetterboxdSent { subject_ids, sent };
+        match roundtrip(&mut self.pipe, &request).await? {
+            Response::LetterboxdSent { count } => Ok(count),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// One page of the movies in a Letterboxd export file.
+    pub async fn read_letterboxd_file(
+        &mut self,
+        path: SecretString,
+        offset: u64,
+    ) -> Result<Page<LetterboxdFileMovie>> {
+        let request = Request::ReadLetterboxdFile { path, offset };
+        match roundtrip(&mut self.pipe, &request).await? {
+            Response::LetterboxdFile(p) => Ok(p),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Add 1 to 200 movies of a Letterboxd export.
+    pub async fn import_letterboxd(
+        &mut self,
+        movies: Vec<LetterboxdFileMovie>,
+    ) -> Result<LetterboxdImported> {
+        match roundtrip(&mut self.pipe, &Request::ImportLetterboxd { movies }).await? {
+            Response::LetterboxdImported(r) => Ok(r),
             other => Err(unexpected(other)),
         }
     }

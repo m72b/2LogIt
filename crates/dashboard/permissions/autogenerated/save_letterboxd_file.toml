@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-letterboxd-file"
+description = "Enables the save_letterboxd_file command without any pre-configured scope."
+commands.allow = ["save_letterboxd_file"]
+
+[[permission]]
+identifier = "deny-save-letterboxd-file"
+description = "Denies the save_letterboxd_file command without any pre-configured scope."
+commands.deny = ["save_letterboxd_file"]

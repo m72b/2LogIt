@@ -175,6 +175,18 @@ export const api = {
   deleteBook: (id) => invoke("delete_book", { id }),
   // Next episodes of the Stremio calendar: {items, show_count, received_utc_ms, fetched_utc_ms}.
   nextEpisodes: (query) => invoke("list_next_episodes", { query }),
+  // Finished movies for Letterboxd (protocol 17): {sent, limit, offset} ->
+  // {items: [{subject_id, duplicate_ids, title, year, imdb_id, rating, last_watched_utc_ms, watched_utc_ms: [every time], sent_utc_ms}], total}; limit at most 200.
+  letterboxdMovies: (query) => invoke("list_letterboxd", { query }),
+  setLetterboxdSent: (subjectIds, sent) => invoke("set_letterboxd_sent", { subjectIds, sent }),
+  // Asks where to save, then opens Letterboxd's import page. false: the dialog was closed.
+  // movies: [{title, year, imdb_id, rating, watched_date: "YYYY-MM-DD" | null}].
+  saveLetterboxdFile: (fileName, movies) => invoke("save_letterboxd_file", { fileName, movies }),
+  // Asks for a Letterboxd export and lists its movies; null: the dialog was closed. Nothing is written.
+  // [{title, year, rating, dates: ["YYYY-MM-DD"], watched: false on the watchlist only}].
+  readLetterboxdFile: () => invoke("read_letterboxd_file"),
+  // At most 200 of those movies -> {added, updated, unchanged}.
+  importLetterboxd: (movies) => invoke("import_letterboxd", { movies }),
   // Opens Stremio's own install window for the local add-on. Takes nothing from the page.
   addToStremio: () => invoke("add_to_stremio"),
   // Goes to openlibrary.org with the text, so call it only when the user presses Search.

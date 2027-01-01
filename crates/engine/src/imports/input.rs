@@ -1,5 +1,5 @@
 //! Opening the file the user picked, strictly (ADR 0007): a regular local
-//! file, `.zip` or `.json`, within the size caps. The path is used only
+//! file, `.zip`, `.json` or `.csv`, within the size caps. The path is used only
 //! here, in memory; it is never stored or logged, and error messages never
 //! contain it.
 
@@ -26,7 +26,7 @@ pub struct FileLimits {
     /// history entries are read (which have their own caps, `zip::Limits`),
     /// and a Google Takeout part with the user's videos can be 50 GB.
     pub max_zip: u64,
-    /// A `.json`.
+    /// A `.json` or `.csv`.
     pub max_json: u64,
 }
 
@@ -43,6 +43,8 @@ impl Default for FileLimits {
 pub enum Ext {
     Zip,
     Json,
+    /// Only Letterboxd's (each reader refuses the kinds it does not know).
+    Csv,
 }
 
 /// The opened file.
@@ -181,6 +183,8 @@ pub fn check_path(path: &str) -> Result<(Ext, String), String> {
         Ext::Zip
     } else if name.ends_with(".json") {
         Ext::Json
+    } else if name.ends_with(".csv") {
+        Ext::Csv
     } else if name.ends_with(".html") || name.ends_with(".htm") {
         return Err(
             "this is the HTML version of the history; in Google Takeout choose the JSON format \
@@ -270,7 +274,7 @@ pub fn open(path: &str, limits: &FileLimits) -> Result<Opened, String> {
         .len();
     let max = match ext {
         Ext::Zip => limits.max_zip,
-        Ext::Json => limits.max_json,
+        Ext::Json | Ext::Csv => limits.max_json,
     };
     if len > max {
         return Err(format!(

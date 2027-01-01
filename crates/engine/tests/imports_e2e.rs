@@ -1120,3 +1120,56 @@ async fn many_video_descriptions_do_not_hide_the_history() {
     }
     h.finish().await;
 }
+
+#[tokio::test]
+async fn letterboxd_export_is_read_then_imported() {
+    use twologit_core::query::{LetterboxdQuery, MediaLibraryQuery};
+    let mut h = start("letterboxd", Limits::default()).await;
+    let data = zip(&[
+        (
+            "diary.csv",
+            b"Date,Name,Year,Letterboxd URI,Rating,Rewatch,Tags,Watched Date\n\
+              2024-03-02,Secret Film,2019,https://boxd.it/a,4,,,2024-03-01\n",
+        ),
+        ("watchlist.csv", b"Date,Name,Year\n2024-03-02,Later,2030\n"),
+    ]);
+    let path = h.file("letterboxd-someone.zip", &data);
+    let page = h.client.read_letterboxd_file(path, 0).await.unwrap();
+    assert_eq!(page.total, 2);
+    let library = MediaLibraryQuery::default();
+    let before = h.client.list_media(&library).await.unwrap();
+    assert_eq!(before.total, 0, "reading writes nothing");
+
+    let done = h.client.import_letterboxd(page.items).await.unwrap();
+    assert_eq!((done.added, done.updated, done.unchanged), (2, 0, 0));
+    assert_eq!(h.client.list_media(&library).await.unwrap().total, 2);
+    let sent = LetterboxdQuery {
+        sent: true,
+        ..LetterboxdQuery::default()
+    };
+    let sent = h.client.list_letterboxd(sent).await.unwrap();
+    assert_eq!(
+        (sent.items[0].title.as_str(), sent.total),
+        ("Secret Film", 1)
+    );
+
+    // A history import does not take it, and nothing names the file.
+    let csv = h.file("diary.csv", b"Name,Year\n");
+    let refused = h.client.import_file(csv, ImportHint::Auto).await;
+    assert!(matches!(
+        refused,
+        Err(IpcError::Remote {
+            code: ErrorCode::BadRequest,
+            ..
+        })
+    ));
+    h.engine.take().unwrap().shutdown().await;
+    for file in walk(h.tmp.path().join("home").as_path()) {
+        let bytes = std::fs::read(&file).unwrap_or_default();
+        let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        assert!(!has(b"letterboxd-someone"), "{}", file.display());
+        if file.extension().is_some_and(|e| e == "log") {
+            assert!(!has(b"Secret Film"), "no titles in the log");
+        }
+    }
+}

@@ -335,6 +335,10 @@ fn answer(
             crate::servers::stremio::show_name_key,
         )
         .map(Response::NextEpisodes),
+        DataQuery::Letterboxd(q) => {
+            twologit_storage::letterboxd::list_movies(conn, &q, clock.now_ms())
+                .map(Response::Letterboxd)
+        }
         DataQuery::SongCovers(q) => {
             crate::media::covers::answer(conn, &q, covers).map(Response::SongCovers)
         }

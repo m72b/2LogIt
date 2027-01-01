@@ -133,7 +133,7 @@ struct MediaSpan {
     end_reason: Option<String>,
 }
 
-fn parse_kind(s: &str) -> Result<SubjectKind> {
+pub(crate) fn parse_kind(s: &str) -> Result<SubjectKind> {
     s.parse().map_err(|_| Error::BadStoredValue {
         column: "subjects.kind",
         value: s.to_owned(),
@@ -812,6 +812,32 @@ fn list_media_in(
 ) -> Result<Page<MediaLibraryRow>> {
     check_limit(q.limit)?;
     let offset = usize::try_from(offset_param(q.offset)?).unwrap_or(usize::MAX);
+    let rows = library_rows(conn, q, now)?;
+    let total = rows.len() as u64;
+    let mut items: Vec<MediaLibraryRow> = rows
+        .into_iter()
+        .skip(offset)
+        .take(q.limit as usize)
+        .collect();
+    let mut count =
+        conn.prepare_cached("SELECT count(*) FROM subject_merges WHERE into_subject_id = ?1")?;
+    for row in &mut items {
+        row.merged_count = count.query_row([row.subject_id], |r| r.get::<_, i64>(0))? as u64;
+    }
+    Ok(Page {
+        items,
+        total,
+        limit: q.limit,
+        offset: q.offset,
+    })
+}
+
+/// Every row [`list_media`] pages through, sorted (`merged_count` not set).
+pub(crate) fn library_rows(
+    conn: &Connection,
+    q: &MediaLibraryQuery,
+    now: UtcMillis,
+) -> Result<Vec<MediaLibraryRow>> {
     if q.media_types.len() > MediaType::ALL.len() {
         return Err(ValidationError::new(
             "media_types",
@@ -845,12 +871,7 @@ fn list_media_in(
             .collect()
     });
     if wanted.as_ref().is_some_and(BTreeSet::is_empty) {
-        return Ok(Page {
-            items: Vec::new(),
-            total: 0,
-            limit: q.limit,
-            offset: q.offset,
-        });
+        return Ok(Vec::new());
     }
     let skip = |key: i64| wanted.as_ref().is_some_and(|w| !w.contains(&key));
 
@@ -962,6 +983,23 @@ fn list_media_in(
         acc.add_views(v);
         rows.push(acc.finish());
     }
+    // Movies imported from Letterboxd and never recorded here: the days
+    // watched count as views, as no watch time is known.
+    if q.group_subject_id.is_none() {
+        let recorded: BTreeSet<i64> = rows.iter().map(|r| r.subject_id).collect();
+        for m in crate::letterboxd::imported(conn)? {
+            if skip(m.subject_id) || recorded.contains(&m.subject_id) {
+                continue;
+            }
+            let mut row = LibraryAcc::new(m.subject_id, m.kind, m.name, None).finish();
+            row.view_count = m.days;
+            row.item_count = 1;
+            row.first_played_utc_ms = m.first;
+            row.last_played_utc_ms = m.last;
+            row.services = vec!["letterboxd".to_owned()];
+            rows.push(row);
+        }
+    }
 
     for row in &mut rows {
         if matches!(row.subject_kind, SubjectKind::Movie | SubjectKind::TvShow) {
@@ -1006,23 +1044,32 @@ fn list_media_in(
                 .then_with(|| by_name(a, b))
         }),
     }
-    let total = rows.len() as u64;
-    let mut items: Vec<MediaLibraryRow> = rows
-        .into_iter()
-        .skip(offset)
-        .take(q.limit as usize)
-        .collect();
-    let mut count =
-        conn.prepare_cached("SELECT count(*) FROM subject_merges WHERE into_subject_id = ?1")?;
-    for row in &mut items {
-        row.merged_count = count.query_row([row.subject_id], |r| r.get::<_, i64>(0))? as u64;
-    }
-    Ok(Page {
-        items,
-        total,
-        limit: q.limit,
-        offset: q.offset,
-    })
+    Ok(rows)
+}
+
+/// A break shorter than this is still the same evening with a movie.
+const SITTING_GAP_MS: i64 = 3 * 3_600_000;
+
+/// When each sitting with each movie began, oldest first. A movie that runs
+/// past midnight, or is paused for a while, was watched on the day it began.
+pub(crate) fn movie_sittings(
+    conn: &Connection,
+    now: UtcMillis,
+) -> Result<HashMap<i64, Vec<UtcMillis>>> {
+    // With the end of the last one.
+    let mut sittings: HashMap<i64, (Vec<i64>, i64)> = HashMap::new();
+    let order = SpanOrder::Group;
+    for_each_media_span(conn, i64::MIN, i64::MAX, None, order, now, |span| {
+        if span.group_kind == SubjectKind::Movie {
+            let (starts, end) = sittings.entry(span.group_id).or_default();
+            if starts.is_empty() || span.start.saturating_sub(*end) >= SITTING_GAP_MS {
+                starts.push(span.start);
+            }
+            *end = span.end.max(*end);
+        }
+        Ok(())
+    })?;
+    Ok(sittings.into_iter().map(|(id, (s, _))| (id, s)).collect())
 }
 
 fn finish_with_views(mut acc: LibraryAcc, views: Option<ViewAcc>) -> MediaLibraryRow {

@@ -25,7 +25,7 @@ const DETECTION = {
   lastfm: "Last.fm",
 };
 // "spotify" covers both the live Spotify service and an imported Spotify history file.
-const SERVICE_NAMES = { windows: "This PC", jellyfin: "Jellyfin", plex: "Plex", stremio: "Stremio", trakt: "Trakt", spotify: "Spotify", lastfm: "Last.fm", youtube: "YouTube" };
+const SERVICE_NAMES = { windows: "This PC", jellyfin: "Jellyfin", plex: "Plex", stremio: "Stremio", trakt: "Trakt", spotify: "Spotify", lastfm: "Last.fm", youtube: "YouTube", letterboxd: "Letterboxd" };
 export const serviceName = (s) => SERVICE_NAMES[s] || s;
 /** "Plex · Living room TV" for a server-sourced session, else the app name. */
 const sourceText = (service, device, app) => {

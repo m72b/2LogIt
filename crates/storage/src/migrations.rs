@@ -112,6 +112,13 @@ pub const MIGRATIONS: &[Migration] = &[
         // Only creates tables.
         disable_foreign_keys: false,
     },
+    Migration {
+        version: 12,
+        name: "letterboxd",
+        sql: include_str!("../migrations/0012_letterboxd.sql"),
+        // Only creates tables.
+        disable_foreign_keys: false,
+    },
 ];
 
 /// Highest schema version this build understands.

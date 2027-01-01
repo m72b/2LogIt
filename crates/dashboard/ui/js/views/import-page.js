@@ -73,12 +73,18 @@ export function importPage(container) {
       show({ note: about });
       return button;
     };
+    const page = (name, short, note, open) => {
+      const { button, show } = card(name, short, open);
+      show({ note });
+      return button;
+    };
     const group = (iconName, title, ...cards) => el("section", {}, el("div", { class: "home-heading" }, icon(iconName), el("h2", {}, title)), el("div", { class: "source-grid" }, cards));
 
     out.append(el("div", { class: "import-page" },
       el("p", { class: "import-intro" }, "Bring the history you have elsewhere. Files are read on this PC and never uploaded."),
       group("video", "Shows, movies and video",
         file("YouTube", "YT", "youtube", "Watch history from Google Takeout"),
+        page("Letterboxd", "Lb", "Movies, ratings and watchlist, from a file", () => navigate("letterboxd", "import")),
         setting("Trakt", "Tr", "servers", trakt?.signed_in ? { note: synced(trakt.last_sync_utc_ms), done: true } : { note: "Watched shows and movies" }),
         setting("Stremio", "St", "servers", stremio?.enabled ? { note: "On, records while you watch", done: true } : { note: "Records while you watch" }),
         setting("Plex", "Px", "servers", account(list(servers), "plex", "Your server's watch history")),

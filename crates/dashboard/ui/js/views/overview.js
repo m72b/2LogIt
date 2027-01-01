@@ -114,12 +114,12 @@ function watchSection(rows, behind) {
     const picture = cover(item, { title: true });
     behind.replaceChildren(backdropOf(item, picture));
     const last = el("p", { class: "hero-episode" });
-    const seen = el("p", { class: "muted" }, row.playing_now ? "Playing now" : row.last_played_utc_ms === null ? "" : `Last watched ${when(row.last_played_utc_ms)}`);
+    const seen = el("p", { class: "muted" }, row.playing_now ? "Playing now" : row.last_played_utc_ms === null ? "" : `Last watched ${row.total_ms ? when(row.last_played_utc_ms) : onDay(row.last_played_utc_ms)}`);
     const open = () => navigate("title", { row, from: "overview" });
     hero.replaceChildren(
       el("button", { type: "button", class: "cover-button", "aria-label": `Open ${row.name}`, onclick: open }, picture),
       el("div", { class: "hero-text" }, el("h3", { dir: "auto" }, row.name), last,
-        el("p", { class: "hero-facts" }, movies ? count(row.session_count, "session") : count(row.item_count, "episode"), ", ", formatHours(row.total_ms), " watched"),
+        row.total_ms ? el("p", { class: "hero-facts" }, movies ? count(row.session_count, "session") : count(row.item_count, "episode"), ", ", formatHours(row.total_ms), " watched") : null,
         seen,
         el("div", { class: "toolbar" }, el("button", { type: "button", class: "primary", onclick: open }, movies ? "Open the movie" : "Open the show"))));
     if (row.last_played_utc_ms === null) return;
@@ -141,10 +141,11 @@ function watchSection(rows, behind) {
   return el("section", {}, heading("video", movies ? "Watched last" : "Continue watching", () => navigate("video")), hero, el("div", { class: "strip" }, buttons));
 }
 
-const when = (ms) => {
+const onDay = (ms) => {
   const day = dayText(ms);
-  return (/^(Today|Yesterday)$/.test(day) ? day.toLowerCase() : "on " + day) + " at " + formatTime(ms).slice(11, 16);
+  return /^(Today|Yesterday)$/.test(day) ? day.toLowerCase() : "on " + day;
 };
+const when = (ms) => `${onDay(ms)} at ${formatTime(ms).slice(11, 16)}`;
 
 function episodeText(session) {
   const place = [session.season ? `Season ${session.season}` : "", session.episode ? `episode ${session.episode}` : ""].filter(Boolean).join(", ");
@@ -240,7 +241,8 @@ export function overview(container) {
     const groups = groupedActivity(spans, weekStart, +now);
     const recent = activityEntries(spans, weekStart, +now).slice(0, 6);
     const behind = el("div", { class: "behind" });
-    const watched = shows.length ? shows : movies;
+    // A movie of an imported watchlist was not watched yet.
+    const watched = shows.length ? shows : movies.filter((row) => row.last_played_utc_ms !== null);
     out.append(behind, el("div", { class: "home" },
       el("div", { class: "home-main" },
         coversQuestion(() => navigate("overview")),

@@ -2329,6 +2329,102 @@ impl Default for BookQuery {
     }
 }
 
+/// `tt` and 1 to 10 digits.
+pub fn is_imdb_id(s: &str) -> bool {
+    s.strip_prefix("tt").is_some_and(|digits| {
+        (1..=10).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// Parameters of `list_letterboxd`: the finished movies the user has
+/// (`sent`) or has not said are on Letterboxd, last watched first. At most
+/// [`LETTERBOXD_FILE_PAGE`] per page, so an answer fits in a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LetterboxdQuery {
+    #[serde(default)]
+    pub sent: bool,
+    #[serde(default = "default_limit")]
+    pub limit: u32,
+    #[serde(default)]
+    pub offset: u64,
+}
+
+impl Default for LetterboxdQuery {
+    fn default() -> Self {
+        Self {
+            sent: false,
+            limit: DEFAULT_PAGE_LIMIT,
+            offset: 0,
+        }
+    }
+}
+
+/// A finished movie with what Letterboxd's import file needs (ADR 0014).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LetterboxdMovie {
+    pub subject_id: i64,
+    /// Other entries of the same movie (not merged), counted in here.
+    pub duplicate_ids: Vec<i64>,
+    /// Without the year when it is known.
+    pub title: String,
+    pub year: Option<u16>,
+    /// Only when it is certain.
+    pub imdb_id: Option<String>,
+    pub rating: Option<u8>,
+    /// When the last sitting began.
+    pub last_watched_utc_ms: Option<UtcMillis>,
+    /// When each sitting began, with the days from Letterboxd; oldest first,
+    /// at most [`MAX_LETTERBOXD_DATES`] (the newest).
+    pub watched_utc_ms: Vec<UtcMillis>,
+    pub sent_utc_ms: Option<UtcMillis>,
+}
+
+/// Movies per page of a Letterboxd export, and the most imported at once.
+pub const LETTERBOXD_FILE_PAGE: usize = 200;
+/// Most days kept per movie (the newest).
+pub const MAX_LETTERBOXD_DATES: usize = 200;
+
+/// A movie of a Letterboxd export file (ADR 0014).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LetterboxdFileMovie {
+    pub title: String,
+    #[serde(default)]
+    pub year: Option<u16>,
+    #[serde(default)]
+    pub rating: Option<u8>,
+    /// The days watched, `YYYY-MM-DD`, oldest first.
+    #[serde(default)]
+    pub dates: Vec<String>,
+    /// `false`: only on the watchlist.
+    pub watched: bool,
+}
+
+impl LetterboxdFileMovie {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_rating(self.rating)?;
+        if self.title.trim().is_empty() || self.title.len() > 1024 {
+            return Err(ValidationError::new("title", "is empty or too long"));
+        }
+        if self.year.is_some_and(|y| !(1000..=9999).contains(&y)) {
+            return Err(ValidationError::new("year", "is not valid"));
+        }
+        if self.dates.len() > MAX_LETTERBOXD_DATES || !self.dates.iter().all(|d| is_valid_date(d)) {
+            return Err(ValidationError::new("dates", "are not valid"));
+        }
+        Ok(())
+    }
+}
+
+/// Result of `import_letterboxd`, in movies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LetterboxdImported {
+    /// Not known here before.
+    pub added: u64,
+    /// Known, with something new.
+    pub updated: u64,
+    pub unchanged: u64,
+}
+
 /// Longest range of `list_next_episodes` (days).
 pub const MAX_NEXT_EPISODES_DAYS: i64 = 400;
 

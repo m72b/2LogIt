@@ -375,6 +375,23 @@
 //!   - `StremioSettings` gained `calendar` (missing = false);
 //!     `StremioStatus` gained `calendar`, `calendar_received_utc_ms`,
 //!     `calendar_shows` and `manifest_read_utc_ms`.
+//! * 17: finished movies for a Letterboxd file (ADR 0014; records
+//!   `LetterboxdQuery`, `LetterboxdMovie`).
+//!   - `{"type":"list_letterboxd","sent":false,"limit":50,"offset":0}`
+//!     (reader) -> `{"type":"letterboxd", ...Page<LetterboxdMovie>}`, last
+//!     watched first; at most 200 per page.
+//!   - `{"type":"set_letterboxd_sent","subject_ids":[12],"sent":true}`
+//!     (engine; 1 to 500 movies, all or nothing) ->
+//!     `{"type":"letterboxd_sent","count":1}`; `not_found`; `bad_request`
+//!     for other kinds.
+//!   - `{"type":"read_letterboxd_file","path":"C:\\...\\letterboxd.zip",
+//!     "offset":0}` (engine) -> `{"type":"letterboxd_file",
+//!     ...Page<LetterboxdFileMovie>}`: the movies of a Letterboxd export (the
+//!     ZIP or one of its CSV files), 200 per page. Nothing is written. Path
+//!     rules and redaction as `import_file`.
+//!   - `{"type":"import_letterboxd","movies":[LetterboxdFileMovie]}` (1 to
+//!     200, all or nothing) -> `{"type":"letterboxd_imported","added":1,
+//!     "updated":0,"unchanged":0}`.
 
 use serde::{Deserialize, Serialize};
 use twologit_core::GameSource;
@@ -392,6 +409,9 @@ use twologit_core::query::{
 use twologit_core::query::{CleanupPreview, CleanupResult};
 use twologit_core::query::{HistoryEdit, SongCovers, SongCoversQuery};
 use twologit_core::query::{
+    LetterboxdFileMovie, LetterboxdImported, LetterboxdMovie, LetterboxdQuery,
+};
+use twologit_core::query::{
     MusicServiceKind, MusicServiceRecord, MusicServiceTest, SpotifySignIn, SpotifySignInStatus,
 };
 use twologit_core::query::{NextEpisodes, NextEpisodesQuery};
@@ -401,7 +421,7 @@ use twologit_core::secret::SecretString;
 
 /// Bump on any incompatible change to the messages below or to the records
 /// in `twologit_core::query`.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// Longest pause of tracking (`set_pause`).
 pub const MAX_PAUSE_MINUTES: u32 = 24 * 60;
@@ -731,6 +751,26 @@ pub enum Request {
     },
     /// -> [`Response::NextEpisodes`]. Fields of [`NextEpisodesQuery`] are inline.
     ListNextEpisodes(NextEpisodesQuery),
+
+    // ---- Letterboxd file (protocol 17) ----
+    /// -> [`Response::Letterboxd`]. Fields of [`LetterboxdQuery`] are inline.
+    ListLetterboxd(LetterboxdQuery),
+    /// -> [`Response::LetterboxdSent`]
+    SetLetterboxdSent {
+        subject_ids: Vec<i64>,
+        sent: bool,
+    },
+    /// -> [`Response::LetterboxdFile`]. The path is redacted in `Debug` and
+    /// never stored or logged.
+    ReadLetterboxdFile {
+        path: SecretString,
+        #[serde(default)]
+        offset: u64,
+    },
+    /// -> [`Response::LetterboxdImported`]
+    ImportLetterboxd {
+        movies: Vec<LetterboxdFileMovie>,
+    },
 }
 
 impl Request {
@@ -756,6 +796,8 @@ impl Request {
                 // Clean-up (protocol 15): a pass over every span.
                 | Request::CleanupPreview
                 | Request::CleanupRun
+                // Unpacks and reads the whole file (protocol 17).
+                | Request::ReadLetterboxdFile { .. }
         )
     }
 }
@@ -952,6 +994,18 @@ pub enum Command {
     },
     DeleteBook {
         id: i64,
+    },
+    /// Protocol 17.
+    SetLetterboxdSent {
+        subject_ids: Vec<i64>,
+        sent: bool,
+    },
+    ReadLetterboxdFile {
+        path: SecretString,
+        offset: u64,
+    },
+    ImportLetterboxd {
+        movies: Vec<LetterboxdFileMovie>,
     },
 }
 
@@ -1182,6 +1236,17 @@ impl Command {
                 book: book.clone(),
             },
             Request::DeleteBook { id } => Command::DeleteBook { id: *id },
+            Request::SetLetterboxdSent { subject_ids, sent } => Command::SetLetterboxdSent {
+                subject_ids: subject_ids.clone(),
+                sent: *sent,
+            },
+            Request::ReadLetterboxdFile { path, offset } => Command::ReadLetterboxdFile {
+                path: path.clone(),
+                offset: *offset,
+            },
+            Request::ImportLetterboxd { movies } => Command::ImportLetterboxd {
+                movies: movies.clone(),
+            },
             _ => return None,
         })
     }
@@ -1218,6 +1283,8 @@ pub enum DataQuery {
         id: i64,
     },
     NextEpisodes(NextEpisodesQuery),
+    /// Protocol 17.
+    Letterboxd(LetterboxdQuery),
 }
 
 impl DataQuery {
@@ -1246,6 +1313,7 @@ impl DataQuery {
             Request::ListBooks(q) => DataQuery::Books(q.clone()),
             Request::GetBook { id } => DataQuery::Book { id: *id },
             Request::ListNextEpisodes(q) => DataQuery::NextEpisodes(*q),
+            Request::ListLetterboxd(q) => DataQuery::Letterboxd(*q),
             Request::Hello { .. }
             | Request::Ping
             | Request::GetStatus
@@ -1310,7 +1378,10 @@ impl DataQuery {
             | Request::CleanupRun
             | Request::SetMark { .. }
             | Request::SaveBook { .. }
-            | Request::DeleteBook { .. } => {
+            | Request::DeleteBook { .. }
+            | Request::SetLetterboxdSent { .. }
+            | Request::ReadLetterboxdFile { .. }
+            | Request::ImportLetterboxd { .. } => {
                 return None;
             }
         })
@@ -1420,6 +1491,16 @@ pub enum Response {
     },
     /// Answer to `list_next_episodes` (protocol 16).
     NextEpisodes(NextEpisodes),
+    /// Answer to `list_letterboxd` (protocol 17).
+    Letterboxd(Page<LetterboxdMovie>),
+    /// Answer to `set_letterboxd_sent` (protocol 17).
+    LetterboxdSent {
+        count: u64,
+    },
+    /// Answer to `read_letterboxd_file` (protocol 17).
+    LetterboxdFile(Page<LetterboxdFileMovie>),
+    /// Answer to `import_letterboxd` (protocol 17).
+    LetterboxdImported(LetterboxdImported),
     Error {
         code: ErrorCode,
         message: String,
@@ -1836,6 +1917,52 @@ mod tests {
     }
 
     #[test]
+    fn letterboxd_wire_format() {
+        let r: Request = serde_json::from_str(r#"{"type":"list_letterboxd","sent":true}"#).unwrap();
+        let Some(DataQuery::Letterboxd(q)) = DataQuery::from_request(&r) else {
+            panic!("{r:?}");
+        };
+        assert_eq!((q.sent, q.offset), (true, 0));
+        let r: Request = serde_json::from_str(
+            r#"{"type":"set_letterboxd_sent","subject_ids":[1,2],"sent":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Command::from_request(&r),
+            Some(Command::SetLetterboxdSent {
+                subject_ids: vec![1, 2],
+                sent: false
+            })
+        );
+        assert_eq!(
+            serde_json::to_string(&Response::LetterboxdSent { count: 2 }).unwrap(),
+            r#"{"type":"letterboxd_sent","count":2}"#
+        );
+        let r: Request = serde_json::from_str(
+            r#"{"type":"read_letterboxd_file","path":"C:\\Users\\me\\data.zip"}"#,
+        )
+        .unwrap();
+        assert!(!format!("{r:?}").contains("data.zip"), "redacted");
+        assert!(r.is_network() && DataQuery::from_request(&r).is_none());
+        assert!(matches!(
+            Command::from_request(&r),
+            Some(Command::ReadLetterboxdFile { offset: 0, .. })
+        ));
+        let r: Request = serde_json::from_str(
+            r#"{"type":"import_letterboxd","movies":[{"title":"Film","watched":true}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            Command::from_request(&r),
+            Some(Command::ImportLetterboxd { movies }) if movies[0].dates.is_empty()
+        ));
+        assert_eq!(
+            serde_json::to_string(&Response::LetterboxdImported(Default::default())).unwrap(),
+            r#"{"type":"letterboxd_imported","added":0,"updated":0,"unchanged":0}"#
+        );
+    }
+
+    #[test]
     fn import_requests_wire_format() {
         let r: Request =
             serde_json::from_str(r#"{"type":"import_file","path":"C:\\Users\\me\\data.zip"}"#)
@@ -2030,7 +2157,7 @@ mod tests {
                 .unwrap()
                 .starts_with(r#"{"type":"music_service_test""#)
         );
-        assert_eq!(PROTOCOL_VERSION, 16);
+        assert_eq!(PROTOCOL_VERSION, 17);
         let pause = serde_json::to_string(&Request::SetPause { minutes: Some(60) }).unwrap();
         assert_eq!(pause, r#"{"type":"set_pause","minutes":60}"#);
     }

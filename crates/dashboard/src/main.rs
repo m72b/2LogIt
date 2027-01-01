@@ -7,6 +7,7 @@ mod books;
 mod browser;
 mod engine_proc;
 mod file_dialog;
+mod letterboxd;
 mod pictures;
 mod single_instance;
 mod stremio;
@@ -597,31 +598,13 @@ async fn import_pick_file(
     window: tauri::WebviewWindow,
     kind: Option<ImportHint>,
 ) -> CmdResult<Option<ImportRecord>> {
-    /// Only one file dialog at a time (a second click while it is open).
-    static DIALOG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            DIALOG_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-    if DIALOG_OPEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return Err(CommandError {
-            code: "dialog_error",
-            message: "the file dialog is already open".into(),
-        });
-    }
-    let reset = Reset;
     let kind = kind.unwrap_or_default();
-    let owner = window.hwnd().ok().map(|h| h.0 as isize);
-    let picked = file_dialog::pick_history_files(owner, kind)
+    let picked = file_dialog::pick_history_files(&window, kind)
         .await
         .map_err(|message| CommandError {
             code: "dialog_error",
             message,
-        });
-    drop(reset);
-    let picked = picked?;
+        })?;
     if picked.is_empty() {
         return Ok(None);
     }
@@ -1108,6 +1091,11 @@ fn main() {
             save_book,
             delete_book,
             list_next_episodes,
+            letterboxd::list_letterboxd,
+            letterboxd::set_letterboxd_sent,
+            letterboxd::save_letterboxd_file,
+            letterboxd::read_letterboxd_file,
+            letterboxd::import_letterboxd,
             stremio::add_to_stremio,
             books::search_books,
             books::book_cover,

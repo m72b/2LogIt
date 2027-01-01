@@ -8,6 +8,7 @@ Rule for all of it: 2LogIt shows only what the user chose. No status is guessed,
 
 * Subjects of the kinds `movie`, `tv_show` and `game` can have a mark: a status (`planned`, `in_progress`, `finished`, `on_hold`, `dropped`) and a rating (1 to 10, shown as five stars with halves). Either may be missing.
 * New table `subject_marks` (`subject_id` primary key referencing `subjects` with `ON DELETE CASCADE`, `status`, `rating`, `updated_utc_ms`, CHECKs, STRICT). Existing tables and views do not change.
+* Rating a movie in the dashboard also sets it to `finished` (owner's decision, 2027-01-01), whatever it was before except `dropped`. Clearing the rating keeps the status. Shows and games are often rated before the end, so their status is left alone.
 * Merged entries (ADR 0011): a mark is written to the subject the entry is merged into. When reading, the target's own row wins, even when it is empty; without one, the newest row of the entries merged into it counts. Clearing a mark while a merged entry has one stores an empty row, otherwise it deletes the row. Separating entries gives each its own mark back. A marked movie merged into a video shows no mark while it is merged.
 * Cleaning old history must not delete a subject that has a mark.
 

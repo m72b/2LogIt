@@ -83,8 +83,25 @@ pub fn set_mark(
         .into());
     }
     let now = now.max(0);
-    let value = MarkValue { status, rating };
-    let member_marked: bool = tx.query_row(
+    write_mark(&tx, target, MarkValue { status, rating }, now)?;
+    tx.commit()?;
+    Ok(Mark {
+        subject_id: target,
+        status,
+        rating,
+        updated_utc_ms: now,
+    })
+}
+
+/// Store the mark of `target`, a movie, show or game that is not merged into
+/// another, inside the caller's transaction.
+pub(crate) fn write_mark(
+    conn: &Connection,
+    target: i64,
+    value: MarkValue,
+    now: UtcMillis,
+) -> Result<()> {
+    let member_marked: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM subject_marks AS k
                             JOIN subject_merges AS m ON m.subject_id = k.subject_id
                             WHERE m.into_subject_id = ?1
@@ -93,24 +110,23 @@ pub fn set_mark(
         |r| r.get(0),
     )?;
     if value.is_empty() && !member_marked {
-        tx.execute("DELETE FROM subject_marks WHERE subject_id = ?1", [target])?;
+        conn.execute("DELETE FROM subject_marks WHERE subject_id = ?1", [target])?;
     } else {
-        tx.execute(
+        conn.execute(
             "INSERT INTO subject_marks (subject_id, status, rating, updated_utc_ms)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (subject_id) DO UPDATE SET
                  status = excluded.status, rating = excluded.rating,
                  updated_utc_ms = excluded.updated_utc_ms",
-            params![target, status.map(MarkStatus::as_str), rating, now],
+            params![
+                target,
+                value.status.map(MarkStatus::as_str),
+                value.rating,
+                now
+            ],
         )?;
     }
-    tx.commit()?;
-    Ok(Mark {
-        subject_id: target,
-        status,
-        rating,
-        updated_utc_ms: now,
-    })
+    Ok(())
 }
 
 /// The mark every subject shows, keyed by the subject the marked entries

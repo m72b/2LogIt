@@ -20,6 +20,7 @@
 
 pub mod input;
 pub mod json;
+pub mod letterboxd;
 pub mod parse;
 pub mod zip;
 
@@ -1114,6 +1115,9 @@ fn select_sources(opened: Opened, hint: ImportHint, limits: &Limits) -> Result<S
         ext,
         name_lower,
     } = opened;
+    if ext == Ext::Csv {
+        return Err(bad("choose a .zip or .json file"));
+    }
     if ext == Ext::Json {
         let role = role_of(&name_lower).unwrap_or(Role::Unknown);
         if let Some(kind) = role.kind() {

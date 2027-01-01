@@ -2,6 +2,14 @@
 
 Changes that people who use 2LogIt will notice. The [development log](docs/PROGRESS.md) has the details of every version.
 
+## 1.13.0 (2027-01-02)
+
+- Export your finished movies to Letterboxd: pick a period or any dates, and 2LogIt saves a file for Letterboxd's import page with your ratings and the days you watched. 2LogIt never signs in to Letterboxd.
+- Import your movies, ratings and watchlist from your Letterboxd export. You choose the movies first, and a rating you set in 2LogIt stays.
+- The same movie under two names counts once, in both directions.
+- Rating a movie also sets it to Finished.
+- After this update your history can no longer be opened by 1.12.1. A copy is saved before the update.
+
 ## 1.12.1 (2027-01-01)
 
 The first stable release.

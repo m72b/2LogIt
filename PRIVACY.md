@@ -24,6 +24,12 @@ The app has a setting called "Look up online covers". It is off unless you turn 
 
 When you press "Search" in the form for a book, the title you typed is sent to openlibrary.org. The cover of the book you choose is downloaded from Open Library and the Internet Archive. These services also receive your IP address. The rest of your list stays on your PC.
 
+## Letterboxd
+
+The file for Letterboxd is saved on your PC, where you choose. 2LogIt opens Letterboxd's import page in your browser and sends it nothing. What is in the file reaches Letterboxd only when you upload it there.
+
+A Letterboxd export you import is read on your PC and not uploaded. 2LogIt keeps the title, year, rating and days watched of the movies you choose, and nothing else from the file.
+
 ## Next episodes
 
 The app has a setting called "Show next episodes from my Stremio calendar". It is off unless you turn it on. When it is on, the Stremio app on your PC tells 2LogIt which shows are in your Stremio library, and 2LogIt sends their IMDb numbers to Stremio's catalog (Cinemeta) to get the episode dates. Cinemeta also receives your IP address. Turning the setting off deletes the list.

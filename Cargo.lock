@@ -4052,7 +4052,7 @@ dependencies = [
 
 [[package]]
 name = "twologit-core"
-version = "1.12.1"
+version = "1.13.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4066,7 +4066,7 @@ dependencies = [
 
 [[package]]
 name = "twologit-dashboard"
-version = "1.12.1"
+version = "1.13.0"
 dependencies = [
  "base64 0.22.1",
  "reqwest 0.12.28",
@@ -4084,7 +4084,7 @@ dependencies = [
 
 [[package]]
 name = "twologit-engine"
-version = "1.12.1"
+version = "1.13.0"
 dependencies = [
  "base64 0.22.1",
  "crc32fast",
@@ -4112,7 +4112,7 @@ dependencies = [
 
 [[package]]
 name = "twologit-ipc"
-version = "1.12.1"
+version = "1.13.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4125,7 +4125,7 @@ dependencies = [
 
 [[package]]
 name = "twologit-storage"
-version = "1.12.1"
+version = "1.13.0"
 dependencies = [
  "rusqlite",
  "serde_json",

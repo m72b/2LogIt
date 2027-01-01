@@ -112,6 +112,13 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### Letterboxd import and export (2027-01-02, 1.13.0)
+
+* Rating a movie in the dashboard sets it to `finished`, unless it was `dropped`.
+* Export: a CSV file of the finished movies for Letterboxd's own import page, for all time or a chosen period; the user marks what is there. Import: the ZIP or a CSV file of Letterboxd's export, listed first, then only the chosen movies are written and only what is missing is added. Duplicates count once in both directions. See [adr/0014-letterboxd-file.md](adr/0014-letterboxd-file.md).
+* Migration 0012 (`letterboxd_sent`, `letterboxd_titles`, `letterboxd_watches`), IPC protocol 17.
+* Not verified: a real Letterboxd export, and how its import page handles movies already in the diary.
+
 ### Doubles and short breaks (2027-01-01, 1.12.1)
 
 Found by the owner in daily use. Decisions: [adr/0013](adr/0013-doubles-and-breaks.md). No migration, no protocol change.

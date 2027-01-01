@@ -1,11 +1,14 @@
-//! The Windows file-open dialog for history imports (Feature 8a).
+//! The Windows file dialogs: opening history files (Feature 8a) and
+//! Letterboxd exports, and saving files.
 //!
 //! A Rust command instead of Tauri's dialog plugin: no extra plugin, no
 //! JavaScript file-system API or permission, and the picked path never
 //! reaches the page (it goes from the dialog to the engine). The dialog is
 //! the Common Item Dialog (`IFileOpenDialog`) on its own STA thread, owned by
-//! the dashboard window (modal), filtered to `.zip` / `.json`, file-system
+//! the dashboard window (modal), filtered to the file types read, file-system
 //! files only, and told not to add the file to Windows' recent items.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use twologit_ipc::model::{ImportHint, SecretString};
@@ -20,17 +23,79 @@ use windows::Win32::UI::Shell::{
     FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileOpenDialog, FileSaveDialog,
     IFileOpenDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
 };
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR};
 
 /// More files than this are never one export.
 const MAX_FILES: u32 = 500;
 
-/// Show the dialog; empty if the user cancelled. For YouTube several files
-/// can be chosen: Google splits a large Takeout export into parts.
+/// The words and file types of an open dialog.
+#[derive(Clone, Copy)]
+struct Pick {
+    title: &'static str,
+    name: &'static str,
+    pattern: &'static str,
+    several: bool,
+}
+
+/// For YouTube several files can be chosen: Google splits a large Takeout
+/// export into parts.
 pub async fn pick_history_files(
-    owner: Option<isize>,
+    window: &tauri::WebviewWindow,
     kind: ImportHint,
 ) -> Result<Vec<SecretString>, String> {
+    let (name, title) = match kind {
+        ImportHint::Spotify => (
+            "Spotify data (*.zip; *.json)",
+            "Choose your Spotify data (ZIP or JSON)",
+        ),
+        ImportHint::Youtube => (
+            "Google Takeout (*.zip; *.json)",
+            "Choose your YouTube watch history (all ZIP parts, or watch-history.json)",
+        ),
+        ImportHint::Auto => (
+            "History files (*.zip; *.json)",
+            "Choose a Spotify or YouTube history file",
+        ),
+    };
+    let pick = Pick {
+        title,
+        name,
+        pattern: "*.zip;*.json",
+        several: kind == ImportHint::Youtube,
+    };
+    pick_files(window, pick).await
+}
+
+pub async fn pick_letterboxd_file(
+    window: &tauri::WebviewWindow,
+) -> Result<Option<SecretString>, String> {
+    let pick = Pick {
+        title: "Choose your Letterboxd export",
+        name: "Letterboxd export (*.zip; *.csv)",
+        pattern: "*.zip;*.csv",
+        several: false,
+    };
+    Ok(pick_files(window, pick).await?.pop())
+}
+
+/// Show the dialog; empty if the user cancelled.
+async fn pick_files(
+    window: &tauri::WebviewWindow,
+    kind: Pick,
+) -> Result<Vec<SecretString>, String> {
+    /// Only one of them at a time (a second click while it is open).
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            OPEN.store(false, Ordering::SeqCst);
+        }
+    }
+    if OPEN.swap(true, Ordering::SeqCst) {
+        return Err("the file dialog is already open".into());
+    }
+    let _reset = Reset;
+    let owner = window.hwnd().ok().map(|h| h.0 as isize);
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("2logit-file-dialog".into())
@@ -42,7 +107,7 @@ pub async fn pick_history_files(
         .map_err(|_| "the file dialog closed unexpectedly".to_owned())?
 }
 
-fn show(owner: Option<isize>, kind: ImportHint) -> Result<Vec<SecretString>, String> {
+fn show(owner: Option<isize>, kind: Pick) -> Result<Vec<SecretString>, String> {
     // SAFETY: COM is initialised for this thread only and uninitialised
     // before it ends; every interface is released before that (scope).
     unsafe {
@@ -76,19 +141,50 @@ pub async fn save_calendar_png(
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err("Invalid PNG image.".into());
     }
+    let kind = SaveAs {
+        title: "Save picture",
+        extension: "png",
+        name: "PNG image (*.png)",
+        pattern: "*.png",
+    };
+    save_as(&window, file_name, bytes, kind).await
+}
+
+/// The words and the one file type of a save dialog.
+#[derive(Clone, Copy)]
+pub struct SaveAs {
+    pub title: &'static str,
+    pub extension: &'static str,
+    pub name: &'static str,
+    pub pattern: &'static str,
+}
+
+/// Ask where to save `bytes` and write them; `false` if the user cancelled.
+/// The page never learns the path.
+pub async fn save_as(
+    window: &tauri::WebviewWindow,
+    file_name: String,
+    bytes: Vec<u8>,
+    kind: SaveAs,
+) -> Result<bool, String> {
     let owner = window.hwnd().ok().map(|h| h.0 as isize);
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
-        .name("2logit-calendar-export".into())
+        .name("2logit-save-dialog".into())
         .spawn(move || {
-            let _ = tx.send(save_png(owner, &file_name, &bytes));
+            let _ = tx.send(show_save(owner, &file_name, &bytes, kind));
         })
         .map_err(|_| "Could not open the save dialog.".to_owned())?;
     rx.await
         .map_err(|_| "The save dialog closed unexpectedly.".to_owned())?
 }
 
-fn save_png(owner: Option<isize>, file_name: &str, bytes: &[u8]) -> Result<bool, String> {
+fn show_save(
+    owner: Option<isize>,
+    file_name: &str,
+    bytes: &[u8],
+    kind: SaveAs,
+) -> Result<bool, String> {
     // SAFETY: this dialog runs on its own STA thread. Its interfaces are
     // released inside the closure before COM is uninitialised.
     unsafe {
@@ -99,15 +195,18 @@ fn save_png(owner: Option<isize>, file_name: &str, bytes: &[u8]) -> Result<bool,
         let result = (|| {
             let dialog: IFileSaveDialog =
                 CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).map_err(fail)?;
-            dialog.SetTitle(w!("Save picture")).map_err(fail)?;
+            dialog.SetTitle(&HSTRING::from(kind.title)).map_err(fail)?;
             dialog
                 .SetFileName(&HSTRING::from(file_name))
                 .map_err(fail)?;
-            dialog.SetDefaultExtension(w!("png")).map_err(fail)?;
+            dialog
+                .SetDefaultExtension(&HSTRING::from(kind.extension))
+                .map_err(fail)?;
+            let (name, pattern) = (HSTRING::from(kind.name), HSTRING::from(kind.pattern));
             dialog
                 .SetFileTypes(&[COMDLG_FILTERSPEC {
-                    pszName: w!("PNG image (*.png)"),
-                    pszSpec: w!("*.png"),
+                    pszName: PCWSTR(name.as_ptr()),
+                    pszSpec: PCWSTR(pattern.as_ptr()),
                 }])
                 .map_err(fail)?;
             dialog
@@ -136,8 +235,7 @@ fn save_png(owner: Option<isize>, file_name: &str, bytes: &[u8]) -> Result<bool,
                 .to_string()
                 .map_err(|_| "Could not read the export path.".to_owned());
             CoTaskMemFree(Some(raw.0 as *const _));
-            std::fs::write(path?, bytes)
-                .map_err(|_| "Could not save the calendar image.".to_owned())?;
+            std::fs::write(path?, bytes).map_err(|_| "Could not save the file.".to_owned())?;
             Ok(true)
         })();
         CoUninitialize();
@@ -145,34 +243,21 @@ fn save_png(owner: Option<isize>, file_name: &str, bytes: &[u8]) -> Result<bool,
     }
 }
 
-unsafe fn show_in_com(owner: Option<isize>, kind: ImportHint) -> Result<Vec<SecretString>, String> {
+unsafe fn show_in_com(owner: Option<isize>, kind: Pick) -> Result<Vec<SecretString>, String> {
     let fail = |_| "could not open the file dialog".to_owned();
     // SAFETY (whole function): plain COM calls on a live interface; strings
     // passed outlive the calls.
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(fail)?;
-        let (name, title) = match kind {
-            ImportHint::Spotify => (
-                w!("Spotify data (*.zip; *.json)"),
-                "Choose your Spotify data (ZIP or JSON)",
-            ),
-            ImportHint::Youtube => (
-                w!("Google Takeout (*.zip; *.json)"),
-                "Choose your YouTube watch history (all ZIP parts, or watch-history.json)",
-            ),
-            ImportHint::Auto => (
-                w!("History files (*.zip; *.json)"),
-                "Choose a Spotify or YouTube history file",
-            ),
-        };
+        let (name, pattern) = (HSTRING::from(kind.name), HSTRING::from(kind.pattern));
         let filters = [COMDLG_FILTERSPEC {
-            pszName: name,
-            pszSpec: w!("*.zip;*.json"),
+            pszName: PCWSTR(name.as_ptr()),
+            pszSpec: PCWSTR(pattern.as_ptr()),
         }];
         dialog.SetFileTypes(&filters).map_err(fail)?;
         let mut options = dialog.GetOptions().map_err(fail)?;
-        if kind == ImportHint::Youtube {
+        if kind.several {
             options |= FOS_ALLOWMULTISELECT;
         }
         dialog
@@ -185,7 +270,7 @@ unsafe fn show_in_com(owner: Option<isize>, kind: ImportHint) -> Result<Vec<Secr
                     | FOS_DONTADDTORECENT,
             )
             .map_err(fail)?;
-        let title = HSTRING::from(title);
+        let title = HSTRING::from(kind.title);
         dialog.SetTitle(PCWSTR(title.as_ptr())).map_err(fail)?;
         let owner = owner.map(|h| HWND(h as *mut _));
         if let Err(e) = dialog.Show(owner) {

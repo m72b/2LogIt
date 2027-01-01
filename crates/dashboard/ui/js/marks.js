@@ -1,6 +1,6 @@
 // Status and rating of a show, movie, game or book: a status pick and five
-// stars with half steps. Nothing is guessed: with nothing set, the pick says
-// "Set status" and the stars are empty. Both can be cleared.
+// stars with half steps. With nothing set, the pick says "Set status" and the
+// stars are empty. Both can be cleared. Rating a movie also sets Finished.
 import { describeError } from "./api.js";
 import { el } from "./dom.js";
 import { icon } from "./icons.js";
@@ -169,6 +169,8 @@ export function markControl({ kind, mark, save }) {
     pending += 1;
     queue = queue.then(async () => {
       const want = { ...confirmed, ...part }; // on top of what was really saved
+      // Rating a movie means it was watched; "Dropped" stays, people rate those too.
+      if (kind === "movie" && part.rating && want.status !== "dropped") want.status = "finished";
       try {
         if (want.status !== confirmed.status || want.rating !== confirmed.rating) {
           const saved = await save(want.status, want.rating);

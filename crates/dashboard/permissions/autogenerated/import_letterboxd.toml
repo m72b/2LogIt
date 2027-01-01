@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-import-letterboxd"
+description = "Enables the import_letterboxd command without any pre-configured scope."
+commands.allow = ["import_letterboxd"]
+
+[[permission]]
+identifier = "deny-import-letterboxd"
+description = "Denies the import_letterboxd command without any pre-configured scope."
+commands.deny = ["import_letterboxd"]

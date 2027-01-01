@@ -60,11 +60,13 @@ export function plainDateText(value) {
   return date.toLocaleDateString(undefined, { month: "long", day: "numeric", ...(date.getFullYear() === new Date().getFullYear() ? {} : { year: "numeric" }) });
 }
 
-/** Today as "YYYY-MM-DD" in local time, for a date field. */
-export function todayInput() {
-  const d = new Date();
+/** The day of `ms` as "YYYY-MM-DD" in local time, for a date field. */
+export function dateInput(ms) {
+  const d = new Date(ms);
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
+
+export const todayInput = () => dateInput(Date.now());
 
 export function formatBytes(n) {
   if (n < 1024) return `${n} B`;

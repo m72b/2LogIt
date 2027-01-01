@@ -791,3 +791,24 @@ button.next-entry:hover { background: var(--elevated); }
 }
 
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* Movies for Letterboxd */
+.letterboxd-tools { margin: 20px 0 12px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.letterboxd-tools label, .letterboxd-list label { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.letterboxd-list { margin: 0; padding: 4px 20px; list-style: none; border-radius: 20px; background: var(--panel); }
+.letterboxd-list li { display: grid; grid-template-columns: minmax(0, 1fr) 100px 150px; gap: 16px; align-items: center; min-height: 56px; }
+.letterboxd-list li:not([hidden]) ~ li { border-top: 1px solid var(--line); }
+.letterboxd-list label { min-height: 56px; }
+.letterboxd-list strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.letterboxd-list .muted { font-size: 13px; }
+.letterboxd-list label .muted { flex: none; }
+.letterboxd-list input[type="checkbox"], .letterboxd-tools input[type="checkbox"] { flex: none; }
+.letterboxd-list input[type="date"] { width: 100%; }
+.letterboxd-list li[hidden], .letterboxd-period [hidden] { display: none; }
+.letterboxd-period { margin-top: 20px; }
+.letterboxd-import + .notice { margin-top: 16px; }
+@media (max-width: 640px) {
+  .letterboxd-list li { grid-template-columns: minmax(0, 1fr) auto; gap: 0 12px; padding-bottom: 12px; }
+  .letterboxd-list label { grid-column: 1 / -1; min-height: 44px; }
+  .letterboxd-list input[type="date"] { width: 150px; }
+}
