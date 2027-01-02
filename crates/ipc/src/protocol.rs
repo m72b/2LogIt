@@ -392,6 +392,16 @@
 //!   - `{"type":"import_letterboxd","movies":[LetterboxdFileMovie]}` (1 to
 //!     200, all or nothing) -> `{"type":"letterboxd_imported","added":1,
 //!     "updated":0,"unchanged":0}`.
+//! * 18: lists from IMDb, TV Time, MyAnimeList and Goodreads (ADR 0015).
+//!   - `{"type":"read_list_file","source":"imdb","path":"C:\\...\\x.csv",
+//!     "offset":0}` (engine) -> `{"type":"list_file", ...ListFile}`, 200 per
+//!     page. Nothing is written. Path rules and redaction as `import_file`.
+//!   - `{"type":"import_list","source":"imdb","path":"...","keys":["tt1"]}`
+//!     (1 to 200 keys of the file, all or nothing; the file is read again)
+//!     -> `{"type":"list_imported","added":1,"updated":0,"unchanged":0}`.
+//!   - `{"type":"get_imported_title","subject_id":12}` (reader) ->
+//!     `{"type":"imported_title", ...ImportedTitle}`: episodes watched
+//!     according to imported lists.
 
 use serde::{Deserialize, Serialize};
 use twologit_core::GameSource;
@@ -409,7 +419,8 @@ use twologit_core::query::{
 use twologit_core::query::{CleanupPreview, CleanupResult};
 use twologit_core::query::{HistoryEdit, SongCovers, SongCoversQuery};
 use twologit_core::query::{
-    LetterboxdFileMovie, LetterboxdImported, LetterboxdMovie, LetterboxdQuery,
+    ImportedTitle, LetterboxdFileMovie, LetterboxdImported, LetterboxdMovie, LetterboxdQuery,
+    ListFile, ListSource,
 };
 use twologit_core::query::{
     MusicServiceKind, MusicServiceRecord, MusicServiceTest, SpotifySignIn, SpotifySignInStatus,
@@ -421,7 +432,7 @@ use twologit_core::secret::SecretString;
 
 /// Bump on any incompatible change to the messages below or to the records
 /// in `twologit_core::query`.
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// Longest pause of tracking (`set_pause`).
 pub const MAX_PAUSE_MINUTES: u32 = 24 * 60;
@@ -771,6 +782,26 @@ pub enum Request {
     ImportLetterboxd {
         movies: Vec<LetterboxdFileMovie>,
     },
+
+    // ---- Lists from other sites (protocol 18) ----
+    /// -> [`Response::ListFile`]. The path is redacted in `Debug` and never
+    /// stored or logged.
+    ReadListFile {
+        source: ListSource,
+        path: SecretString,
+        #[serde(default)]
+        offset: u64,
+    },
+    /// -> [`Response::ListImported`]
+    ImportList {
+        source: ListSource,
+        path: SecretString,
+        keys: Vec<String>,
+    },
+    /// -> [`Response::ImportedTitle`]
+    GetImportedTitle {
+        subject_id: i64,
+    },
 }
 
 impl Request {
@@ -798,6 +829,8 @@ impl Request {
                 | Request::CleanupRun
                 // Unpacks and reads the whole file (protocol 17).
                 | Request::ReadLetterboxdFile { .. }
+                | Request::ReadListFile { .. }
+                | Request::ImportList { .. }
         )
     }
 }
@@ -1006,6 +1039,17 @@ pub enum Command {
     },
     ImportLetterboxd {
         movies: Vec<LetterboxdFileMovie>,
+    },
+    /// Protocol 18.
+    ReadListFile {
+        source: ListSource,
+        path: SecretString,
+        offset: u64,
+    },
+    ImportList {
+        source: ListSource,
+        path: SecretString,
+        keys: Vec<String>,
     },
 }
 
@@ -1247,6 +1291,20 @@ impl Command {
             Request::ImportLetterboxd { movies } => Command::ImportLetterboxd {
                 movies: movies.clone(),
             },
+            Request::ReadListFile {
+                source,
+                path,
+                offset,
+            } => Command::ReadListFile {
+                source: *source,
+                path: path.clone(),
+                offset: *offset,
+            },
+            Request::ImportList { source, path, keys } => Command::ImportList {
+                source: *source,
+                path: path.clone(),
+                keys: keys.clone(),
+            },
             _ => return None,
         })
     }
@@ -1285,6 +1343,10 @@ pub enum DataQuery {
     NextEpisodes(NextEpisodesQuery),
     /// Protocol 17.
     Letterboxd(LetterboxdQuery),
+    /// Protocol 18.
+    ImportedTitle {
+        subject_id: i64,
+    },
 }
 
 impl DataQuery {
@@ -1314,6 +1376,9 @@ impl DataQuery {
             Request::GetBook { id } => DataQuery::Book { id: *id },
             Request::ListNextEpisodes(q) => DataQuery::NextEpisodes(*q),
             Request::ListLetterboxd(q) => DataQuery::Letterboxd(*q),
+            Request::GetImportedTitle { subject_id } => DataQuery::ImportedTitle {
+                subject_id: *subject_id,
+            },
             Request::Hello { .. }
             | Request::Ping
             | Request::GetStatus
@@ -1381,7 +1446,9 @@ impl DataQuery {
             | Request::DeleteBook { .. }
             | Request::SetLetterboxdSent { .. }
             | Request::ReadLetterboxdFile { .. }
-            | Request::ImportLetterboxd { .. } => {
+            | Request::ImportLetterboxd { .. }
+            | Request::ReadListFile { .. }
+            | Request::ImportList { .. } => {
                 return None;
             }
         })
@@ -1501,6 +1568,12 @@ pub enum Response {
     LetterboxdFile(Page<LetterboxdFileMovie>),
     /// Answer to `import_letterboxd` (protocol 17).
     LetterboxdImported(LetterboxdImported),
+    /// Answer to `read_list_file` (protocol 18).
+    ListFile(ListFile),
+    /// Answer to `import_list` (protocol 18).
+    ListImported(LetterboxdImported),
+    /// Answer to `get_imported_title` (protocol 18).
+    ImportedTitle(ImportedTitle),
     Error {
         code: ErrorCode,
         message: String,
@@ -2157,7 +2230,7 @@ mod tests {
                 .unwrap()
                 .starts_with(r#"{"type":"music_service_test""#)
         );
-        assert_eq!(PROTOCOL_VERSION, 17);
+        assert_eq!(PROTOCOL_VERSION, 18);
         let pause = serde_json::to_string(&Request::SetPause { minutes: Some(60) }).unwrap();
         assert_eq!(pause, r#"{"type":"set_pause","minutes":60}"#);
     }

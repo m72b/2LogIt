@@ -339,6 +339,9 @@ fn answer(
             twologit_storage::letterboxd::list_movies(conn, &q, clock.now_ms())
                 .map(Response::Letterboxd)
         }
+        DataQuery::ImportedTitle { subject_id } => {
+            twologit_storage::lists::imported_title(conn, subject_id).map(Response::ImportedTitle)
+        }
         DataQuery::SongCovers(q) => {
             crate::media::covers::answer(conn, &q, covers).map(Response::SongCovers)
         }

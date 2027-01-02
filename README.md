@@ -35,6 +35,7 @@
 | **Apps and websites** | How long you used them. Websites are off until you turn them on. |
 | **Statuses, ratings and books** | Mark what you want to watch or play, finished or dropped, rate it, and keep a list of your books. |
 | **Letterboxd** | Import your movies, ratings and watchlist from your Letterboxd export, and save the movies you finished in any period as a file for its import page. |
+| **Your other lists** | Import your IMDb ratings and watchlist, TV Time history, MyAnimeList anime and manga, and Goodreads library from the files those sites give you. |
 | **Next episodes** | What airs next for the shows in your Stremio calendar, if you turn it on. |
 | **History you control** | Search, correct, merge or hide any entry, or add your own activities. |
 | **Imports** | Your past listening and watching, from the files Spotify and Google give you. |

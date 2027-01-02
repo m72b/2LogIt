@@ -21,6 +21,7 @@
 pub mod input;
 pub mod json;
 pub mod letterboxd;
+pub mod lists;
 pub mod parse;
 pub mod zip;
 
@@ -1115,7 +1116,7 @@ fn select_sources(opened: Opened, hint: ImportHint, limits: &Limits) -> Result<S
         ext,
         name_lower,
     } = opened;
-    if ext == Ext::Csv {
+    if matches!(ext, Ext::Csv | Ext::Xml | Ext::Gz) {
         return Err(bad("choose a .zip or .json file"));
     }
     if ext == Ext::Json {

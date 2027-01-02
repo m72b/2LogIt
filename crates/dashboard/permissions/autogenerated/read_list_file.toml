@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-read-list-file"
+description = "Enables the read_list_file command without any pre-configured scope."
+commands.allow = ["read_list_file"]
+
+[[permission]]
+identifier = "deny-read-list-file"
+description = "Denies the read_list_file command without any pre-configured scope."
+commands.deny = ["read_list_file"]

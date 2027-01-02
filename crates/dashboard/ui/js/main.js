@@ -5,6 +5,7 @@ import { games } from "./views/games.js";
 import { media } from "./views/media.js";
 import { library, titlePage } from "./views/library.js";
 import { letterboxd } from "./views/letterboxd.js";
+import { listImport } from "./views/list-import.js";
 import { el } from "./dom.js";
 import { icon } from "./icons.js";
 import { liveCard } from "./live.js";
@@ -27,7 +28,7 @@ import { windowBar } from "./window-bar.js";
 
 const views = {
   overview, history, calendar, reports, games, books, media, totals,
-  video: (target) => library(target, "video"), music: (target) => library(target, "music"), title: titlePage, letterboxd, import: importPage,
+  video: (target) => library(target, "video"), music: (target) => library(target, "music"), title: titlePage, letterboxd, "list-import": listImport, import: importPage,
   spans, subjects, devices, sources, categories, settings,
 };
 // Pages that share one sidebar entry, as tabs above the page.

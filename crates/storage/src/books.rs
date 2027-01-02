@@ -128,10 +128,23 @@ pub fn save_book(
     input: &BookInput,
     now: UtcMillis,
 ) -> Result<Book> {
-    let b = input.validated()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let id = save_in(&tx, id, input, now)?;
+    let saved = get_book(&tx, id)?.ok_or_else(|| Error::NotFound(format!("book {id}")))?;
+    tx.commit()?;
+    Ok(saved)
+}
+
+/// [`save_book`] inside the caller's transaction. Returns the id.
+pub(crate) fn save_in(
+    tx: &Connection,
+    id: Option<i64>,
+    input: &BookInput,
+    now: UtcMillis,
+) -> Result<i64> {
+    let b = input.validated()?;
     let status = b.status.map(MarkStatus::as_str);
-    let id = match id {
+    Ok(match id {
         None => {
             let count: i64 = tx.query_row("SELECT count(*) FROM books", [], |r| r.get(0))?;
             if count as u64 >= MAX_BOOKS {
@@ -190,10 +203,7 @@ pub fn save_book(
             }
             id
         }
-    };
-    let saved = get_book(&tx, id)?.ok_or_else(|| Error::NotFound(format!("book {id}")))?;
-    tx.commit()?;
-    Ok(saved)
+    })
 }
 
 /// Delete a book. `not_found` if it does not exist.

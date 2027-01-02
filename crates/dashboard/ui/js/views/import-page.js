@@ -85,6 +85,9 @@ export function importPage(container) {
       group("video", "Shows, movies and video",
         file("YouTube", "YT", "youtube", "Watch history from Google Takeout"),
         page("Letterboxd", "Lb", "Movies, ratings and watchlist, from a file", () => navigate("letterboxd", "import")),
+        page("IMDb", "IM", "Ratings and watchlist, from a file", () => navigate("list-import", "imdb")),
+        page("TV Time", "TT", "Every episode you watched, from a file", () => navigate("list-import", "tvtime")),
+        page("MyAnimeList", "MA", "Anime and manga, from a file", () => navigate("list-import", "myanimelist")),
         setting("Trakt", "Tr", "servers", trakt?.signed_in ? { note: synced(trakt.last_sync_utc_ms), done: true } : { note: "Watched shows and movies" }),
         setting("Stremio", "St", "servers", stremio?.enabled ? { note: "On, records while you watch", done: true } : { note: "Records while you watch" }),
         setting("Plex", "Px", "servers", account(list(servers), "plex", "Your server's watch history")),
@@ -95,6 +98,8 @@ export function importPage(container) {
         file("Spotify history", "Sp", "spotify", "Everything you played, from a file"),
         setting("Spotify account", "Sp", "music", account(list(music), "spotify", "New plays from all your devices")),
         setting("Last.fm", "Lf", "music", account(list(music), "lastfm", "Your scrobbles, needs Last.fm Pro"))),
+      group("book", "Books",
+        page("Goodreads", "Gr", "Books, shelves and ratings, from a file", () => navigate("list-import", "goodreads"))),
       imports.past));
   } });
 }

@@ -1122,6 +1122,66 @@ async fn many_video_descriptions_do_not_hide_the_history() {
 }
 
 #[tokio::test]
+async fn a_list_is_read_then_imported_by_key() {
+    use twologit_core::query::{BookQuery, ListSource, MediaLibraryQuery};
+    let mut h = start("lists", Limits::default()).await;
+    let shows = b"key,s_id,series_name,s_no,ep_no,created_at,bulk_type,is_followed\n\
+        user-series-1,11,Secret Show,,,2021-01-01 00:00:00,,true\n\
+        watch-episode-1,11,Secret Show,1,1,2021-11-12 12:00:00,,\n\
+        user-series-2,12,Left Out,,,2021-01-01 00:00:00,,true\n";
+    let data = zip(&[("tracking-prod-records-v2.csv", shows)]);
+    let path = h.file("tv-time-someone.zip", &data);
+    let source = ListSource::Tvtime;
+    let file = h.client.read_list_file(source, path.clone(), 0).await;
+    let file = file.unwrap();
+    assert_eq!((file.total, file.skipped), (2, 0));
+    let library = MediaLibraryQuery::default();
+    let before = h.client.list_media(&library).await.unwrap();
+    assert_eq!(before.total, 0, "reading writes nothing");
+
+    let picked = vec![file.items[1].key.clone()];
+    let done = h
+        .client
+        .import_list_file(source, path.clone(), picked)
+        .await
+        .unwrap();
+    assert_eq!((done.added, done.updated, done.unchanged), (1, 0, 0));
+    let shows = h.client.list_media(&library).await.unwrap();
+    assert_eq!(
+        (shows.total, shows.items[0].name.as_str()),
+        (1, "Secret Show")
+    );
+    let said = h.client.imported_title(shows.items[0].subject_id).await;
+    assert_eq!(said.unwrap().episodes.len(), 1);
+    let wrong = vec!["nothing".to_owned()];
+    let wrong = h.client.import_list_file(source, path, wrong).await;
+    assert!(wrong.is_err());
+
+    let csv = h.file(
+        "goodreads.csv",
+        b"Title,Author,Exclusive Shelf,Book Id\nA Book,Someone,read,1\n",
+    );
+    let source = ListSource::Goodreads;
+    let done = h
+        .client
+        .import_list_file(source, csv, vec!["1".into()])
+        .await;
+    assert_eq!(done.unwrap().added, 1);
+    let books = h.client.list_books(BookQuery::default()).await.unwrap();
+    assert_eq!(books.total, 1);
+
+    h.engine.take().unwrap().shutdown().await;
+    for file in walk(h.tmp.path().join("home").as_path()) {
+        let bytes = std::fs::read(&file).unwrap_or_default();
+        let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        assert!(!has(b"tv-time-someone"), "{}", file.display());
+        if file.extension().is_some_and(|e| e == "log") {
+            assert!(!has(b"Secret Show"), "no titles in the log");
+        }
+    }
+}
+
+#[tokio::test]
 async fn letterboxd_export_is_read_then_imported() {
     use twologit_core::query::{LetterboxdQuery, MediaLibraryQuery};
     let mut h = start("letterboxd", Limits::default()).await;

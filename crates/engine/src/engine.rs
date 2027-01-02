@@ -368,8 +368,85 @@ impl EngineApi for EngineService {
                 },
                 "could not import movies from Letterboxd",
             ),
+            Command::ReadListFile {
+                source,
+                path,
+                offset,
+            } => {
+                let times = self.times();
+                Box::pin(async move {
+                    let read = tokio::task::spawn_blocking(move || {
+                        crate::imports::lists::read_page(source, path.expose(), offset, times)
+                    });
+                    match read.await {
+                        Ok(Ok(page)) => Response::ListFile(page),
+                        Ok(Err((code, message))) => Response::error(code, message),
+                        Err(_) => {
+                            Response::error(ErrorCode::Internal, "the file could not be read")
+                        }
+                    }
+                })
+            }
+            Command::ImportList { source, path, keys } => {
+                let (times, now) = (self.times(), self.clock.now_ms());
+                let writer = self.writer.clone();
+                Box::pin(async move {
+                    // Read before the writer is asked: recording goes on.
+                    let read = tokio::task::spawn_blocking(move || {
+                        crate::imports::lists::read_items(source, path.expose(), &keys, times)
+                    });
+                    let items = match read.await {
+                        Ok(Ok(items)) => items,
+                        Ok(Err((code, message))) => return Response::error(code, message),
+                        Err(_) => {
+                            return Response::error(
+                                ErrorCode::Internal,
+                                "the file could not be read",
+                            );
+                        }
+                    };
+                    let import = move |conn: &mut rusqlite::Connection, now| {
+                        twologit_storage::lists::import(conn, source, &items, now)
+                            .map(Response::ListImported)
+                    };
+                    write_with(&writer, now, import, "could not import a list").await
+                })
+            }
         }
     }
+}
+
+/// See [`EngineService::write`].
+fn write_with(
+    writer: &WriterClient,
+    now: i64,
+    f: impl FnOnce(&mut rusqlite::Connection, i64) -> twologit_storage::Result<Response>
+    + Send
+    + 'static,
+    what: &'static str,
+) -> QueryFuture {
+    let (tx, rx) = oneshot::channel();
+    let queued = writer.exec(move |conn| {
+        let _ = tx.send(f(conn, now));
+    });
+    Box::pin(async move {
+        if queued.is_err() {
+            return unavailable();
+        }
+        match rx.await {
+            Ok(Ok(response)) => response,
+            Ok(Err(StorageError::NotFound(m))) => Response::error(ErrorCode::NotFound, m),
+            Ok(Err(StorageError::Conflict(m))) => Response::error(ErrorCode::Conflict, m),
+            Ok(Err(StorageError::Invalid(v))) => {
+                Response::error(ErrorCode::BadRequest, v.to_string())
+            }
+            Ok(Err(e)) => {
+                tracing::error!(error = %e, "{what}");
+                Response::error(ErrorCode::Internal, "the change failed; see the engine log")
+            }
+            Err(_) => unavailable(),
+        }
+    })
 }
 
 impl EngineService {
@@ -579,29 +656,14 @@ impl EngineService {
         + 'static,
         what: &'static str,
     ) -> QueryFuture {
-        let (tx, rx) = oneshot::channel();
-        let now = self.clock.now_ms();
-        let queued = self.writer.exec(move |conn| {
-            let _ = tx.send(f(conn, now));
-        });
-        Box::pin(async move {
-            if queued.is_err() {
-                return unavailable();
-            }
-            match rx.await {
-                Ok(Ok(response)) => response,
-                Ok(Err(StorageError::NotFound(m))) => Response::error(ErrorCode::NotFound, m),
-                Ok(Err(StorageError::Conflict(m))) => Response::error(ErrorCode::Conflict, m),
-                Ok(Err(StorageError::Invalid(v))) => {
-                    Response::error(ErrorCode::BadRequest, v.to_string())
-                }
-                Ok(Err(e)) => {
-                    tracing::error!(error = %e, "{what}");
-                    Response::error(ErrorCode::Internal, "the change failed; see the engine log")
-                }
-                Err(_) => unavailable(),
-            }
-        })
+        write_with(&self.writer, self.clock.now_ms(), f, what)
+    }
+
+    fn times(&self) -> crate::imports::lists::Times {
+        crate::imports::lists::Times {
+            now: self.clock.now_ms(),
+            tz_at: crate::clock::tz_offset_at,
+        }
     }
 
     /// Validate, then hand the change to the settings writer (persist to

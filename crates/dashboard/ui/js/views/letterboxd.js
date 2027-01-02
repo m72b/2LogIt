@@ -36,7 +36,7 @@ function periodDays(id, now = new Date()) {
 }
 
 /** Fields to choose a time. onChange(inside): inside(day) says whether a day is in it; null: all time. */
-function periodField(onChange) {
+function periodField(onChange, label = "Watched") {
   const pick = select(PERIODS, "all");
   const from = el("input", { type: "date", max: todayInput() });
   const to = el("input", { type: "date", max: todayInput() });
@@ -47,23 +47,25 @@ function periodField(onChange) {
     onChange(range && ((day) => day >= range[0] && day <= range[1]));
   }
   for (const input of [pick, from, to]) input.addEventListener("change", change);
-  return el("div", { class: "toolbar letterboxd-period" }, labeled("Watched", pick), custom);
+  return el("div", { class: "toolbar letterboxd-period" }, labeled(label, pick), custom);
 }
 
 /**
- * Movies with a checkbox each. rows: [{movie, fits(inside), cell, checked}].
+ * Movies (`noun`) with a checkbox each. rows: [{movie, fits(inside), cell, checked}].
  * buttons(say) makes the buttons: [{node, text(n)?, work(picked)}].
  * With `period`, only movies watched in the chosen time are shown and picked:
- * those for which fits(inside) is true (see periodField).
+ * those for which fits(inside) is true (see periodField); `when` is its label.
+ * `kinds` ([[kind, words]]) adds a choice of movie.kind.
  */
-function chooser(rows, { period = false, busyText = "", buttons }) {
+export function chooser(rows, { period = false, when = "Watched", noun = ["movie", "movies"], kinds = null, busyText = "", buttons }) {
   for (const row of rows) {
     row.box = el("input", { type: "checkbox", checked: row.checked, "aria-label": nameOf(row.movie) });
     row.node = el("li", {}, el("label", {}, row.box, el("strong", { dir: "auto" }, nameOf(row.movie)),
+      row.movie.author ? el("span", { class: "muted", dir: "auto" }, row.movie.author) : null,
       row.movie.duplicate_ids?.length ? el("span", { class: "muted", title: "The same movie is in your library more than once. You can merge the entries on its page." }, `${row.movie.duplicate_ids.length + 1} entries`) : null), smallStars(row.movie.rating) || el("span", { class: "muted" }, "Not rated"), row.cell);
   }
   const list = el("ul", { class: "letterboxd-list" }, rows.map((row) => row.node));
-  const none = el("p", { class: "muted", hidden: true }, "No movies watched in this time.");
+  const none = el("p", { class: "muted", hidden: true }, kinds ? "Nothing matches this choice." : period && when !== "Watched" ? `No ${noun[1]} in this time.` : `No ${noun[1]} watched in this time.`);
   const every = el("input", { type: "checkbox" });
   const everyText = el("span", {});
   const note = el("p", { class: "notice", role: "status", hidden: true });
@@ -77,27 +79,35 @@ function chooser(rows, { period = false, busyText = "", buttons }) {
   const chosen = () => shown.filter((row) => row.box.checked);
   const made = buttons(say);
   let inside = null;
-  const field = period ? periodField((chosenTime) => {
-    inside = chosenTime;
-    shown = rows.filter((row) => {
-      if (inside) return row.fits(inside);
-      row.allTime?.();
-      return true;
-    });
-    const visible = new Set(shown);
-    for (const row of rows) {
-      row.node.hidden = !visible.has(row);
-      row.box.checked = visible.has(row);
+  const kindPick = kinds ? select([["", "All"], ...kinds], "") : null;
+  // Another time picks the movies in it. Another kind only changes what is shown.
+  function refilter(pickAgain) {
+    if (pickAgain) {
+      for (const row of rows) {
+        if (!inside) row.allTime?.();
+        row.box.checked = !inside || row.fits(inside);
+      }
     }
+    shown = rows.filter((row) => (!kindPick?.value || row.movie.kind === kindPick.value) && (!inside || row.fits(inside)));
+    const visible = new Set(shown);
+    for (const row of rows) row.node.hidden = !visible.has(row);
     note.hidden = true; // it was about the movies picked before
     paint();
-  }) : null;
+  }
+  const field = period ? periodField((chosenTime) => {
+    inside = chosenTime;
+    refilter(true);
+  }, when) : null;
+  if (kindPick) {
+    field.prepend(labeled("Show", kindPick));
+    kindPick.addEventListener("change", () => refilter(false));
+  }
 
   function paint() {
     const n = chosen().length;
     every.checked = n > 0 && n === shown.length;
     every.indeterminate = n > 0 && n < shown.length;
-    everyText.textContent = `${n.toLocaleString()} of ${count(shown.length)} selected`;
+    everyText.textContent = `${n.toLocaleString()} of ${shown.length.toLocaleString()} ${noun[shown.length === 1 ? 0 : 1]} selected`;
     list.hidden = !shown.length;
     none.hidden = Boolean(shown.length);
     for (const { node, text } of made) {

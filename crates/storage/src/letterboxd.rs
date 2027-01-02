@@ -152,7 +152,7 @@ struct Listed {
 /// A title without case, punctuation and spaces, so the same movie written
 /// in two ways is one. Very short ones are kept as they are: "+1" and "1"
 /// are two movies.
-fn title_key(title: &str) -> String {
+pub(crate) fn title_key(title: &str) -> String {
     let lower = title.to_lowercase();
     let key: String = lower
         .replace('&', "and")
@@ -200,21 +200,28 @@ fn sent_times(conn: &Connection) -> Result<HashMap<i64, UtcMillis>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The imported days, with the entry each counts under.
+/// The imported days of movies, with the entry each counts under.
 fn imported_days(conn: &Connection) -> Result<Vec<(i64, UtcMillis)>> {
     let mut stmt = conn.prepare(
         "SELECT coalesce(m.into_subject_id, w.subject_id), w.watched_utc_ms
          FROM letterboxd_watches AS w
          JOIN subjects AS s ON s.id = w.subject_id
          LEFT JOIN subject_merges AS m ON m.subject_id = w.subject_id
-         WHERE w.watched_utc_ms IS NOT NULL AND s.excluded = 0",
+         WHERE w.watched_utc_ms IS NOT NULL AND s.excluded = 0
+         UNION ALL
+         SELECT coalesce(m.into_subject_id, w.subject_id), w.watched_utc_ms
+         FROM list_watches AS w
+         JOIN subjects AS s ON s.id = w.subject_id
+         LEFT JOIN subject_merges AS m ON m.subject_id = w.subject_id
+         WHERE w.watched_utc_ms IS NOT NULL AND w.episode = -1 AND s.excluded = 0",
     )?;
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// An imported movie (or the entry it is merged into) that is not hidden,
-/// with the days it was watched according to Letterboxd.
+/// An imported movie or show (or the entry it is merged into) that is not
+/// hidden, with what Letterboxd and the lists (ADR 0015) say was watched:
+/// days of a movie, episodes of a show.
 pub(crate) struct Imported {
     pub subject_id: i64,
     pub kind: SubjectKind,
@@ -222,14 +229,27 @@ pub(crate) struct Imported {
     pub days: u64,
     pub first: Option<UtcMillis>,
     pub last: Option<UtcMillis>,
+    /// Where it was imported from.
+    pub sources: Vec<String>,
 }
 
 pub(crate) fn imported(conn: &Connection) -> Result<Vec<Imported>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT s.id, s.kind, coalesce(s.user_name, s.detected_name),
-                count(DISTINCT nullif(w.watched_date, '')),
-                min(w.watched_utc_ms), max(w.watched_utc_ms)
-         FROM letterboxd_watches AS w
+        "WITH w (subject_id, source, day, episode, counted, watched_utc_ms) AS (
+             SELECT subject_id, 'letterboxd', nullif(watched_date, ''), NULL, 0, watched_utc_ms
+             FROM letterboxd_watches
+             UNION ALL
+             SELECT subject_id, source, NULL, NULL, coalesce(watched, 0), NULL
+             FROM list_items WHERE subject_id IS NOT NULL
+             UNION ALL
+             SELECT subject_id, source, iif(episode = -1, watched_date, NULL),
+                    iif(episode = -1, NULL, season || 'x' || episode), 0, watched_utc_ms
+             FROM list_watches)
+         SELECT s.id, s.kind, coalesce(s.user_name, s.detected_name),
+                iif(s.kind = 'tv_show', max(count(DISTINCT w.episode), max(w.counted)),
+                    count(DISTINCT w.day)),
+                min(w.watched_utc_ms), max(w.watched_utc_ms), group_concat(DISTINCT w.source)
+         FROM w
          JOIN subjects AS s0 ON s0.id = w.subject_id
          LEFT JOIN subject_merges AS m ON m.subject_id = s0.id
          JOIN subjects AS s ON s.id = coalesce(m.into_subject_id, s0.id)
@@ -244,10 +264,11 @@ pub(crate) fn imported(conn: &Connection) -> Result<Vec<Imported>> {
             r.get::<_, i64>(3)?,
             r.get::<_, Option<i64>>(4)?,
             r.get::<_, Option<i64>>(5)?,
+            r.get::<_, String>(6)?,
         ))
     })?;
     rows.map(|row| {
-        let (subject_id, kind, name, days, first, last) = row?;
+        let (subject_id, kind, name, days, first, last, sources) = row?;
         Ok(Imported {
             subject_id,
             kind: crate::media_queries::parse_kind(&kind)?,
@@ -255,6 +276,7 @@ pub(crate) fn imported(conn: &Connection) -> Result<Vec<Imported>> {
             days: days as u64,
             first,
             last,
+            sources: sources.split(',').map(str::to_owned).collect(),
         })
     })
     .collect()
@@ -288,7 +310,13 @@ pub fn import_movies(
     let now = now.max(0);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut done = LetterboxdImported::default();
-    let known = Known::load(&tx, movies)?;
+    let names: Vec<_> = movies
+        .iter()
+        .map(|movie| title_and_year(&movie.subject.detected_name))
+        .collect();
+    let claimed = "SELECT coalesce(lm.into_subject_id, l.subject_id) FROM letterboxd_titles AS l
+                   LEFT JOIN subject_merges AS lm ON lm.subject_id = l.subject_id";
+    let known = Known::load(&tx, SubjectKind::Movie, &names, claimed)?;
     // The entries the movies of this import went into.
     let mut taken = BTreeSet::new();
     for movie in movies {
@@ -311,37 +339,42 @@ pub fn import_movies(
     Ok(done)
 }
 
-/// The movies that are here already, by title.
-struct Known {
+/// The movies (or shows) that are here already, by title.
+pub(crate) struct Known {
     /// Title key -> (year, the entry it counts under). Visible entries
-    /// first, then the oldest. Without entries another Letterboxd title was
-    /// imported into.
+    /// first, then the oldest. Without entries another title of the same
+    /// source was imported into.
     by_title: HashMap<String, Vec<(Option<u16>, i64)>>,
     /// The title keys and years of this import, once per movie.
     wanted: Vec<(String, Option<u16>)>,
 }
 
 impl Known {
-    fn load(conn: &Connection, movies: &[ImportMovie]) -> Result<Self> {
-        let wanted: Vec<_> = movies
+    /// `names`: the titles and years of the import. `claimed`: SQL that
+    /// selects the entries a title of the source is in.
+    pub(crate) fn load(
+        conn: &Connection,
+        kind: SubjectKind,
+        names: &[(&str, Option<u16>)],
+        claimed: &str,
+    ) -> Result<Self> {
+        let wanted: Vec<_> = names
             .iter()
-            .map(|movie| {
-                let (title, year) = title_and_year(&movie.subject.detected_name);
-                (title_key(title), year)
-            })
+            .map(|(title, year)| (title_key(title), *year))
             .collect();
         let titles: BTreeSet<&str> = wanted.iter().map(|(title, _)| title.as_str()).collect();
         let mut by_title: HashMap<String, Vec<(Option<u16>, i64)>> = HashMap::new();
-        let mut stmt = conn.prepare(
+        if titles.is_empty() {
+            return Ok(Self { by_title, wanted });
+        }
+        let mut stmt = conn.prepare(&format!(
             "SELECT coalesce(s.user_name, s.detected_name), t.id
              FROM subjects AS s LEFT JOIN subject_merges AS m ON m.subject_id = s.id
              JOIN subjects AS t ON t.id = coalesce(m.into_subject_id, s.id)
-             WHERE s.kind = 'movie' AND t.id NOT IN (
-                 SELECT coalesce(lm.into_subject_id, l.subject_id) FROM letterboxd_titles AS l
-                 LEFT JOIN subject_merges AS lm ON lm.subject_id = l.subject_id)
-             ORDER BY (s.excluded OR t.excluded), s.id",
-        )?;
-        let mut rows = stmt.query([])?;
+             WHERE s.kind = ?1 AND t.id NOT IN ({claimed})
+             ORDER BY (s.excluded OR t.excluded), s.id"
+        ))?;
+        let mut rows = stmt.query([kind.as_str()])?;
         while let Some(row) = rows.next()? {
             let name: String = row.get(0)?;
             let (title, year) = title_and_year(&name);
@@ -378,10 +411,19 @@ impl Known {
             return Ok(same);
         }
         let (title, year) = title_and_year(&subject.detected_name);
+        Ok(self.similar(title, year, taken))
+    }
+
+    /// The entry with the same title and year, by the rules of
+    /// [`Known::find`].
+    pub(crate) fn similar(
+        &self,
+        title: &str,
+        year: Option<u16>,
+        taken: &BTreeSet<i64>,
+    ) -> Option<i64> {
         let title = title_key(title);
-        let Some(here) = self.by_title.get(&title) else {
-            return Ok(None);
-        };
+        let here = self.by_title.get(&title)?;
         let wanted = |any_year: bool| {
             self.wanted
                 .iter()
@@ -389,7 +431,7 @@ impl Known {
                 .count()
         };
         if let Some((_, id)) = here.iter().find(|(y, _)| *y == year) {
-            return Ok((wanted(false) == 1 && !taken.contains(id)).then_some(*id));
+            return (wanted(false) == 1 && !taken.contains(id)).then_some(*id);
         }
         let years: BTreeSet<_> = here.iter().filter_map(|(y, _)| *y).collect();
         let only = wanted(true) == 1
@@ -398,7 +440,7 @@ impl Known {
                 None => years.len() == 1,
             };
         let first = here.first().map(|(_, id)| *id);
-        Ok(first.filter(|id| only && !taken.contains(id)))
+        first.filter(|id| only && !taken.contains(id))
     }
 }
 
@@ -483,7 +525,7 @@ fn is_watched(conn: &Connection, ids: &[i64]) -> Result<bool> {
 }
 
 /// "Film (2019)" -> ("Film", 2019), the way movies are named here.
-fn title_and_year(name: &str) -> (&str, Option<u16>) {
+pub(crate) fn title_and_year(name: &str) -> (&str, Option<u16>) {
     let split = name
         .strip_suffix(')')
         .and_then(|rest| rest.rsplit_once(" ("))

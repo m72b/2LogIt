@@ -23,8 +23,8 @@ use super::zip;
 use crate::media::classify;
 
 const MAX_CSV: u64 = 16 << 20;
-/// Fields kept of one record (the export has at most 9).
-const MAX_FIELDS: usize = 32;
+/// Fields kept of one record (the widest known file, TV Time's, has 28).
+const MAX_FIELDS: usize = 64;
 const MAX_MOVIES: usize = 50_000;
 /// Folders of the export with something else than the user's movies.
 const OTHER_FOLDERS: [&str; 4] = ["deleted", "orphaned", "likes", "lists"];
@@ -66,9 +66,9 @@ fn entry_kind(name: &str) -> Option<Kind> {
 }
 
 /// Why a file is refused.
-type Refusal = (ErrorCode, String);
+pub(super) type Refusal = (ErrorCode, String);
 
-fn bad(message: impl Into<String>) -> Refusal {
+pub(super) fn bad(message: impl Into<String>) -> Refusal {
     (ErrorCode::BadRequest, message.into())
 }
 
@@ -96,7 +96,9 @@ fn read(path: &str) -> Result<Vec<LetterboxdFileMovie>, Refusal> {
     let opened = input::open(path, &limits).map_err(bad)?;
     let mut movies = Movies::default();
     match opened.ext {
-        Ext::Json => return Err(bad("choose the .zip or a .csv file from Letterboxd")),
+        Ext::Json | Ext::Xml | Ext::Gz => {
+            return Err(bad("choose the .zip or a .csv file from Letterboxd"));
+        }
         Ext::Csv => {
             let text = text_of(opened.file)?;
             movies.add_file(kind_of(&opened.name_lower), &text)?;
@@ -158,12 +160,12 @@ fn zip_files(mut file: File) -> Result<Vec<(Kind, String)>, Refusal> {
 
 /// The records of a CSV file (RFC 4180: quoted fields may contain commas,
 /// quotes and line breaks), one at a time and without empty lines.
-struct Records<'a> {
+pub(super) struct Records<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
 }
 
 impl<'a> Records<'a> {
-    fn of(text: &'a str) -> Self {
+    pub(super) fn of(text: &'a str) -> Self {
         Self {
             chars: text.trim_start_matches('\u{feff}').chars().peekable(),
         }
@@ -210,12 +212,12 @@ impl Iterator for Records<'_> {
 }
 
 /// Half to five stars, as 1 to 10.
-fn stars(value: &str) -> Option<u8> {
+pub(super) fn stars(value: &str) -> Option<u8> {
     let tens = value.trim().parse::<f64>().ok()? * 2.0;
     (tens.fract() == 0.0 && (1.0..=10.0).contains(&tens)).then_some(tens as u8)
 }
 
-fn whole(value: &str) -> Option<u8> {
+pub(super) fn whole(value: &str) -> Option<u8> {
     value.trim().parse().ok().filter(|r| (1..=10).contains(r))
 }
 
@@ -352,7 +354,7 @@ pub fn to_import(
 }
 
 /// Local noon of a valid `YYYY-MM-DD`.
-fn noon(day: &str, tz_at: fn(UtcMillis) -> TzOffsetMin) -> UtcMillis {
+pub(super) fn noon(day: &str, tz_at: fn(UtcMillis) -> TzOffsetMin) -> UtcMillis {
     let number = |range: std::ops::Range<usize>| day[range].parse::<u32>().unwrap_or(1);
     let days =
         crate::servers::days_from_civil(i64::from(number(0..4)), number(5..7), number(8..10));

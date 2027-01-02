@@ -830,6 +830,8 @@ fn a_version_10_database_upgrades() {
             "letterboxd_sent",
             "letterboxd_titles",
             "letterboxd_watches",
+            "list_items",
+            "list_watches",
             "subject_marks"
         ]
     );

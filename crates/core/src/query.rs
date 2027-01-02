@@ -2415,7 +2415,101 @@ impl LetterboxdFileMovie {
     }
 }
 
-/// Result of `import_letterboxd`, in movies.
+/// Entries per page of a list file, and the most imported at once.
+pub const LIST_FILE_PAGE: usize = 200;
+
+/// A site whose list can be imported from a file (ADR 0015).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListSource {
+    Imdb,
+    Tvtime,
+    Myanimelist,
+    Goodreads,
+}
+
+impl ListSource {
+    pub const ALL: &'static [ListSource] = &[
+        ListSource::Imdb,
+        ListSource::Tvtime,
+        ListSource::Myanimelist,
+        ListSource::Goodreads,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ListSource::Imdb => "imdb",
+            ListSource::Tvtime => "tvtime",
+            ListSource::Myanimelist => "myanimelist",
+            ListSource::Goodreads => "goodreads",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ListSource> {
+        ListSource::ALL.iter().copied().find(|l| l.as_str() == s)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListItemKind {
+    Movie,
+    Show,
+    Book,
+}
+
+/// An entry of a list file, as the user picks it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListFileItem {
+    /// The site's id; `import_list` takes it.
+    pub key: String,
+    pub kind: ListItemKind,
+    pub title: String,
+    pub year: Option<u16>,
+    /// Empty when it is not a book, or not known.
+    pub author: String,
+    pub status: Option<MarkStatus>,
+    pub rating: Option<u8>,
+    /// Days watched or read (IMDb: rated or added), oldest first; the newest
+    /// 100.
+    pub dates: Vec<String>,
+    /// Episodes watched, of `total`.
+    pub episodes: Option<u32>,
+    pub total: Option<u32>,
+}
+
+/// One page of a list file. `skipped`: entries with no place here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListFile {
+    pub items: Vec<ListFileItem>,
+    pub total: u64,
+    pub offset: u64,
+    pub skipped: u64,
+}
+
+/// What imported lists say about a movie or show.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedTitle {
+    pub progress: Vec<ImportedProgress>,
+    pub episodes: Vec<ImportedEpisode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedProgress {
+    pub source: ListSource,
+    pub watched: u32,
+    pub total: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedEpisode {
+    pub season: u32,
+    pub episode: u32,
+    /// The last time; `None`: not known.
+    pub watched_utc_ms: Option<UtcMillis>,
+}
+
+/// Result of `import_letterboxd` and `import_list`, in entries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LetterboxdImported {
     /// Not known here before.

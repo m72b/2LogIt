@@ -112,6 +112,14 @@ See [adr/0008-music-services.md](adr/0008-music-services.md) and the [setup guid
 
 **Settings → Media connections** supports personal Development app sign-in with PKCE, Windows-encrypted tokens, and on-demand sync. The engine reads up to 2,500 recent history entries per sync, skips entries without usable runtimes, and writes each page using stable watch IDs. The **Media** source filter includes Trakt. Matching direct playback takes priority when at least half of the shorter watch overlaps, regardless of import order. See the [Trakt setup guide](guides/trakt-setup.md). Live sign-in and sync with a real Standard developer app still need verification.
 
+### Lists from IMDb, TV Time, MyAnimeList and Goodreads (2027-01-02, 1.14.0)
+
+- One import for the four sites (ADR 0015): the page lists what is in the file, the user picks, and the engine reads the file again for the import. Migration 0013 (`list_items`, `list_watches`), IPC protocol 18.
+- Items are remembered by the site's id. Status and rating follow the list only while they are what the list said last. Watched episodes add no time.
+- The period choice of the Letterboxd page is shared, with a choice of movies, shows and books.
+- An independent review found ten problems. Nine are fixed, among them: a rated movie was set to Want to watch by a watchlist, shows with a year in their name were added twice, and a manga could merge with a novel of the same name. Open: the file is read again for every 200 entries, so lists of tens of thousands take minutes.
+- Not verified: no real export of any of the four sites was available.
+
 ### Letterboxd import and export (2027-01-02, 1.13.0)
 
 * Rating a movie in the dashboard sets it to `finished`, unless it was `dropped`.

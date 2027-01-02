@@ -983,20 +983,28 @@ pub(crate) fn library_rows(
         acc.add_views(v);
         rows.push(acc.finish());
     }
-    // Movies imported from Letterboxd and never recorded here: the days
-    // watched count as views, as no watch time is known.
+    // Movies and shows imported from Letterboxd or a list and never recorded
+    // here: the days or episodes watched count as views, as no watch time is
+    // known. A show is a group, never an item.
     if q.group_subject_id.is_none() {
         let recorded: BTreeSet<i64> = rows.iter().map(|r| r.subject_id).collect();
         for m in crate::letterboxd::imported(conn)? {
-            if skip(m.subject_id) || recorded.contains(&m.subject_id) {
+            if skip(m.subject_id)
+                || recorded.contains(&m.subject_id)
+                || (by_item && m.kind == SubjectKind::TvShow)
+            {
                 continue;
             }
             let mut row = LibraryAcc::new(m.subject_id, m.kind, m.name, None).finish();
             row.view_count = m.days;
-            row.item_count = 1;
+            row.item_count = if m.kind == SubjectKind::TvShow {
+                m.days
+            } else {
+                1
+            };
             row.first_played_utc_ms = m.first;
             row.last_played_utc_ms = m.last;
-            row.services = vec!["letterboxd".to_owned()];
+            row.services = m.sources;
             rows.push(row);
         }
     }

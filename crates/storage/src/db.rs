@@ -453,6 +453,8 @@ mod tests {
                 "letterboxd_sent",
                 "letterboxd_titles",
                 "letterboxd_watches",
+                "list_items",
+                "list_watches",
                 "media_server_secrets",
                 "media_servers",
                 "media_title_cache",

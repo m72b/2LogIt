@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-imported-title"
+description = "Enables the imported_title command without any pre-configured scope."
+commands.allow = ["imported_title"]
+
+[[permission]]
+identifier = "deny-imported-title"
+description = "Denies the imported_title command without any pre-configured scope."
+commands.deny = ["imported_title"]

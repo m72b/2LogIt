@@ -268,6 +268,16 @@ impl EngineApi for FakeData {
                     fetched_utc_ms: None,
                 })
             }
+            DataQuery::ImportedTitle { subject_id } => {
+                Response::ImportedTitle(twologit_ipc::model::ImportedTitle {
+                    progress: vec![],
+                    episodes: vec![twologit_ipc::model::ImportedEpisode {
+                        season: 1,
+                        episode: subject_id as u32,
+                        watched_utc_ms: None,
+                    }],
+                })
+            }
             DataQuery::Letterboxd(q) => Response::Letterboxd(Page {
                 items: vec![twologit_ipc::model::LetterboxdMovie {
                     subject_id: 8,
@@ -564,6 +574,8 @@ async fn every_data_request_roundtrips() {
         sent: true,
         ..Default::default()
     };
+    let said = c.imported_title(4).await.unwrap();
+    assert_eq!(said.episodes[0].episode, 4);
     let movies = c.list_letterboxd(query).await.unwrap();
     assert_eq!(movies.items[0].sent_utc_ms, Some(6));
     assert_eq!(c.set_letterboxd_sent(vec![1, 2], true).await.unwrap(), 2);

@@ -8,6 +8,7 @@ mod browser;
 mod engine_proc;
 mod file_dialog;
 mod letterboxd;
+mod lists;
 mod pictures;
 mod single_instance;
 mod stremio;
@@ -1096,6 +1097,9 @@ fn main() {
             letterboxd::save_letterboxd_file,
             letterboxd::read_letterboxd_file,
             letterboxd::import_letterboxd,
+            lists::read_list_file,
+            lists::import_list_file,
+            lists::imported_title,
             stremio::add_to_stremio,
             books::search_books,
             books::book_cover,

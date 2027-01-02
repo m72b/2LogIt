@@ -187,6 +187,14 @@ export const api = {
   readLetterboxdFile: () => invoke("read_letterboxd_file"),
   // At most 200 of those movies -> {added, updated, unchanged}.
   importLetterboxd: (movies) => invoke("import_letterboxd", { movies }),
+  // Lists from "imdb", "tvtime", "myanimelist" or "goodreads" (protocol 18). Asks for the file;
+  // null: the dialog was closed. Nothing is written. {items: [{key, kind: "movie"|"show"|"book",
+  // title, year, author, status, rating, dates: ["YYYY-MM-DD"], episodes, total}], skipped}
+  readListFile: (source) => invoke("read_list_file", { source }),
+  // At most 200 keys of the file read last -> {added, updated, unchanged}
+  importListFile: (source, keys) => invoke("import_list_file", { source, keys }),
+  // {progress: [{source, watched, total}], episodes: [{season, episode, watched_utc_ms}]}
+  importedTitle: (subjectId) => invoke("imported_title", { subjectId }),
   // Opens Stremio's own install window for the local add-on. Takes nothing from the page.
   addToStremio: () => invoke("add_to_stremio"),
   // Goes to openlibrary.org with the text, so call it only when the user presses Search.

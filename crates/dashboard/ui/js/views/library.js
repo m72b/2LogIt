@@ -44,7 +44,7 @@ function facts(row) {
   const time = row.total_ms > 0 ? formatHours(row.total_ms) : "";
   const views = row.view_count ? count(row.view_count, "view") : "";
   if (row.subject_kind === "music_track") return [row.group_name, count(row.play_count, "play")].filter(Boolean).join(", ");
-  if (GROUPS.has(row.subject_kind)) return [count(row.item_count, ITEMS[row.media_type] || "item"), time].filter(Boolean).join(", ");
+  if (GROUPS.has(row.subject_kind)) return [row.item_count ? count(row.item_count, ITEMS[row.media_type] || "item") : "", time].filter(Boolean).join(", ");
   return [time, views].filter(Boolean).join(", ");
 }
 
@@ -215,6 +215,13 @@ function episodeName(session) {
   return name.replace(/^[\s:–-]+/, "").replace(/^(S\d+\s*)?E\d+(\s*[-–]\s*E?\d+)?[\s:–-]*/i, "");
 }
 
+/** Episodes an imported list says were watched, as sessions without a time; those played here too are left out. */
+function importedSessions({ episodes }, sessions) {
+  const here = new Set(sessions.map((s) => `${s.season ?? null}x${s.episode}`));
+  return episodes.filter((e) => !here.has(`${e.season}x${e.episode}`))
+    .map((e) => ({ season: e.season, episode: e.episode, start_utc_ms: e.watched_utc_ms, imported: true, item_name: "", group_name: "", service: "tvtime", duration_ms: 0 }));
+}
+
 /** A show's episodes by season, with the time each was really played. */
 function seasons(sessions) {
   const all = new Map();
@@ -239,8 +246,8 @@ function seasons(sessions) {
       const where = [...new Set(plays.map((s) => (s.service === "windows" ? s.media_app || "this PC" : serviceName(s.service))))].join(", ");
       return el("li", {}, el("span", { class: "muted" }, number),
         el("span", {}, el("strong", { dir: "auto" }, episodeName(newest) || (number ? `Episode ${number}` : newest.item_name)),
-          el("small", { class: "muted" }, `${dayText(newest.start_utc_ms)}, ${where}`)),
-        el("span", { class: "muted" }, `${plays.some((s) => s.confidence === "estimated") ? "about " : ""}${formatHours(playedIn(plays))}`));
+          el("small", { class: "muted" }, newest.start_utc_ms === null ? `Watched, ${where}` : `${dayText(newest.start_utc_ms)}, ${where}`)),
+        el("span", { class: "muted" }, newest.imported ? "" : `${plays.some((s) => s.confidence === "estimated") ? "about " : ""}${formatHours(playedIn(plays))}`));
     }));
   }
   if (order.length) pick(order[0]);
@@ -277,7 +284,10 @@ export function titlePage(container, target) {
       return;
     }
     const isShow = row.subject_kind === "tv_show";
-    const sessions = isShow && row.last_played_utc_ms !== null ? await allSessions(row) : null;
+    // Lists from other sites add to the page; without them it still opens.
+    const lists = isShow || row.subject_kind === "movie" ? await api.importedTitle(row.subject_id).catch(() => null) : null;
+    const sessions = isShow && row.last_played_utc_ms !== null && row.total_ms > 0 ? await allSessions(row) : [];
+    const imported = isShow && lists ? importedSessions(lists, sessions) : [];
     const next = isShow ? await nextEpisode(row.subject_id) : null;
     const picture = cover(itemOf(row), { shape: shapeOf(row), title: true });
     const backdrop = backdropOf(itemOf(row), picture);
@@ -291,10 +301,11 @@ export function titlePage(container, target) {
     const about = el("aside", { class: "panel-card" }, el("h2", {}, "Your time"), el("dl", { class: "fact-list" },
       pair("Played", row.total_ms > 0 ? formatHours(row.total_ms) : ""), pair("Plays", row.play_count ? row.play_count.toLocaleString() : ""), pair("Views", row.view_count ? row.view_count.toLocaleString() : ""),
       pair("First", row.first_played_utc_ms === null ? "" : dayText(row.first_played_utc_ms)), pair("Last", row.last_played_utc_ms === null ? "" : dayText(row.last_played_utc_ms)),
-      pair("From", (row.services || []).map(serviceName).join(", ")), pair("Next", next ? upcomingText(next.released_utc_ms) : "")));
+      pair("From", (row.services || []).map(serviceName).join(", ")), (lists?.progress || []).flatMap((p) => pair(serviceName(p.source), p.total ? `${p.watched} of ${p.total} episodes` : `${p.watched} ${p.watched === 1 ? "episode" : "episodes"}`)), pair("Next", next ? upcomingText(next.released_utc_ms) : "")));
 
     const body = el("div", { class: "title-body" });
-    if (isShow && sessions?.length) body.append(seasons(sessions), sessions.length >= MAX_SESSIONS ? el("p", { class: "muted" }, `Only the newest ${MAX_SESSIONS.toLocaleString()} sessions are listed.`) : "");
+    if (isShow && (sessions.length || imported.length)) body.append(seasons([...sessions, ...imported]), sessions.length >= MAX_SESSIONS ? el("p", { class: "muted" }, `Only the newest ${MAX_SESSIONS.toLocaleString()} sessions are listed.`) : "");
+    else if (isShow && lists?.progress.length) body.append(el("p", { class: "muted" }, "Imported from a list that does not name the episodes."));
     else if (GROUPS.has(row.subject_kind)) {
       body.append(withCredit(el("section", {}, el("h2", {}, row.media_type === "music" ? "Songs" : "Episodes"),
         pages({ group_subject_id: row.subject_id, media_types: [], sort: "plays", search: null }, (items) => el("ul", { class: "small-list" }, items.map((item) => el("li", {}, cover(itemOf(item), { shape: "square" }),
@@ -313,7 +324,7 @@ export function titlePage(container, target) {
         details.addEventListener("toggle", () => details.open && details.childElementCount === 1 && details.append(load()));
         more.append(details);
       } else body.append(el("section", {}, el("h2", {}, "Sessions"), load()));
-    } else if (!GROUPS.has(row.subject_kind)) body.append(el("p", { class: "muted" }, row.services?.includes("letterboxd") ? "Imported from Letterboxd, which has no watch time." : "Views only: there are no sessions with a watch time."));
+    } else if (!GROUPS.has(row.subject_kind)) body.append(el("p", { class: "muted" }, !row.total_ms && ["letterboxd", "imdb", "tvtime", "myanimelist"].some((s) => row.services?.includes(s)) ? `Imported from ${row.services.map(serviceName).join(" and ")}, without a watch time.` : "Views only: there are no sessions with a watch time."));
     more.append(el("details", { class: "howto" }, el("summary", {}, "Merge with another entry"),
       mergeSection({ id: row.subject_id, kind: row.subject_kind, display_name: row.name, merged_count: row.merged_count }, { onChanged: (message) => {
         notice = message;

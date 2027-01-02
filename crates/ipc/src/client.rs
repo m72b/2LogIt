@@ -17,7 +17,8 @@ use twologit_core::query::{CleanupPreview, CleanupResult};
 use twologit_core::query::{HistoryEdit, HistoryResult, SongCovers, SongCoversQuery};
 use twologit_core::query::{ImportHint, ImportRecord, MediaViewsDaily, MediaViewsDailyQuery};
 use twologit_core::query::{
-    LetterboxdFileMovie, LetterboxdImported, LetterboxdMovie, LetterboxdQuery,
+    ImportedTitle, LetterboxdFileMovie, LetterboxdImported, LetterboxdMovie, LetterboxdQuery,
+    ListFile, ListSource,
 };
 use twologit_core::query::{MediaLibraryQuery, MediaLibraryRow};
 use twologit_core::query::{
@@ -903,6 +904,49 @@ impl Client {
     ) -> Result<LetterboxdImported> {
         match roundtrip(&mut self.pipe, &Request::ImportLetterboxd { movies }).await? {
             Response::LetterboxdImported(r) => Ok(r),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    // ---- Lists from other sites (protocol 18) ----
+
+    /// One page of a list file.
+    pub async fn read_list_file(
+        &mut self,
+        source: ListSource,
+        path: SecretString,
+        offset: u64,
+    ) -> Result<ListFile> {
+        let request = Request::ReadListFile {
+            source,
+            path,
+            offset,
+        };
+        match roundtrip(&mut self.pipe, &request).await? {
+            Response::ListFile(p) => Ok(p),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Add 1 to 200 entries of a list file, by their keys.
+    pub async fn import_list_file(
+        &mut self,
+        source: ListSource,
+        path: SecretString,
+        keys: Vec<String>,
+    ) -> Result<LetterboxdImported> {
+        let request = Request::ImportList { source, path, keys };
+        match roundtrip(&mut self.pipe, &request).await? {
+            Response::ListImported(r) => Ok(r),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// What imported lists say about a movie or show.
+    pub async fn imported_title(&mut self, subject_id: i64) -> Result<ImportedTitle> {
+        let request = Request::GetImportedTitle { subject_id };
+        match roundtrip(&mut self.pipe, &request).await? {
+            Response::ImportedTitle(t) => Ok(t),
             other => Err(unexpected(other)),
         }
     }

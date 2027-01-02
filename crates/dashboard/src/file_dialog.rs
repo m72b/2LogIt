@@ -1,5 +1,5 @@
 //! The Windows file dialogs: opening history files (Feature 8a) and
-//! Letterboxd exports, and saving files.
+//! exports of other sites, and saving files.
 //!
 //! A Rust command instead of Tauri's dialog plugin: no extra plugin, no
 //! JavaScript file-system API or permission, and the picked path never
@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use twologit_ipc::model::{ImportHint, SecretString};
+use twologit_ipc::model::{ImportHint, ListSource, SecretString};
 use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
@@ -73,6 +73,37 @@ pub async fn pick_letterboxd_file(
         title: "Choose your Letterboxd export",
         name: "Letterboxd export (*.zip; *.csv)",
         pattern: "*.zip;*.csv",
+        several: false,
+    };
+    Ok(pick_files(window, pick).await?.pop())
+}
+
+pub async fn pick_list_file(
+    window: &tauri::WebviewWindow,
+    source: ListSource,
+) -> Result<Option<SecretString>, String> {
+    let (title, name, pattern) = match source {
+        ListSource::Imdb => ("Choose your IMDb list", "IMDb list (*.csv)", "*.csv"),
+        ListSource::Tvtime => (
+            "Choose your TV Time data",
+            "TV Time data (*.zip; *.csv)",
+            "*.zip;*.csv",
+        ),
+        ListSource::Myanimelist => (
+            "Choose your MyAnimeList export",
+            "MyAnimeList export (*.gz; *.xml)",
+            "*.gz;*.xml",
+        ),
+        ListSource::Goodreads => (
+            "Choose your Goodreads library",
+            "Goodreads library (*.csv)",
+            "*.csv",
+        ),
+    };
+    let pick = Pick {
+        title,
+        name,
+        pattern,
         several: false,
     };
     Ok(pick_files(window, pick).await?.pop())

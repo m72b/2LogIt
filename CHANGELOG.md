@@ -2,6 +2,13 @@
 
 Changes that people who use 2LogIt will notice. The [development log](docs/PROGRESS.md) has the details of every version.
 
+## 1.14.0 (2027-01-02)
+
+- Import your lists from IMDb, TV Time, MyAnimeList and Goodreads, from the file each site gives you. You choose what to import first. These files could not be tried with a real account yet, so please report one that is refused or read wrongly.
+- Shows from TV Time come with every episode and the day you watched it. Manga and Goodreads books go to Books.
+- A status or rating you set in 2LogIt stays, and importing a file again adds nothing twice.
+- After this update your history can no longer be opened by 1.13.0. A copy is saved before the update.
+
 ## 1.13.0 (2027-01-02)
 
 - Export your finished movies to Letterboxd: pick a period or any dates, and 2LogIt saves a file for Letterboxd's import page with your ratings and the days you watched. 2LogIt never signs in to Letterboxd.

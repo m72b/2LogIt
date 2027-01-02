@@ -19,6 +19,7 @@ pub mod games;
 pub mod history;
 pub mod imports;
 pub mod letterboxd;
+pub mod lists;
 pub mod marks;
 pub mod media_queries;
 pub mod media_servers;
